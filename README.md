@@ -2,7 +2,7 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
 
-The Home screen has four folders: **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Trip & Economy contains the existing fuel gauges. The other folders are navigation spaces for later gauges. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen.
+The Home screen has four folders: **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Aftertreatment and Diagnostics are navigation spaces for later gauges. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen.
 
 Trip & Economy shows ECM source address `0x00`, PGN `0xFEF2`:
 
@@ -15,6 +15,25 @@ Trip & Economy shows ECM source address `0x00`, PGN `0xFEF2`:
 The third tile now shows **resettable trip economy**. It integrates speed to obtain trip distance and fuel rate to obtain trip fuel, then displays `trip km ÷ trip L`. A 1.5-second hold on the on-screen reset button clears both totals. The totals are saved to nonvolatile storage about once per minute, and immediately on reset, so they survive an ordinary power cycle. This is a derived display value, not the ECM's SPN 185.
 
 The top-right **DIM** button switches the LCD backlight off. The display and CAN monitor keep running. Release the DIM button, then touch anywhere on the screen to turn the backlight on again. The backlight is wired as an on/off output through the board's IO expander, so this unit does not offer intermediate brightness levels in the current hardware configuration.
+
+## Engine live windows
+
+Version `0.3.0` has compiled successfully. Hardware verification is pending until COM5 is connected for flashing.
+
+The Engine folder starts with two windows: engine speed and oil pressure. Use **+ ADD** and **- REMOVE** to choose from zero to six windows. Tap any window to assign one of the parameters below. The layout is saved separately from trip totals and restored after power cycling. One window fills the available space; two use side-by-side cards; three or four use a 2×2 grid; five or six use a 3×2 grid. HOME leaves Engine and BACK returns from the parameter picker. DIM remains available in both views.
+
+| Parameter | ECM PGN / SPN | Payload and conversion | Update policy |
+| --- | --- | --- | --- |
+| Engine speed | `F004` / 190 | bytes 4–5, count × 0.125 rpm | Passive broadcast |
+| Coolant temperature | `FEEE` / 110 | byte 1 − 40 °C | Broadcast; request if stale, at most 1 Hz |
+| Oil temperature | `FEEE` / 175 | bytes 3–4, count ÷ 32 − 273 °C | Broadcast; request if stale, at most 1 Hz |
+| Oil pressure | `FEEF` / 100 | byte 4 × 4 kPa | Request if stale, at most 1 Hz |
+| Fuel rail actual | `FEDB` / 157 | bytes 3–4, count × 10 ÷ 256 bar | Request if stale, at most 5 Hz |
+| Fuel rail commanded | `FCFD` / 5313 | bytes 5–6, count × 10 ÷ 256 bar | Request if stale, at most 5 Hz |
+| Fuel rate | `FEF2` / 183 | bytes 1–2, count × 0.05 L/h | Uses the global trip stream |
+| Vehicle speed | `FEF1` / 84 | bytes 2–3, count ÷ 256 km/h | Uses the global trip stream |
+
+Engine-specific values are decoded and their extra read requests are sent only while the Engine folder itself is open; the parameter picker pauses them. Duplicate windows for one PGN share a single request schedule. FEF1/FEF2 continue globally for trip accumulation on all screens. Invalid or stale data displays `--` rather than a numeric value. The Engine parameter mappings come from `ENGINE_BACKBONE_MONITORING_2026-11-01.md`, `tools/live_fuel_pressure_com4.py`, and the recorded `fuel_oil_live_COM4_20261027T213913Z.csv` capture in `DOSER_RESEARCH`.
 
 The firmware starts in CAN listen-only mode. If it sees ECM traffic but no fresh `FEF2` or `FEF1` after three seconds, it switches to normal CAN mode and sends read-only J1939 Requests (`0x18EA00F8`, data `F2 FE 00` for fuel and `F1 FE 00` for speed). Fuel is requested up to 5 Hz and speed up to 2 Hz when needed. The existing COM4 monitor uses source address `F9`, so the dashboard uses `F8`. If `F8` is already present during the initial listen period, the dashboard stays passive. Live rate and instantaneous values go blank after 1.6 seconds without a valid `FEF2` frame; trip accumulation pauses if fuel or speed becomes stale. It does not send any actuation or ECM write command.
 

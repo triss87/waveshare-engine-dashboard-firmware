@@ -2,6 +2,14 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.3.0 — 2026-11-02 (hardware verification pending)
+
+- Added zero to six configurable Engine live windows with tap-to-select parameters.
+- Added RPM, coolant temperature, oil temperature, oil pressure, actual and commanded fuel rail pressure, fuel rate, and vehicle speed.
+- Saved Engine window count and assignments across power cycles.
+- Gated Engine-specific parsing and read requests to the Engine page; trip FEF1/FEF2 remain active on every page.
+- Preserved global DIM and touch-to-wake on the Engine page and parameter picker.
+
 ## 0.2.0 — 2026-11-02
 
 - Added a Home screen with Trip & Economy, Engine, Aftertreatment, and Diagnostics folders.

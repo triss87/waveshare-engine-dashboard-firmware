@@ -6,25 +6,58 @@
 #include "font5x7.h"
 
 // Waveshare ESP32-S3-Touch-LCD-7. CAN is connected to the truck's 250 kbps
-// engine backbone. This firmware transmits only PGN EA00 requests for FEF2/FEF1.
+// engine backbone. This firmware transmits only PGN EA00 read requests for
+// FEF2/FEF1 and the Engine parameters selected on the screen.
 // It never transmits actuator, calibration, or diagnostic-control commands.
 using namespace esp_panel::board;
 using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.2.0";
-enum class Page : uint8_t { Home, TripEconomy, Engine, Aftertreatment, Diagnostics };
+static constexpr char APP_VERSION[] = "0.3.0";
+enum class Page : uint8_t { Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Diagnostics };
 static Page currentPage = Page::Home;
 static bool pageNeedsRedraw = true;
 static constexpr uint8_t ECM_SA = 0x00;
 static constexpr uint8_t OUR_SA = 0xF8; // COM4 fuel monitor uses F9.
 static constexpr uint32_t FEF2 = 0xFEF2;
 static constexpr uint32_t FEF1 = 0xFEF1;
+static constexpr uint32_t F004 = 0xF004;
+static constexpr uint32_t FEEE = 0xFEEE;
+static constexpr uint32_t FEEF = 0xFEEF;
+static constexpr uint32_t FEDB = 0xFEDB;
+static constexpr uint32_t FCFD = 0xFCFD;
 static constexpr uint32_t REQUEST_ID = 0x18EA00F8;
 static constexpr uint32_t REQUEST_MS = 200;
 static constexpr uint32_t SPEED_REQUEST_MS = 500;
+static constexpr uint32_t ENGINE_FAST_REQUEST_MS = 200;
+static constexpr uint32_t ENGINE_SLOW_REQUEST_MS = 1000;
 static constexpr uint32_t STALE_MS = 1600;
+static constexpr uint8_t MAX_ENGINE_WINDOWS = 6;
+
+enum class EngineParam : uint8_t {
+  None, Rpm, CoolantTemp, OilTemp, OilPressure,
+  RailActual, RailCommanded, FuelRate, VehicleSpeed
+};
+static constexpr uint8_t ENGINE_PARAM_COUNT = 8;
+struct ParamSpec { const char *label; const char *unit; uint8_t decimals; };
+static const ParamSpec PARAMS[ENGINE_PARAM_COUNT + 1] = {
+  {"TAP TO SELECT", "", 0},
+  {"ENGINE SPEED", "RPM", 0},
+  {"COOLANT TEMP", "C", 1},
+  {"OIL TEMP", "C", 1},
+  {"OIL PRESSURE", "KPA", 0},
+  {"RAIL ACTUAL", "BAR", 1},
+  {"RAIL COMMANDED", "BAR", 1},
+  {"FUEL RATE", "L/H", 2},
+  {"VEHICLE SPEED", "KM/H", 1},
+};
+struct EngineLayout { uint32_t version; uint8_t count; uint8_t params[MAX_ENGINE_WINDOWS]; };
+struct EngineReading { float value; uint32_t lastMs; };
+struct WindowRect { int x, y, w, h; };
+static EngineLayout engineLayout = {1, 2, {1, 4, 0, 0, 0, 0}};
+static EngineReading engineReadings[ENGINE_PARAM_COUNT + 1] = {};
+static uint8_t editingWindow = 0;
 
 static Board *board = nullptr;
 static LCD *lcd = nullptr;
@@ -32,6 +65,8 @@ static Touch *touch = nullptr;
 static Backlight *backlight = nullptr;
 static uint16_t *pixels = nullptr;
 static Preferences prefs;
+static Preferences enginePrefs;
+static bool enginePrefsReady = false;
 struct TripData { uint32_t version; double km; double liters; };
 static TripData trip = {1, 0, 0};
 static bool tripDirty = false;
@@ -45,6 +80,11 @@ static uint32_t lastSpeedMs = 0;
 static uint32_t lastEcmMs = 0;
 static uint32_t lastFuelRequestMs = 0;
 static uint32_t lastSpeedRequestMs = 0;
+static uint32_t lastEngineTempRequestMs = 0;
+static uint32_t lastOilPressureRequestMs = 0;
+static uint32_t lastRailActualRequestMs = 0;
+static uint32_t lastRailCommandedRequestMs = 0;
+static uint32_t engineRequestCount = 0;
 static uint32_t lastIntegrationMs = 0;
 static uint32_t lastSaveMs = 0;
 static uint32_t lastTouchPollMs = 0;
@@ -110,6 +150,7 @@ static const char *pageTitle(Page page) {
     case Page::Home: return "ENGINE DASHBOARD";
     case Page::TripEconomy: return "TRIP & ECONOMY";
     case Page::Engine: return "ENGINE";
+    case Page::EnginePicker: return "SELECT PARAMETER";
     case Page::Aftertreatment: return "AFTERTREATMENT";
     case Page::Diagnostics: return "DIAGNOSTICS";
   }
@@ -118,18 +159,23 @@ static const char *pageTitle(Page page) {
 
 static void drawHeader() {
   drawText(24, 19, pageTitle(currentPage), 3, WHITE);
-  drawText(24, 57, currentPage == Page::TripEconomy ?
-           "J1939 250 KBPS / PGN FEF2 / ECM 00" : "SELECT AN AREA / CAN 250 KBPS", 2, MUTED);
+  const char *subtitle = currentPage == Page::TripEconomy ?
+                         "J1939 250 KBPS / PGN FEF2 / ECM 00" :
+                         currentPage == Page::Engine ? "TAP A WINDOW TO CHOOSE ITS DATA" :
+                         currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
+                         "SELECT AN AREA / CAN 250 KBPS";
+  drawText(24, 57, subtitle, 2, MUTED);
   if (currentPage != Page::Home) {
     fillRect(490, 15, 118, 70, GREEN);
     fillRect(493, 18, 112, 64, CARD);
-    drawText(513, 32, "HOME", 3, WHITE);
+    drawText(513, 32, currentPage == Page::EnginePicker ? "BACK" : "HOME", 3, WHITE);
   }
   // DIM is part of the shared header, so it appears on every page.
   fillRect(620, 15, 160, 70, CYAN);
   fillRect(623, 18, 154, 64, CARD);
   drawText(673, 32, "DIM", 3, WHITE);
-  drawText(735, 90, "V0.2.0", 1, MUTED);
+  drawText(735, 90, "V", 1, MUTED);
+  drawText(741, 90, APP_VERSION, 1, MUTED);
 }
 
 static void drawFolderCard(int x, int y, const char *title, const char *description,
@@ -159,6 +205,37 @@ static void drawTripStatic() {
   drawText(558, 285, "KM/L", 3, MUTED);
 }
 
+static WindowRect engineWindowRect(uint8_t index) {
+  if (engineLayout.count == 1) return {20, 160, 760, 210};
+  if (engineLayout.count == 2) return {20 + index * 390, 160, 370, 210};
+  if (engineLayout.count <= 4) return {20 + (index % 2) * 390, 160 + (index / 2) * 108, 370, 100};
+  return {20 + (index % 3) * 260, 160 + (index / 3) * 108, 240, 100};
+}
+
+static void drawEngineStatic() {
+  char buf[24];
+  fillRect(20, 103, 430, 48, CARD);
+  snprintf(buf, sizeof(buf), "WINDOWS %u / %u", engineLayout.count, MAX_ENGINE_WINDOWS);
+  drawText(36, 118, buf, 2, MUTED);
+  fillRect(460, 103, 145, 48, engineLayout.count < MAX_ENGINE_WINDOWS ? GREEN : MUTED);
+  drawText(501, 118, "+ ADD", 2, BG);
+  fillRect(615, 103, 165, 48, engineLayout.count > 0 ? AMBER : MUTED);
+  drawText(649, 118, "- REMOVE", 2, BG);
+  if (engineLayout.count == 0) drawText(42, 240, "TAP + ADD TO CREATE A WINDOW", 2, MUTED);
+}
+
+static void drawEnginePickerStatic() {
+  for (uint8_t index = 0; index < ENGINE_PARAM_COUNT; ++index) {
+    uint8_t param = index + 1;
+    int x = index % 2 ? 410 : 20;
+    int y = 104 + (index / 2) * 65;
+    fillRect(x, y, 370, 58, CARD);
+    fillRect(x, y, 5, 58, index % 2 ? GREEN : CYAN);
+    drawText(x + 18, y + 13, PARAMS[param].label, 2, WHITE);
+    drawText(x + 282, y + 16, PARAMS[param].unit, 2, MUTED);
+  }
+}
+
 static void drawEmptyFolderStatic() {
   fillRect(20, 110, 760, 260, CARD);
   drawText(48, 165, pageTitle(currentPage), 3, WHITE);
@@ -170,6 +247,8 @@ static void drawPageStatic() {
   drawHeader();
   if (currentPage == Page::Home) drawHomeStatic();
   else if (currentPage == Page::TripEconomy) drawTripStatic();
+  else if (currentPage == Page::Engine) drawEngineStatic();
+  else if (currentPage == Page::EnginePicker) drawEnginePickerStatic();
   else drawEmptyFolderStatic();
   fillRect(20, 388, 760, 2, rgb565(50, 66, 87));
 }
@@ -204,6 +283,55 @@ static void drawTripLive(uint32_t now) {
   }
 }
 
+static bool currentEngineValue(EngineParam param, uint32_t now, float &value) {
+  if (param == EngineParam::FuelRate) {
+    if (!lastFuelMs || now - lastFuelMs > STALE_MS) return false;
+    value = fuelLph;
+    return true;
+  }
+  if (param == EngineParam::VehicleSpeed) {
+    if (!lastSpeedMs || now - lastSpeedMs > STALE_MS) return false;
+    value = speedKmH;
+    return true;
+  }
+  uint8_t index = static_cast<uint8_t>(param);
+  if (index == 0 || index > ENGINE_PARAM_COUNT) return false;
+  const EngineReading &reading = engineReadings[index];
+  uint32_t maxAge = (param == EngineParam::CoolantTemp || param == EngineParam::OilTemp ||
+                     param == EngineParam::OilPressure) ? 3000 : STALE_MS;
+  if (!reading.lastMs || now - reading.lastMs > maxAge) return false;
+  value = reading.value;
+  return true;
+}
+
+static void drawEngineLive(uint32_t now) {
+  char buf[24];
+  for (uint8_t index = 0; index < engineLayout.count; ++index) {
+    WindowRect r = engineWindowRect(index);
+    uint8_t paramIndex = engineLayout.params[index] <= ENGINE_PARAM_COUNT ? engineLayout.params[index] : 0;
+    const ParamSpec &spec = PARAMS[paramIndex];
+    fillRect(r.x, r.y, r.w, r.h, CARD);
+    drawText(r.x + 16, r.y + 13, spec.label, 2, index % 2 ? GREEN : CYAN);
+    if (paramIndex == 0) {
+      drawText(r.x + 16, r.y + (r.h > 100 ? 87 : 54), "CHOOSE", r.h > 100 ? 5 : 3, MUTED);
+      continue;
+    }
+    float value = 0;
+    bool fresh = currentEngineValue(static_cast<EngineParam>(paramIndex), now, value);
+    if (!fresh) snprintf(buf, sizeof(buf), "--");
+    else if (spec.decimals == 0) snprintf(buf, sizeof(buf), "%.0f", value);
+    else if (spec.decimals == 1) snprintf(buf, sizeof(buf), "%.1f", value);
+    else snprintf(buf, sizeof(buf), "%.2f", value);
+    if (r.h > 100) {
+      drawText(r.x + 18, r.y + 85, buf, 5, fresh ? WHITE : MUTED);
+      drawText(r.x + 18, r.y + 160, spec.unit, 3, MUTED);
+    } else {
+      drawText(r.x + 16, r.y + 51, buf, r.w == 240 ? 3 : 4, fresh ? WHITE : MUTED);
+      drawText(r.x + r.w - 79, r.y + 61, spec.unit, 2, MUTED);
+    }
+  }
+}
+
 static void drawFooter(uint32_t now) {
   char buf[32];
   bool fresh = lastFuelMs && (now - lastFuelMs <= STALE_MS);
@@ -232,6 +360,7 @@ static void drawLive() {
   }
   uint32_t now = millis();
   if (currentPage == Page::TripEconomy) drawTripLive(now);
+  else if (currentPage == Page::Engine) drawEngineLive(now);
   drawFooter(now);
   lcd->drawBitmap(0, 0, W, H, reinterpret_cast<const uint8_t *>(pixels), 1000);
 }
@@ -259,6 +388,48 @@ static bool switchToRequests() {
   return activeRequests;
 }
 
+static bool engineParamSelected(EngineParam param) {
+  if (currentPage != Page::Engine) return false;
+  uint8_t wanted = static_cast<uint8_t>(param);
+  for (uint8_t index = 0; index < engineLayout.count; ++index) {
+    if (engineLayout.params[index] == wanted) return true;
+  }
+  return false;
+}
+
+static void setEngineReading(EngineParam param, float value) {
+  EngineReading &reading = engineReadings[static_cast<uint8_t>(param)];
+  reading.value = value;
+  reading.lastMs = millis();
+}
+
+static void decodeSelectedEngineFrame(uint32_t pgn, const twai_message_t &msg) {
+  if (currentPage != Page::Engine) return;
+  const uint8_t *data = msg.data;
+  uint8_t length = msg.data_length_code;
+  if (pgn == F004 && engineParamSelected(EngineParam::Rpm) && length >= 5) {
+    uint16_t raw = data[3] | (data[4] << 8);
+    if (raw < 0xFA00) setEngineReading(EngineParam::Rpm, raw * 0.125f);
+  } else if (pgn == FEEE && length >= 4) {
+    if (engineParamSelected(EngineParam::CoolantTemp) && data[0] <= 250)
+      setEngineReading(EngineParam::CoolantTemp, static_cast<float>(data[0]) - 40.0f);
+    if (engineParamSelected(EngineParam::OilTemp)) {
+      uint16_t raw = data[2] | (data[3] << 8);
+      float tempC = raw / 32.0f - 273.0f;
+      if (raw < 0xFA00 && tempC >= -50 && tempC <= 250)
+        setEngineReading(EngineParam::OilTemp, tempC);
+    }
+  } else if (pgn == FEEF && engineParamSelected(EngineParam::OilPressure) && length >= 4) {
+    if (data[3] <= 250) setEngineReading(EngineParam::OilPressure, data[3] * 4.0f);
+  } else if (pgn == FEDB && engineParamSelected(EngineParam::RailActual) && length >= 4) {
+    uint16_t raw = data[2] | (data[3] << 8);
+    if (raw <= 0xFB00) setEngineReading(EngineParam::RailActual, raw * (10.0f / 256.0f));
+  } else if (pgn == FCFD && engineParamSelected(EngineParam::RailCommanded) && length >= 6) {
+    uint16_t raw = data[4] | (data[5] << 8);
+    if (raw <= 0xFB00) setEngineReading(EngineParam::RailCommanded, raw * (10.0f / 256.0f));
+  }
+}
+
 static void receiveCan() {
   twai_message_t msg;
   int count = 0;
@@ -269,10 +440,11 @@ static void receiveCan() {
     uint32_t pgn = (msg.identifier >> 8) & 0x3FFFF;
     if (sa == OUR_SA && !activeRequests) sourceConflict = true;
     if (sa != ECM_SA) continue;
-    if (pgn == 0xF004) {
+    if (pgn == F004) {
       ecmSeen = true;
       lastEcmMs = millis();
     }
+    decodeSelectedEngineFrame(pgn, msg);
     if (pgn == FEF1 && msg.data_length_code >= 3) {
       uint16_t rawSpeed = msg.data[1] | (msg.data[2] << 8);
       if (rawSpeed < 0xFB00) {
@@ -294,8 +466,8 @@ static void receiveCan() {
   }
 }
 
-static void requestPgn(uint32_t pgn) {
-  if (!activeRequests || sourceConflict) return;
+static bool requestPgn(uint32_t pgn) {
+  if (!activeRequests || sourceConflict) return false;
   twai_message_t msg = {};
   msg.identifier = REQUEST_ID;
   msg.extd = 1;
@@ -303,7 +475,53 @@ static void requestPgn(uint32_t pgn) {
   msg.data[0] = pgn & 0xFF;
   msg.data[1] = (pgn >> 8) & 0xFF;
   msg.data[2] = (pgn >> 16) & 0xFF;
-  if (twai_transmit(&msg, pdMS_TO_TICKS(5)) != ESP_OK) Serial.println("J1939 request failed");
+  if (twai_transmit(&msg, pdMS_TO_TICKS(5)) != ESP_OK) {
+    Serial.println("J1939 request failed");
+    return false;
+  }
+  return true;
+}
+
+static bool engineReadingOld(EngineParam param, uint32_t now, uint32_t ageMs) {
+  const EngineReading &reading = engineReadings[static_cast<uint8_t>(param)];
+  return !reading.lastMs || now - reading.lastMs > ageMs;
+}
+
+static bool engineNeedsRequests(uint32_t now) {
+  if (currentPage != Page::Engine) return false;
+  return (engineParamSelected(EngineParam::CoolantTemp) && engineReadingOld(EngineParam::CoolantTemp, now, 1500)) ||
+         (engineParamSelected(EngineParam::OilTemp) && engineReadingOld(EngineParam::OilTemp, now, 1500)) ||
+         (engineParamSelected(EngineParam::OilPressure) && engineReadingOld(EngineParam::OilPressure, now, 800)) ||
+         (engineParamSelected(EngineParam::RailActual) && engineReadingOld(EngineParam::RailActual, now, 150)) ||
+         (engineParamSelected(EngineParam::RailCommanded) && engineReadingOld(EngineParam::RailCommanded, now, 150));
+}
+
+static void pollEngineRequests(uint32_t now) {
+  if (currentPage != Page::Engine || !activeRequests || !ecmSeen || now - lastEcmMs > 3000) return;
+  bool needTemp = (engineParamSelected(EngineParam::CoolantTemp) && engineReadingOld(EngineParam::CoolantTemp, now, 1500)) ||
+                  (engineParamSelected(EngineParam::OilTemp) && engineReadingOld(EngineParam::OilTemp, now, 1500));
+  if (needTemp && now - lastEngineTempRequestMs >= ENGINE_SLOW_REQUEST_MS) {
+    lastEngineTempRequestMs = now;
+    if (requestPgn(FEEE)) ++engineRequestCount;
+  }
+  if (engineParamSelected(EngineParam::OilPressure) &&
+      engineReadingOld(EngineParam::OilPressure, now, 800) &&
+      now - lastOilPressureRequestMs >= ENGINE_SLOW_REQUEST_MS) {
+    lastOilPressureRequestMs = now;
+    if (requestPgn(FEEF)) ++engineRequestCount;
+  }
+  if (engineParamSelected(EngineParam::RailActual) &&
+      engineReadingOld(EngineParam::RailActual, now, 150) &&
+      now - lastRailActualRequestMs >= ENGINE_FAST_REQUEST_MS) {
+    lastRailActualRequestMs = now;
+    if (requestPgn(FEDB)) ++engineRequestCount;
+  }
+  if (engineParamSelected(EngineParam::RailCommanded) &&
+      engineReadingOld(EngineParam::RailCommanded, now, 150) &&
+      now - lastRailCommandedRequestMs >= ENGINE_FAST_REQUEST_MS) {
+    lastRailCommandedRequestMs = now;
+    if (requestPgn(FCFD)) ++engineRequestCount;
+  }
 }
 
 static void saveTrip() {
@@ -311,6 +529,13 @@ static void saveTrip() {
   trip.version = 1;
   if (prefs.putBytes("state", &trip, sizeof(trip)) == sizeof(trip)) tripDirty = false;
   lastSaveMs = millis();
+}
+
+static void saveEngineLayout() {
+  if (!enginePrefsReady) return;
+  engineLayout.version = 1;
+  if (enginePrefs.putBytes("layout", &engineLayout, sizeof(engineLayout)) != sizeof(engineLayout))
+    Serial.println("Engine layout save failed");
 }
 
 static void integrateTrip(uint32_t now) {
@@ -372,7 +597,7 @@ static void pollTouch(uint32_t now) {
     return;
   }
   if (touched && currentPage != Page::Home && inside(point, 490, 15, 118, 70)) {
-    openPage(Page::Home);
+    openPage(currentPage == Page::EnginePicker ? Page::Engine : Page::Home);
     return;
   }
   if (currentPage == Page::Home) {
@@ -381,6 +606,56 @@ static void pollTouch(uint32_t now) {
     else if (inside(point, 410, 107, 370, 120)) openPage(Page::Engine);
     else if (inside(point, 20, 243, 370, 120)) openPage(Page::Aftertreatment);
     else if (inside(point, 410, 243, 370, 120)) openPage(Page::Diagnostics);
+    return;
+  }
+  if (currentPage == Page::EnginePicker) {
+    if (!touched) return;
+    for (uint8_t index = 0; index < ENGINE_PARAM_COUNT; ++index) {
+      int x = index % 2 ? 410 : 20;
+      int y = 104 + (index / 2) * 65;
+      if (inside(point, x, y, 370, 58)) {
+        uint8_t param = index + 1;
+        if (editingWindow < engineLayout.count) {
+          engineLayout.params[editingWindow] = param;
+          saveEngineLayout();
+          Serial.printf("Engine window %u: %s\n", editingWindow + 1, PARAMS[param].label);
+        }
+        openPage(Page::Engine);
+        return;
+      }
+    }
+    return;
+  }
+  if (currentPage == Page::Engine) {
+    if (!touched) return;
+    if (inside(point, 460, 103, 145, 48)) {
+      if (engineLayout.count < MAX_ENGINE_WINDOWS) {
+        engineLayout.params[engineLayout.count++] = 0;
+        saveEngineLayout();
+        pageNeedsRedraw = true;
+        ignoreTouchUntilRelease = true;
+        Serial.printf("Engine windows: %u\n", engineLayout.count);
+      }
+      return;
+    }
+    if (inside(point, 615, 103, 165, 48)) {
+      if (engineLayout.count > 0) {
+        engineLayout.params[--engineLayout.count] = 0;
+        saveEngineLayout();
+        pageNeedsRedraw = true;
+        ignoreTouchUntilRelease = true;
+        Serial.printf("Engine windows: %u\n", engineLayout.count);
+      }
+      return;
+    }
+    for (uint8_t index = 0; index < engineLayout.count; ++index) {
+      WindowRect r = engineWindowRect(index);
+      if (inside(point, r.x, r.y, r.w, r.h)) {
+        editingWindow = index;
+        openPage(Page::EnginePicker);
+        return;
+      }
+    }
     return;
   }
   if (currentPage != Page::TripEconomy) return;
@@ -444,6 +719,16 @@ void setup() {
       trip = saved;
     }
   }
+  enginePrefsReady = enginePrefs.begin("engineui", false);
+  if (enginePrefsReady && enginePrefs.getBytesLength("layout") == sizeof(engineLayout)) {
+    EngineLayout saved = {};
+    enginePrefs.getBytes("layout", &saved, sizeof(saved));
+    bool valid = saved.version == 1 && saved.count <= MAX_ENGINE_WINDOWS;
+    for (uint8_t index = 0; index < MAX_ENGINE_WINDOWS; ++index)
+      valid = valid && saved.params[index] <= ENGINE_PARAM_COUNT;
+    if (valid) engineLayout = saved;
+  }
+  Serial.printf("Engine layout loaded: %u windows\n", engineLayout.count);
   canReady = startCan(TWAI_MODE_LISTEN_ONLY);
   firstCanMs = millis();
   Serial.println(canReady ? "CAN listen-only 250000" : "CAN init failed");
@@ -458,7 +743,7 @@ void loop() {
     // switch to the same read-only request that worked on COM4.
     if (!activeRequests && !sourceConflict && ecmSeen && now - firstCanMs >= 3000 &&
         ((!lastFuelMs || now - lastFuelMs > 2000) ||
-         (!lastSpeedMs || now - lastSpeedMs > 2000))) {
+         (!lastSpeedMs || now - lastSpeedMs > 2000) || engineNeedsRequests(now))) {
       switchToRequests();
     }
     if (activeRequests && now - lastFuelRequestMs >= REQUEST_MS) {
@@ -469,6 +754,7 @@ void loop() {
       lastSpeedRequestMs = now;
       if (!lastSpeedMs || now - lastSpeedMs > 300) requestPgn(FEF1);
     }
+    pollEngineRequests(now);
   }
   integrateTrip(now);
   pollTouch(now);
@@ -479,8 +765,10 @@ void loop() {
   }
   if (now - lastSerialMs >= 1000) {
     lastSerialMs = now;
-    Serial.printf("CAN %s frames=%lu ECM=%u FEF2_age=%lu FEF1_age=%lu rate=%.2f speed=%.2f trip_km=%.3f trip_L=%.3f trip_kmL=%.2f instant=%.2f ecm_average=%.2f\n",
-                  activeRequests ? "request" : "listen", (unsigned long)frameCount,
+    Serial.printf("CAN %s page=%s engine_requests=%lu frames=%lu ECM=%u FEF2_age=%lu FEF1_age=%lu rate=%.2f speed=%.2f trip_km=%.3f trip_L=%.3f trip_kmL=%.2f instant=%.2f ecm_average=%.2f\n",
+                  activeRequests ? "request" : "listen", pageTitle(currentPage),
+                  (unsigned long)engineRequestCount,
+                  (unsigned long)frameCount,
                   ecmSeen ? 1 : 0, lastFuelMs ? (unsigned long)(now - lastFuelMs) : 999999UL,
                   lastSpeedMs ? (unsigned long)(now - lastSpeedMs) : 999999UL,
                   fuelLph, speedKmH, trip.km, trip.liters,
