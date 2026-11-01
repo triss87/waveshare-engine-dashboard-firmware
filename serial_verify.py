@@ -13,9 +13,13 @@ def main() -> None:
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
-    with serial.Serial(args.port, 115200, timeout=0.25) as port, open(
-        args.output, "w", encoding="utf-8"
-    ) as output:
+    port = serial.serial_for_url(
+        args.port, baudrate=115200, timeout=0.25, do_not_open=True
+    )
+    port.dtr = False
+    port.rts = False
+    port.open()
+    with port, open(args.output, "w", encoding="utf-8") as output:
         deadline = time.monotonic() + args.seconds
         while time.monotonic() < deadline:
             line = port.readline().decode("utf-8", errors="replace").strip()

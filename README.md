@@ -18,7 +18,7 @@ The top-right **DIM** button switches the LCD backlight off. The display and CAN
 
 ## Engine live windows
 
-Version `0.3.0` has compiled successfully. Hardware verification is pending until COM5 is connected for flashing.
+Version `0.3.0` is flashed and verified on the connected LCD.
 
 The Engine folder starts with two windows: engine speed and oil pressure. Use **+ ADD** and **- REMOVE** to choose from zero to six windows. Tap any window to assign one of the parameters below. The layout is saved separately from trip totals and restored after power cycling. One window fills the available space; two use side-by-side cards; three or four use a 2×2 grid; five or six use a 3×2 grid. HOME leaves Engine and BACK returns from the parameter picker. DIM remains available in both views.
 
@@ -73,4 +73,10 @@ After a normal RESET, COM5 logged `Backlight switch ready` and restored trip tot
 
 The `v0.2.0` app image was flashed to COM5 at offset `0x10000`, and esptool verified the flash hash. After normal RESET, COM5 logged `FuelDashboard v0.2.0 starting`, board and touch initialization, and live FEF1/FEF2 replies. The user confirmed the Home screen displays all four folders. The serial log recorded opening Trip & Economy, Engine, Aftertreatment, and Diagnostics, then returning Home. It also recorded `Backlight off by DIM` and `Backlight on by touch`; the user confirmed the same off/wake behavior within Engine. The previously saved trip state loaded and continued accumulating fuel during this check.
 
-Version metadata and immutable app images are described in `VERSIONING.md`. The original flashed dashboard is tagged `v0.1.0`; this home-screen addition is tagged `v0.2.0`.
+## Engine live-window verification on 2 November 2026
+
+The `v0.3.0` app image was flashed to COM5 at offset `0x10000`; esptool verified the flash hash. After a normal reset, COM5 logged `FuelDashboard v0.3.0 starting` and restored the two default Engine windows. The user confirmed live engine speed and oil pressure, then added a third window and selected live fuel rail actual pressure. Six windows fitted on the screen. After removing one and resetting, the user confirmed five windows and the third window's assignment persisted. The user then selected oil temperature, fuel rail commanded pressure, and coolant temperature; all six displayed plausible live values.
+
+COM5 serial diagnostics showed `engine_requests` increasing on the Engine page, remaining at 295 for several seconds on the parameter picker, and remaining at 612 on Home while FEF1/FEF2 stayed fresh and trip fuel increased from 3.864 to 3.872 L. The user confirmed DIM/touch-to-wake and BACK worked on the parameter picker. The serial logs are retained locally under ignored `build8m/`; the verified app image, hash, and concise test record are archived in `releases/v0.3.0/`.
+
+Version metadata and immutable app images are described in `VERSIONING.md`. The dashboard releases are tagged `v0.1.0`, `v0.2.0`, and `v0.3.0`.
