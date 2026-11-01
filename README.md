@@ -1,0 +1,49 @@
+# Waveshare 7-inch fuel dashboard
+
+Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
+
+The display shows ECM source address `0x00`, PGN `0xFEF2`:
+
+| Display | J1939 field | Payload bytes | Conversion |
+| --- | --- | --- | --- |
+| Fuel rate | SPN 183 | 1-2 | little-endian count × 0.05 L/h |
+| Instantaneous economy | SPN 184 | 3-4 | little-endian count ÷ 512 km/L |
+| Vehicle speed for trip economy | SPN 84, PGN FEF1 | 2-3 | little-endian count ÷ 256 km/h |
+
+The third tile now shows **resettable trip economy**. It integrates speed to obtain trip distance and fuel rate to obtain trip fuel, then displays `trip km ÷ trip L`. A 1.5-second hold on the on-screen reset button clears both totals. The totals are saved to nonvolatile storage about once per minute, and immediately on reset, so they survive an ordinary power cycle. This is a derived display value, not the ECM's SPN 185.
+
+The top-right **DIM** button switches the LCD backlight off. The display and CAN monitor keep running. Release the DIM button, then touch anywhere on the screen to turn the backlight on again. The backlight is wired as an on/off output through the board's IO expander, so this unit does not offer intermediate brightness levels in the current hardware configuration.
+
+The firmware starts in CAN listen-only mode. If it sees ECM traffic but no fresh `FEF2` or `FEF1` after three seconds, it switches to normal CAN mode and sends read-only J1939 Requests (`0x18EA00F8`, data `F2 FE 00` for fuel and `F1 FE 00` for speed). Fuel is requested up to 5 Hz and speed up to 2 Hz when needed. The existing COM4 monitor uses source address `F9`, so the dashboard uses `F8`. If `F8` is already present during the initial listen period, the dashboard stays passive. Live rate and instantaneous values go blank after 1.6 seconds without a valid `FEF2` frame; trip accumulation pauses if fuel or speed becomes stale. It does not send any actuation or ECM write command.
+
+The ECFG establishes that this ECM family implements the LFE/`FEF2` broadcast; SAE J1939-71 defines the byte fields and scale. The older ECM-reported SPN 185 value is still read for serial diagnostics but is no longer used for the third tile.
+
+## Hardware and build
+
+- Board: ESP32-S3-Touch-LCD-7. The connected ESP32-S3 reports 8 MB flash and 8 MB OPI PSRAM. Waveshare's current FAQ says to select 16 MB flash, but the connected unit's detected flash capacity is 8 MB, so this build uses 8 MB.
+- COM5 is the CH343 UART programming/diagnostic port. Its serial log is 115200 baud.
+- The board's onboard CAN transceiver is routed to GPIO20 TX and GPIO19 RX when CH422G EXIO5 is high.
+- Use the board's 5 V power input. Set its selectable CAN termination according to the position of the tap on the vehicle bus.
+- Compile with Arduino ESP32 core and FQBN `esp32:esp32:esp32s3:FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB`.
+- Source: `FuelDashboard/FuelDashboard.ino`; the Waveshare board configuration is in the same sketch directory.
+- Vendored Waveshare display/IO libraries are under `vendor/libraries`. The `font5x7.h` font comes from Adafruit GFX and its BSD license is in `FuelDashboard/font_license.txt`.
+
+Waveshare's board example: https://github.com/waveshareteam/ESP32-S3-Touch-LCD-7
+
+Waveshare's CAN documentation: https://docs.waveshare.com/docs/ESP32/ESP32-S3/ESP32-S3-Touch-LCD-7/Arduino/Arduino-CAN-Demo
+
+SAE J1939-71 reference: https://forge.codesys.com/forge/talk/CODESYS-V2/thread/e3add933b3/dbf2/attachment/SAEJ1939_71.pdf
+
+## Flashing
+
+Waveshare notes that this board may need manual bootloader entry: hold BOOT, tap RESET, wait a second, then release BOOT. The 8 MB compiled sketch and bootloader files are in `build8m/`. A successful upload should be followed by a normal reset. The serial log starts with `FuelDashboard starting`, then `CAN listen-only 250000`.
+
+## Original version verification on 1 November 2026
+
+The 8 MB image was written to COM5 and its hash verified. After a normal RESET, the user confirmed the dashboard is visible. COM5 serial output reported active CAN requests, ECM traffic, and fresh `FEF2` replies around 165 ms old. Observed examples: fuel rate 2.30-3.90 L/h, instantaneous economy 0.00 km/L while stationary, and ECM-reported average 2.07-2.08 km/L. This confirms live values are reaching the dashboard firmware on the connected backbone.
+
+## DIM update on 1 November 2026
+
+The top-right DIM button and touch-to-wake logic compiled successfully for the connected 8 MB board. The 431,280-byte app image was written at flash offset `0x10000` over COM5; esptool verified its hash. Only the app region was updated, preserving the stored trip data. The pre-DIM sketch is archived as `build8m/FuelDashboard.pre_dim.ino`.
+
+After a normal RESET, COM5 logged `Backlight switch ready` and restored trip totals of 591.235 km and 406.511 L (1.45 km/L). The user confirmed on the unit that tapping DIM turned the backlight off and a subsequent touch brought it back on. COM5 later showed ECM traffic and fresh FEF2/FEF1 replies; the reported fuel rate was 0 L/h during this check.

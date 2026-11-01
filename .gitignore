@@ -1,0 +1,7 @@
+/build/
+/build8m/
+/FuelDashboard/build/
+__pycache__/
+*.pyc
+*.log
+.vscode/
