@@ -1,0 +1,12 @@
+{
+  "version": "0.2.0",
+  "release_date": "2026-11-02",
+  "board": "Waveshare ESP32-S3-Touch-LCD-7",
+  "fqbn": "esp32:esp32:esp32s3:FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB",
+  "arduino_esp32_core": "3.3.10",
+  "app_flash_offset": "0x10000",
+  "app_binary": "FuelDashboard.ino.bin",
+  "app_binary_size_bytes": 432208,
+  "app_binary_sha256": "701A4912F521A8B1E394A978DBB262119B6E6CEB8C8EEDFD21A81BC43027D05D",
+  "verification": "esptool flash hash verified; user confirmed four-folder Home screen and DIM off/wake in Engine; COM5 logged folder navigation, DIM off/wake, live FEF1/FEF2, and preserved trip state"
+}

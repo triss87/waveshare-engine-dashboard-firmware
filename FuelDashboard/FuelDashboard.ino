@@ -13,6 +13,10 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
+static constexpr char APP_VERSION[] = "0.2.0";
+enum class Page : uint8_t { Home, TripEconomy, Engine, Aftertreatment, Diagnostics };
+static Page currentPage = Page::Home;
+static bool pageNeedsRedraw = true;
 static constexpr uint8_t ECM_SA = 0x00;
 static constexpr uint8_t OUR_SA = 0xF8; // COM4 fuel monitor uses F9.
 static constexpr uint32_t FEF2 = 0xFEF2;
@@ -101,14 +105,50 @@ static void drawText(int x, int y, const char *str, int scale, uint16_t color) {
   }
 }
 
-static void drawStatic() {
-  fillRect(0, 0, W, H, BG);
-  drawText(24, 19, "ENGINE FUEL DASHBOARD", 3, WHITE);
-  drawText(24, 57, "J1939 250 KBPS  /  PGN FEF2  /  ECM 00", 2, MUTED);
-  // Full-size touch target in the top-right header area.
+static const char *pageTitle(Page page) {
+  switch (page) {
+    case Page::Home: return "ENGINE DASHBOARD";
+    case Page::TripEconomy: return "TRIP & ECONOMY";
+    case Page::Engine: return "ENGINE";
+    case Page::Aftertreatment: return "AFTERTREATMENT";
+    case Page::Diagnostics: return "DIAGNOSTICS";
+  }
+  return "DASHBOARD";
+}
+
+static void drawHeader() {
+  drawText(24, 19, pageTitle(currentPage), 3, WHITE);
+  drawText(24, 57, currentPage == Page::TripEconomy ?
+           "J1939 250 KBPS / PGN FEF2 / ECM 00" : "SELECT AN AREA / CAN 250 KBPS", 2, MUTED);
+  if (currentPage != Page::Home) {
+    fillRect(490, 15, 118, 70, GREEN);
+    fillRect(493, 18, 112, 64, CARD);
+    drawText(513, 32, "HOME", 3, WHITE);
+  }
+  // DIM is part of the shared header, so it appears on every page.
   fillRect(620, 15, 160, 70, CYAN);
   fillRect(623, 18, 154, 64, CARD);
   drawText(673, 32, "DIM", 3, WHITE);
+  drawText(735, 90, "V0.2.0", 1, MUTED);
+}
+
+static void drawFolderCard(int x, int y, const char *title, const char *description,
+                           uint16_t accent) {
+  fillRect(x + 18, y, 102, 12, accent);
+  fillRect(x, y + 10, 370, 110, CARD);
+  drawText(x + 20, y + 29, title, 3, accent);
+  drawText(x + 20, y + 81, description, 2, MUTED);
+  drawText(x + 332, y + 75, ">", 3, accent);
+}
+
+static void drawHomeStatic() {
+  drawFolderCard(20, 107, "TRIP & ECONOMY", "FUEL / DISTANCE / KM PER L", CYAN);
+  drawFolderCard(410, 107, "ENGINE", "LIVE ENGINE DATA", GREEN);
+  drawFolderCard(20, 243, "AFTERTREATMENT", "DEF / NOX DATA", AMBER);
+  drawFolderCard(410, 243, "DIAGNOSTICS", "FAULTS / SERVICE", WHITE);
+}
+
+static void drawTripStatic() {
   const int xs[3] = {20, 280, 540};
   for (int x : xs) fillRect(x, 101, 240, 270, CARD);
   drawText(38, 124, "FUEL RATE", 2, CYAN);
@@ -117,14 +157,26 @@ static void drawStatic() {
   drawText(38, 285, "L/H", 3, MUTED);
   drawText(298, 285, "KM/L", 3, MUTED);
   drawText(558, 285, "KM/L", 3, MUTED);
+}
+
+static void drawEmptyFolderStatic() {
+  fillRect(20, 110, 760, 260, CARD);
+  drawText(48, 165, pageTitle(currentPage), 3, WHITE);
+  drawText(48, 236, "NO GAUGES IN THIS FOLDER YET", 2, MUTED);
+}
+
+static void drawPageStatic() {
+  fillRect(0, 0, W, H, BG);
+  drawHeader();
+  if (currentPage == Page::Home) drawHomeStatic();
+  else if (currentPage == Page::TripEconomy) drawTripStatic();
+  else drawEmptyFolderStatic();
   fillRect(20, 388, 760, 2, rgb565(50, 66, 87));
 }
 
-static void drawLive() {
+static void drawTripLive(uint32_t now) {
   char buf[32];
-  uint32_t now = millis();
   bool fresh = lastFuelMs && (now - lastFuelMs <= STALE_MS);
-  bool speedFresh = lastSpeedMs && (now - lastSpeedMs <= STALE_MS);
   fillRect(38, 195, 210, 58, CARD);
   fillRect(298, 195, 210, 58, CARD);
   fillRect(558, 195, 210, 58, CARD);
@@ -150,6 +202,12 @@ static void drawLive() {
   } else {
     drawText(572, 329, "HOLD TO RESET", 2, BG);
   }
+}
+
+static void drawFooter(uint32_t now) {
+  char buf[32];
+  bool fresh = lastFuelMs && (now - lastFuelMs <= STALE_MS);
+  bool speedFresh = lastSpeedMs && (now - lastSpeedMs <= STALE_MS);
   fillRect(20, 399, 760, 74, BG);
   if (sourceConflict) drawText(24, 403, "SOURCE F8 IN USE - PASSIVE ONLY", 2, AMBER);
   else if (!canReady) drawText(24, 403, "CAN INIT FAILED", 2, AMBER);
@@ -165,6 +223,16 @@ static void drawLive() {
   snprintf(buf, sizeof(buf), "FUEL %.2f L", trip.liters);
   drawText(430, 442, buf, 2, MUTED);
   drawText(645, 442, "CAN 250K", 2, MUTED);
+}
+
+static void drawLive() {
+  if (pageNeedsRedraw) {
+    drawPageStatic();
+    pageNeedsRedraw = false;
+  }
+  uint32_t now = millis();
+  if (currentPage == Page::TripEconomy) drawTripLive(now);
+  drawFooter(now);
   lcd->drawBitmap(0, 0, W, H, reinterpret_cast<const uint8_t *>(pixels), 1000);
 }
 
@@ -257,6 +325,20 @@ static void integrateTrip(uint32_t now) {
   tripDirty = true;
 }
 
+static bool inside(const TouchPoint &point, int x, int y, int w, int h) {
+  return point.x >= x && point.x < x + w && point.y >= y && point.y < y + h;
+}
+
+static void openPage(Page page) {
+  if (page == currentPage) return;
+  currentPage = page;
+  pageNeedsRedraw = true;
+  ignoreTouchUntilRelease = true;
+  resetHoldMs = 0;
+  resetLatched = false;
+  Serial.printf("Open page: %s\n", pageTitle(page));
+}
+
 static void pollTouch(uint32_t now) {
   if (!touch || now - lastTouchPollMs < 40) return;
   lastTouchPollMs = now;
@@ -275,12 +357,12 @@ static void pollTouch(uint32_t now) {
     }
     return;
   }
-  // Consume the wake press until the finger is fully released.
+  // Consume wake and navigation presses until the finger is fully released.
   if (ignoreTouchUntilRelease) {
     if (!touched && now - lastAnyTouchMs > 250) ignoreTouchUntilRelease = false;
     return;
   }
-  bool dimHit = touched && point.x >= 620 && point.x < 780 && point.y >= 15 && point.y < 85;
+  bool dimHit = touched && inside(point, 620, 15, 160, 70);
   if (dimHit && backlight && backlight->off()) {
     backlightOff = true;
     wakeArmed = false;
@@ -289,7 +371,20 @@ static void pollTouch(uint32_t now) {
     Serial.printf("Backlight off by DIM x=%d y=%d\n", point.x, point.y);
     return;
   }
-  bool hit = touched && point.x >= 554 && point.x < 766 && point.y >= 318 && point.y < 363;
+  if (touched && currentPage != Page::Home && inside(point, 490, 15, 118, 70)) {
+    openPage(Page::Home);
+    return;
+  }
+  if (currentPage == Page::Home) {
+    if (!touched) return;
+    if (inside(point, 20, 107, 370, 120)) openPage(Page::TripEconomy);
+    else if (inside(point, 410, 107, 370, 120)) openPage(Page::Engine);
+    else if (inside(point, 20, 243, 370, 120)) openPage(Page::Aftertreatment);
+    else if (inside(point, 410, 243, 370, 120)) openPage(Page::Diagnostics);
+    return;
+  }
+  if (currentPage != Page::TripEconomy) return;
+  bool hit = touched && inside(point, 554, 318, 212, 45);
   if (hit) {
     lastTouchHitMs = now;
     if (!resetHoldMs) {
@@ -314,7 +409,7 @@ static void pollTouch(uint32_t now) {
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("FuelDashboard starting");
+  Serial.printf("FuelDashboard v%s starting\n", APP_VERSION);
   board = new Board();
   if (!board || !board->init()) {
     Serial.println("Board init failed");
@@ -349,7 +444,6 @@ void setup() {
       trip = saved;
     }
   }
-  drawStatic();
   canReady = startCan(TWAI_MODE_LISTEN_ONLY);
   firstCanMs = millis();
   Serial.println(canReady ? "CAN listen-only 250000" : "CAN init failed");

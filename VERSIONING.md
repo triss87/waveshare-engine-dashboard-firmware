@@ -8,7 +8,7 @@ For each update:
 
 1. Change the source and compile for `esp32:esp32:esp32s3:FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB` with Arduino ESP32 core 3.3.10.
 2. Verify the built app on the board for any feature involving touch, LCD, or CAN. Record what was and was not verified in `README.md` or the release notes.
-3. Increment `VERSION` and add a dated entry at the top of `CHANGELOG.md` describing the change.
+3. Increment `VERSION`, the firmware's `APP_VERSION`, and its visible version label together. Add a dated entry at the top of `CHANGELOG.md` describing the change.
 4. Copy the tested `FuelDashboard.ino.bin` to a new `releases/vX.Y.Z/` folder and record its SHA-256 hash, size, board settings, and flash offset in a manifest. Preserve prior release folders.
 5. Commit the source, version metadata, and release binary together; create an annotated `vX.Y.Z` tag on that commit.
 

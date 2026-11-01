@@ -1,8 +1,10 @@
-# Waveshare 7-inch fuel dashboard
+# Waveshare 7-inch engine dashboard
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
 
-The display shows ECM source address `0x00`, PGN `0xFEF2`:
+The Home screen has four folders: **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Trip & Economy contains the existing fuel gauges. The other folders are navigation spaces for later gauges. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen.
+
+Trip & Economy shows ECM source address `0x00`, PGN `0xFEF2`:
 
 | Display | J1939 field | Payload bytes | Conversion |
 | --- | --- | --- | --- |
@@ -47,3 +49,9 @@ The 8 MB image was written to COM5 and its hash verified. After a normal RESET, 
 The top-right DIM button and touch-to-wake logic compiled successfully for the connected 8 MB board. The 431,280-byte app image was written at flash offset `0x10000` over COM5; esptool verified its hash. Only the app region was updated, preserving the stored trip data. The pre-DIM sketch is archived as `build8m/FuelDashboard.pre_dim.ino`.
 
 After a normal RESET, COM5 logged `Backlight switch ready` and restored trip totals of 591.235 km and 406.511 L (1.45 km/L). The user confirmed on the unit that tapping DIM turned the backlight off and a subsequent touch brought it back on. COM5 later showed ECM traffic and fresh FEF2/FEF1 replies; the reported fuel rate was 0 L/h during this check.
+
+## Home screen verification on 2 November 2026
+
+The `v0.2.0` app image was flashed to COM5 at offset `0x10000`, and esptool verified the flash hash. After normal RESET, COM5 logged `FuelDashboard v0.2.0 starting`, board and touch initialization, and live FEF1/FEF2 replies. The user confirmed the Home screen displays all four folders. The serial log recorded opening Trip & Economy, Engine, Aftertreatment, and Diagnostics, then returning Home. It also recorded `Backlight off by DIM` and `Backlight on by touch`; the user confirmed the same off/wake behavior within Engine. The previously saved trip state loaded and continued accumulating fuel during this check.
+
+Version metadata and immutable app images are described in `VERSIONING.md`. The original flashed dashboard is tagged `v0.1.0`; this home-screen addition is tagged `v0.2.0`.
