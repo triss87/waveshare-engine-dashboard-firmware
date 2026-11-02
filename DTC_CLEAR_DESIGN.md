@@ -1,6 +1,6 @@
 # DTC clear controls — v0.6.0 and v0.7.0 candidates
 
-**Status:** compiled only. No DM3, DM11, or DM22 command has been transmitted by this work. The connected ECM's support and source-address allowlist for these operations are unknown. The user will perform the live tests.
+**Status:** v0.7.0 was flashed and its read-only UI verified. No DM3, DM11, or DM22 command has been transmitted by this work. The connected ECM's support and source-address allowlist for these operations are unknown. The user will perform the live clear tests.
 
 ## Scope on the LCD
 

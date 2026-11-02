@@ -1,4 +1,4 @@
-# Diagnostics scan and saved History — v0.7.0 candidate
+# Diagnostics scan and saved History — v0.7.0
 
 ## Five tabs
 
@@ -28,4 +28,4 @@ The LCD retains the eight most recent changed snapshots. Each snapshot stores th
 
 The LCD has no verified wall clock in this firmware. The scan number provides order; trip distance is only a travel marker and can return to zero after a trip reset. The History archive is stored separately from trip and Engine window settings in the `dtcscans` NVS namespace. It is not erased by a DM3, DM11, or DM22 acknowledgement.
 
-**Verification status:** v0.7.0 is compiled but has not been flashed to the board. The saved-history UI and NVS persistence still need on-device verification. No DTC clear command has been transmitted during development.
+**Verification status:** v0.7.0 was flashed and hash-verified on COM5. The user confirmed all five tabs, AUTO ON/OFF, a saved History entry and its DTC detail page, DIM/wake there, and History persistence after RESET. The serial log recorded two complete automatic full scans with ECM `00` returning 0 Active, 8 Inactive, 0 Pending, 7 Emis, and 0 Permanent entries. No DTC clear command was transmitted during development.
