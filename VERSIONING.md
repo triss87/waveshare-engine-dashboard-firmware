@@ -12,4 +12,4 @@ For each update:
 4. Copy the tested `FuelDashboard.ino.bin` to a new `releases/vX.Y.Z/` folder and record its SHA-256 hash, size, board settings, and flash offset in a manifest. Preserve prior release folders.
 5. Commit the source, version metadata, and release binary together; create an annotated `vX.Y.Z` tag on that commit.
 
-The current baseline is `v0.1.0`. Earlier unversioned source snapshots remain in the ignored `build8m/` directory; they are not represented as invented Git releases.
+The first baseline was `v0.1.0`. Earlier unversioned source snapshots remain in the ignored `build8m/` directory; they are not represented as invented Git releases. The `v0.3.1` and `v0.3.2` display candidates failed visual verification; `v0.3.3` remains a display-fix candidate under long-term observation. The CAN reconnect fix is the `v0.3.4` release and includes the v0.3.3 display changes.

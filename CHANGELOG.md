@@ -2,12 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
-## 0.3.4 — 2026-11-02 (hardware verification pending)
+## 0.3.4 — 2026-11-02
 
 - Recover the ESP32 CAN controller after it enters bus-off when the CAN wires are disconnected.
 - Resume read requests only after fresh ECM traffic returns, preventing repeat bus-off while the bus is unplugged.
 - Show the controller recovery state in the footer and include its state and recovery count in serial diagnostics.
 - Retain the v0.3.3 high-performance display SDK and existing trip, Engine, DIM, and touch behavior.
+- Flashed and hash-verified on COM5. The user disconnected and reconnected the LCD's CAN branch; the gauges resumed without an LCD reset. The serial capture recorded one bus-off recovery and fresh FEF1/FEF2 afterward. The earlier top-left display glitch remains under longer-term observation.
 
 ## 0.3.3 — 2026-11-02 (hardware verification pending)
 

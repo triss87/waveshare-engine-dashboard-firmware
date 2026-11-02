@@ -2,6 +2,8 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
 
+Current installed version: **v0.3.4**. It recovers the ESP32 CAN controller after a disconnected CAN branch causes bus-off. On 2 November 2026 the user disconnected and reconnected the LCD's CAN branch while stationary and confirmed that the gauges resumed without resetting the LCD; see `releases/v0.3.4/TEST_RECORD.md`. The earlier top-left RGB display artifact has not been reported on this version yet, but its longer-term status is still being watched.
+
 The Home screen has four folders: **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Aftertreatment and Diagnostics are navigation spaces for later gauges. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen.
 
 Trip & Economy shows ECM source address `0x00`, PGN `0xFEF2`:
@@ -18,7 +20,7 @@ The top-right **DIM** button switches the LCD backlight off. The display and CAN
 
 ## Engine live windows
 
-Version `0.3.0` is flashed and verified on the connected LCD.
+Engine live windows were introduced and verified in `v0.3.0` and are retained in the current firmware.
 
 The Engine folder starts with two windows: engine speed and oil pressure. Use **+ ADD** and **- REMOVE** to choose from zero to six windows. Tap any window to assign one of the parameters below. The layout is saved separately from trip totals and restored after power cycling. One window fills the available space; two use side-by-side cards; three or four use a 2×2 grid; five or six use a 3×2 grid. HOME leaves Engine and BACK returns from the parameter picker. DIM remains available in both views.
 
@@ -43,7 +45,7 @@ The ECFG establishes that this ECM family implements the LFE/`FEF2` broadcast; S
 
 On 2 November 2026 the user reported horizontal display glitches that disappear after RESET but persist across page changes. The `v0.3.1` candidate, which increased the RGB bounce buffer from 10 to 20 lines and reduced static-page full-frame transfers to 1 Hz, was flashed and hash-verified. The glitches returned after a while; they were significantly less visible on Home and more severe again on the 5 Hz Engine page. The unsuccessful `v0.3.1` image and report remain on branch `fix/rgb-drift-v0.3.1` and were not tagged as a release.
 
-The installed ESP32 Arduino 3.3.10 SDK has 32-byte data-cache lines and PSRAM XIP disabled. [Espressif's LCD guidance](https://docs.espressif.com/projects/esp-faq/en/latest/software-framework/peripherals/lcd.html) says RGB bounce buffering needs 64-byte cache lines and recommends XIP when flash writes occur. The `v0.3.2` candidate copied only changed horizontal bands, reducing repeated six-window Engine transfer from roughly 3.8 MB/s to 0.6 MB/s while retaining 5 Hz live updates. It was flashed and hash-verified, and the user confirmed the layout and values initially, but the glitch returned within a minute on Home and Engine. This candidate also failed visual verification and remains documented in `DRAFT_V0.3.2.md` on its branch. The next investigation is an isolated high-performance SDK build; the laptop's normal Arduino installation should remain untouched.
+The installed ESP32 Arduino 3.3.10 SDK has 32-byte data-cache lines and PSRAM XIP disabled. [Espressif's LCD guidance](https://docs.espressif.com/projects/esp-faq/en/latest/software-framework/peripherals/lcd.html) says RGB bounce buffering needs 64-byte cache lines and recommends XIP when flash writes occur. The `v0.3.2` candidate copied only changed horizontal bands, reducing repeated six-window Engine transfer from roughly 3.8 MB/s to 0.6 MB/s while retaining 5 Hz live updates. It was flashed and hash-verified, and the user confirmed the layout and values initially, but the glitch returned within a minute on Home and Engine. This candidate also failed visual verification and remains documented in `DRAFT_V0.3.2.md` on its branch. The subsequent `v0.3.3` candidate used an isolated high-performance SDK; its short visual check passed, and the user continues to watch for a recurrence. That SDK and display code are retained in v0.3.4.
 
 ## Hardware and build
 
@@ -85,4 +87,4 @@ The `v0.3.0` app image was flashed to COM5 at offset `0x10000`; esptool verified
 
 COM5 serial diagnostics showed `engine_requests` increasing on the Engine page, remaining at 295 for several seconds on the parameter picker, and remaining at 612 on Home while FEF1/FEF2 stayed fresh and trip fuel increased from 3.864 to 3.872 L. The user confirmed DIM/touch-to-wake and BACK worked on the parameter picker. The serial logs are retained locally under ignored `build8m/`; the verified app image, hash, and concise test record are archived in `releases/v0.3.0/`.
 
-Version metadata and immutable app images are described in `VERSIONING.md`. The dashboard releases are tagged `v0.1.0`, `v0.2.0`, and `v0.3.0`.
+Version metadata and immutable app images are described in `VERSIONING.md`. The dashboard releases are tagged `v0.1.0`, `v0.2.0`, `v0.3.0`, and `v0.3.4`; the intervening display candidates were recorded but not released separately.
