@@ -1,6 +1,6 @@
 {
   "version": "0.3.2",
-  "status": "compiled; hardware verification pending",
+  "status": "flashed with hash verified; failed long-run visual verification",
   "date": "2026-11-02",
   "board": "Waveshare ESP32-S3-Touch-LCD-7",
   "fqbn": "esp32:esp32:esp32s3:FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB",
