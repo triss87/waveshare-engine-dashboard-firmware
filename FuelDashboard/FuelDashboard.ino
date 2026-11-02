@@ -7,14 +7,14 @@
 
 // Waveshare ESP32-S3-Touch-LCD-7. CAN is connected to the truck's 250 kbps
 // engine backbone. This firmware transmits only PGN EA00 read requests for
-// FEF2/FEF1, selected Engine parameters, and one-shot public diagnostic reads.
+// FEF2/FEF1, selected Engine parameters, and public diagnostic reads.
 // It never transmits actuator, calibration, or DTC-clear commands.
 using namespace esp_panel::board;
 using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.4.0";
+static constexpr char APP_VERSION[] = "0.5.0";
 enum class Page : uint8_t { Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Diagnostics };
 static Page currentPage = Page::Home;
 static bool pageNeedsRedraw = true;
@@ -45,6 +45,8 @@ static constexpr uint8_t MAX_DIAG_TP = 4;
 static constexpr uint16_t MAX_TP_BYTES = 1785;
 static constexpr uint8_t DIAG_ROWS_PER_PAGE = 4;
 static constexpr uint8_t TP_CTS_WINDOW = 8;
+static constexpr uint32_t DIAG_SWEEP_INTERVAL_MS = 10000;
+static constexpr uint32_t DIAG_SWEEP_GAP_MS = 150;
 
 enum class DiagView : uint8_t { Active, Previous, Pending, EmissionsHistory, Permanent, Count };
 struct DiagDtc { uint32_t spn; uint8_t fmi, occurrence, conversion, raw[4]; };
@@ -75,7 +77,9 @@ static DiagPending diagPending = {};
 static uint8_t diagNodeCount = 1, selectedDiagNode = 0, diagPage = 0;
 static DiagView diagView = DiagView::Active;
 static uint32_t lastDiagDrawMs = 0;
-static uint32_t lastActiveDiagPollMs = 0;
+static uint32_t lastDiagSweepFinishedMs = 0, lastDiagSweepStepMs = 0;
+static uint8_t diagSweepNext = 0, diagSweepSa = ECM_SA;
+static bool diagSweepActive = false;
 static bool diagDirty = true;
 
 enum class EngineParam : uint8_t {
@@ -361,8 +365,12 @@ static bool drawDiagLive(uint32_t now, bool force) {
   else if (bucket.known) {
     uint8_t pages = max(1, (bucket.count + DIAG_ROWS_PER_PAGE - 1) / DIAG_ROWS_PER_PAGE);
     if (diagPage >= pages) diagPage = pages - 1;
-    snprintf(buf, sizeof(buf), "%u%s  %u/%u", bucket.count,
-             bucket.truncated ? "+" : "", diagPage + 1, pages);
+    if (diagView == DiagView::Active && diagSweepActive)
+      snprintf(buf, sizeof(buf), "%u%s  SCAN %u/5", bucket.count,
+               bucket.truncated ? "+" : "", min(int(diagSweepNext), 5));
+    else
+      snprintf(buf, sizeof(buf), "%u%s  %u/%u", bucket.count,
+               bucket.truncated ? "+" : "", diagPage + 1, pages);
   } else snprintf(buf, sizeof(buf), "NOT READ");
   drawText(222, 171, buf, 2, bucket.timeout ? AMBER : MUTED);
   fillRect(405, 158, 72, 44, CARD);
@@ -370,7 +378,8 @@ static bool drawDiagLive(uint32_t now, bool force) {
   fillRect(486, 158, 72, 44, CARD);
   drawText(517, 171, ">", 2, WHITE);
   fillRect(568, 158, 212, 44, GREEN);
-  drawText(615, 171, "REFRESH", 2, BG);
+  drawText(diagView == DiagView::Active ? 610 : 615, 171,
+           diagView == DiagView::Active ? "SCAN ALL" : "REFRESH", 2, BG);
 
   if (!bucket.known || bucket.count == 0) {
     const char *message = bucket.waiting ? "READING FAULTS..." :
@@ -718,8 +727,6 @@ static void storeDiagPayload(uint8_t sa, uint32_t pgn, const uint8_t *data, uint
   bucket.lastMs = millis();
   if (diagQuery.active && diagQuery.sa == sa && diagQuery.pgn == pgn)
     diagQuery.active = false;
-  if (diagPending.queued && diagPending.sa == sa && diagPending.pgn == pgn)
-    diagPending.queued = false;
   if (selectedDiagNode == nodeIndex && diagViewPgn(diagView) == pgn) diagDirty = true;
   Serial.printf("DTC response source=%02X pgn=%04lX count=%u bytes=%u%s\n", sa,
                 (unsigned long)pgn, bucket.count, length, bucket.truncated ? " truncated" : "");
@@ -874,7 +881,6 @@ static void queueDiagRequest(uint8_t sa, uint32_t pgn) {
   bucket.truncated = false;
   bucket.waiting = true;
   bucket.timeout = false;
-  if (pgn == DM1) lastActiveDiagPollMs = millis();
   diagDirty = true;
   Serial.printf("DTC read queued source=%02X pgn=%04lX\n", sa, (unsigned long)pgn);
 }
@@ -962,6 +968,37 @@ static void serviceDiagRequest(uint32_t now) {
   diagPending.queued = false;
   Serial.printf("DTC request sent source=%02X pgn=%04lX\n", diagQuery.sa,
                 (unsigned long)diagQuery.pgn);
+}
+
+static void beginDiagSweep(uint8_t sa) {
+  diagSweepSa = sa;
+  diagSweepNext = 0;
+  diagSweepActive = true;
+  lastDiagSweepStepMs = millis() - DIAG_SWEEP_GAP_MS;
+  diagDirty = true;
+  Serial.printf("DTC five-category sweep started source=%02X\n", sa);
+}
+
+static void serviceDiagSweep(uint32_t now) {
+  if (currentPage != Page::Diagnostics || diagView != DiagView::Active) {
+    diagSweepActive = false;
+    return;
+  }
+  if (!diagSweepActive) {
+    if (now - lastDiagSweepFinishedMs < DIAG_SWEEP_INTERVAL_MS) return;
+    beginDiagSweep(diagNodes[selectedDiagNode].sa);
+  }
+  if (diagQuery.active || diagPending.queued ||
+      now - lastDiagSweepStepMs < DIAG_SWEEP_GAP_MS) return;
+  if (diagSweepNext == diagViewIndex(DiagView::Count)) {
+    diagSweepActive = false;
+    lastDiagSweepFinishedMs = now;
+    diagDirty = true;
+    Serial.printf("DTC five-category sweep complete source=%02X\n", diagSweepSa);
+    return;
+  }
+  queueDiagRequest(diagSweepSa, diagViewPgn(static_cast<DiagView>(diagSweepNext++)));
+  lastDiagSweepStepMs = now;
 }
 
 static bool engineReadingOld(EngineParam param, uint32_t now, uint32_t ageMs) {
@@ -1052,7 +1089,8 @@ static void openPage(Page page) {
   if (page == Page::Diagnostics) {
     diagPage = 0;
     DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
-    if (diagView == DiagView::Active || !bucket.known)
+    if (diagView == DiagView::Active) beginDiagSweep(diagNodes[selectedDiagNode].sa);
+    else if (!bucket.known)
       queueDiagRequest(diagNodes[selectedDiagNode].sa, diagViewPgn(diagView));
     diagDirty = true;
   }
@@ -1162,7 +1200,8 @@ static void pollTouch(uint32_t now) {
         pageNeedsRedraw = true;
         ignoreTouchUntilRelease = true;
         DiagNode &node = diagNodes[selectedDiagNode];
-        if (diagView == DiagView::Active || !node.buckets[index].known)
+        if (diagView == DiagView::Active) beginDiagSweep(node.sa);
+        else if (!node.buckets[index].known)
           queueDiagRequest(node.sa, diagViewPgn(diagView));
         return;
       }
@@ -1173,7 +1212,8 @@ static void pollTouch(uint32_t now) {
       diagDirty = true;
       ignoreTouchUntilRelease = true;
       DiagNode &node = diagNodes[selectedDiagNode];
-      if (diagView == DiagView::Active || !node.buckets[diagViewIndex(diagView)].known)
+      if (diagView == DiagView::Active) beginDiagSweep(node.sa);
+      else if (!node.buckets[diagViewIndex(diagView)].known)
         queueDiagRequest(node.sa, diagViewPgn(diagView));
     } else if (inside(point, 405, 158, 72, 44)) {
       if (diagPage) --diagPage;
@@ -1186,7 +1226,10 @@ static void pollTouch(uint32_t now) {
       ignoreTouchUntilRelease = true;
     } else if (inside(point, 568, 158, 212, 44)) {
       diagPage = 0;
-      queueDiagRequest(diagNodes[selectedDiagNode].sa, diagViewPgn(diagView));
+      if (diagView == DiagView::Active)
+        beginDiagSweep(diagNodes[selectedDiagNode].sa);
+      else
+        queueDiagRequest(diagNodes[selectedDiagNode].sa, diagViewPgn(diagView));
       ignoreTouchUntilRelease = true;
     }
     return;
@@ -1303,14 +1346,7 @@ void loop() {
     pollEngineRequests(now);
     serviceDiagTimeouts(now);
     serviceDiagRequest(now);
-    if (currentPage == Page::Diagnostics && diagView == DiagView::Active &&
-        !diagPending.queued && !diagQuery.active &&
-        now - lastActiveDiagPollMs >= 10000) {
-      DiagNode &node = diagNodes[selectedDiagNode];
-      DiagBucket &bucket = node.buckets[diagViewIndex(DiagView::Active)];
-      if (!bucket.lastMs || now - bucket.lastMs >= 10000)
-        queueDiagRequest(node.sa, DM1);
-    }
+    serviceDiagSweep(now);
   }
   integrateTrip(now);
   pollTouch(now);

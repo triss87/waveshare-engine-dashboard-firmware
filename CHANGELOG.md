@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.5.0 — 2026-11-02
+
+- While Diagnostics > Active is open, request all five read-only fault categories from the selected source, one at a time: DM1, DM2, DM6, DM23, and DM28. Repeat the sweep ten seconds after it completes.
+- Show sweep progress and make the Active button start a fresh full scan. Selecting another tab stops new sweep requests while showing the most recently received data.
+- Preserve global trip collection, Engine-only request gating, and DIM/touch-to-wake on every page. No fault clearing or actuation is added.
+- Flashed and hash-verified on COM5. Three complete five-category sweeps were logged from ECM `00`, each returning 0 Active, 8 History, 0 Pending, 7 Emissions History, and 0 Permanent entries. The user confirmed SCAN ALL and the History/Emissions History counts on the LCD. Trip fuel continued to accumulate and Engine-only request count stayed flat while Diagnostics was open.
+
 ## 0.4.0 — 2026-11-02
 
 - Add a read-only Diagnostics screen with Active DM1, History DM2, Pending DM6, Emissions History DM23, and Permanent DM28 tabs.
