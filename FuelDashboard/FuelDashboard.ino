@@ -15,10 +15,10 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.6.0";
+static constexpr char APP_VERSION[] = "0.7.0";
 enum class Page : uint8_t {
   Home, TripEconomy, Engine, EnginePicker, Aftertreatment,
-  Diagnostics, DiagnosticsClear, DiagnosticsConfirm
+  Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm
 };
 static Page currentPage = Page::Home;
 static bool pageNeedsRedraw = true;
@@ -51,11 +51,28 @@ static constexpr uint8_t MAX_DIAG_DTC = 32;
 static constexpr uint8_t MAX_DIAG_TP = 4;
 static constexpr uint16_t MAX_TP_BYTES = 1785;
 static constexpr uint8_t DIAG_ROWS_PER_PAGE = 4;
+static constexpr uint8_t NETWORK_DIAG_VIEWS = 5;
+static constexpr uint8_t MAX_SAVED_SCANS = 8;
+static constexpr uint8_t MAX_SAVED_CODES = 24;
 static constexpr uint8_t TP_CTS_WINDOW = 8;
 static constexpr uint32_t DIAG_SWEEP_INTERVAL_MS = 10000;
 static constexpr uint32_t DIAG_SWEEP_GAP_MS = 150;
 
-enum class DiagView : uint8_t { Active, Previous, Pending, EmissionsHistory, Permanent, Count };
+enum class DiagView : uint8_t {
+  Active, Previous, Pending, EmissionsHistory, Permanent, SavedHistory, Count
+};
+struct SavedDtc { uint32_t spn; uint8_t fmi, view, conversion, reserved; };
+struct SavedScan {
+  uint32_t sequence, signature;
+  float tripKm;
+  uint8_t sa, counts[NETWORK_DIAG_VIEWS], codeCount, truncated;
+  SavedDtc codes[MAX_SAVED_CODES];
+};
+struct SavedHistory {
+  uint32_t version, nextSequence, lastSignature;
+  uint8_t count, nextSlot, lastSa, reserved;
+  SavedScan scans[MAX_SAVED_SCANS];
+};
 struct DiagDtc { uint32_t spn; uint8_t fmi, occurrence, conversion, raw[4]; };
 struct DiagBucket {
   DiagDtc codes[MAX_DIAG_DTC];
@@ -87,7 +104,12 @@ static uint32_t lastDiagDrawMs = 0;
 static uint32_t lastDiagSweepFinishedMs = 0, lastDiagSweepStepMs = 0;
 static uint8_t diagSweepNext = 0, diagSweepSa = ECM_SA;
 static bool diagSweepActive = false;
+static bool diagAutoScan = false; // Explicit opt-in; resets to OFF on reboot.
 static bool diagDirty = true;
+static SavedHistory savedHistory = {1, 1, 0, 0, 0, 0xFF, 0, {}};
+static Preferences historyPrefs;
+static bool historyPrefsReady = false;
+static uint8_t selectedHistoryOrdinal = 0, historyCodePage = 0;
 
 enum class ClearKind : uint8_t {
   None, OneActive, OnePrevious, ActiveCategory, HistoryCategory, AllCategories
@@ -237,6 +259,7 @@ static const char *pageTitle(Page page) {
     case Page::EnginePicker: return "SELECT PARAMETER";
     case Page::Aftertreatment: return "AFTERTREATMENT";
     case Page::Diagnostics: return "DIAGNOSTICS";
+    case Page::DiagnosticsHistoryDetail: return "SAVED SCAN DETAIL";
     case Page::DiagnosticsClear: return "CLEAR FAULTS";
     case Page::DiagnosticsConfirm: return "CONFIRM CLEAR";
   }
@@ -249,7 +272,11 @@ static void drawHeader() {
                          "J1939 250 KBPS / PGN FEF2 / ECM 00" :
                          currentPage == Page::Engine ? "TAP A WINDOW TO CHOOSE ITS DATA" :
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
-                         currentPage == Page::Diagnostics ? "TAP A FAULT ROW TO CLEAR ONE" :
+                         currentPage == Page::Diagnostics ?
+                           (diagView == DiagView::SavedHistory ?
+                            "TAP SAVED SCAN FOR FAULT DETAILS" :
+                            "TAP A FAULT ROW TO CLEAR ONE") :
+                         currentPage == Page::DiagnosticsHistoryDetail ? "SAVED DTC SNAPSHOT / NO CLEAR ACTION" :
                          currentPage == Page::DiagnosticsClear ? "SELECT A CLEAR ACTION FOR ONE MODULE" :
                          currentPage == Page::DiagnosticsConfirm ? "REVIEW TARGET AND HOLD TO CONFIRM" :
                          "SELECT AN AREA / CAN 250 KBPS";
@@ -258,6 +285,7 @@ static void drawHeader() {
     fillRect(490, 15, 118, 70, GREEN);
     fillRect(493, 18, 112, 64, CARD);
     bool back = currentPage == Page::EnginePicker ||
+                currentPage == Page::DiagnosticsHistoryDetail ||
                 currentPage == Page::DiagnosticsClear ||
                 currentPage == Page::DiagnosticsConfirm;
     drawText(513, 32, back ? "BACK" : "HOME", 3, WHITE);
@@ -343,6 +371,10 @@ static void drawEnginePickerStatic() {
 }
 
 static uint8_t diagViewIndex(DiagView view) { return static_cast<uint8_t>(view); }
+static const DiagView DIAG_TABS[5] = {
+  DiagView::Active, DiagView::Previous, DiagView::EmissionsHistory,
+  DiagView::Permanent, DiagView::SavedHistory
+};
 
 static uint32_t diagViewPgn(DiagView view) {
   switch (view) {
@@ -378,13 +410,45 @@ static const char *diagLabel(uint32_t spn) {
 }
 
 static void drawDiagStatic() {
-  static const char *titles[] = {"ACTIVE", "HISTORY", "PENDING", "EMIS HIST", "PERMANENT"};
-  for (uint8_t i = 0; i < diagViewIndex(DiagView::Count); ++i) {
+  static const char *titles[] = {"ACTIVE", "INACTIVE", "EMIS", "PERMANENT", "HISTORY"};
+  for (uint8_t i = 0; i < 5; ++i) {
     int x = 20 + i * 153;
-    bool selected = i == diagViewIndex(diagView);
+    bool selected = DIAG_TABS[i] == diagView;
     fillRect(x, 104, 148, 48, selected ? CYAN : CARD);
     fillRect(x + 3, 107, 142, 42, CARD);
     drawText(x + 12, 121, titles[i], 2, selected ? CYAN : MUTED);
+  }
+}
+
+static uint8_t savedScanCountForSelected() {
+  uint8_t count = 0;
+  uint8_t selectedSa = diagNodes[selectedDiagNode].sa;
+  for (uint8_t i = 0; i < savedHistory.count; ++i) {
+    uint8_t slot = (savedHistory.nextSlot + MAX_SAVED_SCANS - 1 - i) % MAX_SAVED_SCANS;
+    if (savedHistory.scans[slot].sa == selectedSa) ++count;
+  }
+  return count;
+}
+
+static const SavedScan *savedScanAt(uint8_t ordinal) {
+  uint8_t seen = 0;
+  uint8_t selectedSa = diagNodes[selectedDiagNode].sa;
+  for (uint8_t i = 0; i < savedHistory.count; ++i) {
+    uint8_t slot = (savedHistory.nextSlot + MAX_SAVED_SCANS - 1 - i) % MAX_SAVED_SCANS;
+    const SavedScan &scan = savedHistory.scans[slot];
+    if (scan.sa == selectedSa && seen++ == ordinal) return &scan;
+  }
+  return nullptr;
+}
+
+static const char *savedCodeViewLabel(uint8_t view) {
+  switch (static_cast<DiagView>(view)) {
+    case DiagView::Active: return "ACTIVE";
+    case DiagView::Previous: return "INACTIVE";
+    case DiagView::Pending: return "PENDING";
+    case DiagView::EmissionsHistory: return "EMIS";
+    case DiagView::Permanent: return "PERMANENT";
+    default: return "UNKNOWN";
   }
 }
 
@@ -396,34 +460,64 @@ static bool drawDiagLive(uint32_t now, bool force) {
   DiagNode &node = diagNodes[selectedDiagNode];
   DiagBucket &bucket = node.buckets[diagViewIndex(diagView)];
   char buf[44];
+  bool historyView = diagView == DiagView::SavedHistory;
+  uint8_t historyCount = historyView ? savedScanCountForSelected() : 0;
 
   fillRect(20, 158, 130, 44, CARD);
   if (node.sa == ECM_SA) snprintf(buf, sizeof(buf), "ECM %02X >", node.sa);
   else snprintf(buf, sizeof(buf), "SA %02X >", node.sa);
   drawText(28, 171, buf, 2, CYAN);
-  if (bucket.waiting) snprintf(buf, sizeof(buf), "READING...");
+  if (historyView) {
+    uint8_t pages = max(1, (historyCount + DIAG_ROWS_PER_PAGE - 1) / DIAG_ROWS_PER_PAGE);
+    if (diagPage >= pages) diagPage = pages - 1;
+    snprintf(buf, sizeof(buf), "%u S %u/%u", historyCount, diagPage + 1, pages);
+  } else if (bucket.waiting) snprintf(buf, sizeof(buf), "READING...");
   else if (bucket.timeout) snprintf(buf, sizeof(buf), "NO REPLY");
   else if (bucket.known) {
     uint8_t pages = max(1, (bucket.count + DIAG_ROWS_PER_PAGE - 1) / DIAG_ROWS_PER_PAGE);
     if (diagPage >= pages) diagPage = pages - 1;
     if (diagView == DiagView::Active && diagSweepActive)
-      snprintf(buf, sizeof(buf), "%u%s  SCAN %u/5", bucket.count,
+      snprintf(buf, sizeof(buf), "%u%s S%u/5", bucket.count,
                bucket.truncated ? "+" : "", min(int(diagSweepNext), 5));
     else
       snprintf(buf, sizeof(buf), "%u%s  %u/%u", bucket.count,
                bucket.truncated ? "+" : "", diagPage + 1, pages);
   } else snprintf(buf, sizeof(buf), "NOT READ");
-  drawText(160, 171, buf, 2, bucket.timeout ? AMBER : MUTED);
-  fillRect(330, 158, 55, 44, CARD);
-  drawText(350, 171, "<", 2, WHITE);
-  fillRect(393, 158, 55, 44, CARD);
-  drawText(413, 171, ">", 2, WHITE);
-  fillRect(456, 158, 154, 44, GREEN);
-  drawText(diagView == DiagView::Active ? 481 : 491, 171,
-           diagView == DiagView::Active ? "SCAN ALL" : "REFRESH", 2, BG);
-  fillRect(618, 158, 162, 44, AMBER);
-  drawText(663, 171, "CLEAR", 2, BG);
+  drawText(160, 171, buf, 2, !historyView && bucket.timeout ? AMBER : MUTED);
+  fillRect(290, 158, 43, 44, CARD);
+  drawText(307, 171, "<", 2, WHITE);
+  fillRect(340, 158, 43, 44, CARD);
+  drawText(357, 171, ">", 2, WHITE);
+  fillRect(390, 158, 122, 44, GREEN);
+  bool scanAll = diagView == DiagView::Active || historyView;
+  drawText(scanAll ? 402 : 408, 171, scanAll ? "SCAN ALL" : "REFRESH", 2, BG);
+  fillRect(520, 158, 125, 44, diagAutoScan ? CYAN : CARD);
+  drawText(534, 171, diagAutoScan ? "AUTO ON" : "AUTO OFF", 2,
+           diagAutoScan ? BG : WHITE);
+  fillRect(653, 158, 127, 44, AMBER);
+  drawText(685, 171, "CLEAR", 2, BG);
 
+  if (historyView) {
+    if (!historyCount) {
+      drawText(55, 267, "NO SAVED SCANS FOR THIS MODULE", 2, MUTED);
+      return true;
+    }
+    for (uint8_t row = 0; row < DIAG_ROWS_PER_PAGE; ++row) {
+      const SavedScan *scan = savedScanAt(diagPage * DIAG_ROWS_PER_PAGE + row);
+      if (!scan) break;
+      int y = 211 + row * 42;
+      fillRect(20, y, 760, 39, CARD);
+      fillRect(20, y, 5, 39, row % 2 ? GREEN : CYAN);
+      snprintf(buf, sizeof(buf), "SCAN #%lu  SA %02X  %.1f KM", (unsigned long)scan->sequence,
+               scan->sa, scan->tripKm);
+      drawText(36, y + 3, buf, 2, WHITE);
+      snprintf(buf, sizeof(buf), "A%u I%u P%u E%u R%u  TAP FOR CODES",
+               scan->counts[0], scan->counts[1], scan->counts[2],
+               scan->counts[3], scan->counts[4]);
+      drawText(36, y + 22, buf, 2, MUTED);
+    }
+    return true;
+  }
   if (!bucket.known || bucket.count == 0) {
     const char *message = bucket.waiting ? "READING FAULTS..." :
                           bucket.timeout ? "NO RESPONSE - TAP REFRESH" :
@@ -452,13 +546,53 @@ static bool drawDiagLive(uint32_t now, bool force) {
   return true;
 }
 
+static void drawSavedScanDetailStatic() {
+  const SavedScan *scan = savedScanAt(selectedHistoryOrdinal);
+  if (!scan) {
+    drawText(40, 140, "SAVED SCAN NOT FOUND", 2, AMBER);
+    return;
+  }
+  char buf[60];
+  snprintf(buf, sizeof(buf), "SCAN #%lu / SA %02X / %.1f KM",
+           (unsigned long)scan->sequence, scan->sa, scan->tripKm);
+  drawText(24, 112, buf, 2, CYAN);
+  snprintf(buf, sizeof(buf), "ACTIVE %u  INACTIVE %u  PENDING %u  EMIS %u  PERM %u",
+           scan->counts[0], scan->counts[1], scan->counts[2],
+           scan->counts[3], scan->counts[4]);
+  drawText(24, 140, buf, 1, MUTED);
+  fillRect(620, 160, 70, 40, CARD);
+  drawText(647, 170, "<", 2, WHITE);
+  fillRect(710, 160, 70, 40, CARD);
+  drawText(737, 170, ">", 2, WHITE);
+  if (!scan->codeCount) {
+    drawText(45, 257, "NO DTC IN THIS SNAPSHOT", 2, MUTED);
+    return;
+  }
+  for (uint8_t row = 0; row < DIAG_ROWS_PER_PAGE; ++row) {
+    uint8_t index = historyCodePage * DIAG_ROWS_PER_PAGE + row;
+    if (index >= scan->codeCount) break;
+    const SavedDtc &code = scan->codes[index];
+    int y = 211 + row * 42;
+    fillRect(20, y, 760, 39, CARD);
+    fillRect(20, y, 5, 39, row % 2 ? GREEN : CYAN);
+    if (code.conversion == 0)
+      snprintf(buf, sizeof(buf), "%s / SPN %lu / FMI %u", savedCodeViewLabel(code.view),
+               (unsigned long)code.spn, code.fmi);
+    else snprintf(buf, sizeof(buf), "%s / LEGACY DTC", savedCodeViewLabel(code.view));
+    drawText(36, y + 3, buf, 2, WHITE);
+    drawText(36, y + 22, code.conversion == 0 ? diagLabel(code.spn) :
+             "RAW CODE NOT STORED", 2, MUTED);
+  }
+  if (scan->truncated) drawText(30, 376, "MORE CODES IN ORIGINAL SCAN", 1, AMBER);
+}
+
 static const char *clearKindLabel(ClearKind kind) {
   switch (kind) {
     case ClearKind::OneActive: return "ONE ACTIVE DTC";
-    case ClearKind::OnePrevious: return "ONE HISTORY DTC";
+    case ClearKind::OnePrevious: return "ONE INACTIVE DTC";
     case ClearKind::ActiveCategory: return "ACTIVE CATEGORY";
-    case ClearKind::HistoryCategory: return "HISTORY CATEGORY";
-    case ClearKind::AllCategories: return "ACTIVE + HISTORY";
+    case ClearKind::HistoryCategory: return "INACTIVE CATEGORY";
+    case ClearKind::AllCategories: return "ACTIVE + INACTIVE";
     default: return "NO CLEAR SELECTED";
   }
 }
@@ -482,9 +616,9 @@ static void drawClearMenuStatic() {
   else snprintf(buf, sizeof(buf), "TAP A FAULT ROW FIRST");
   drawClearCard(20, 165, "CLEAR ONE DTC", buf, CYAN, clearSelection.valid);
   drawClearCard(410, 165, "CLEAR ACTIVE", "DM11 / ALL ACTIVE", GREEN, true);
-  drawClearCard(20, 273, "CLEAR HISTORY", "DM3 / ALL PREVIOUS", AMBER, true);
-  drawClearCard(410, 273, "CLEAR ALL", "ACTIVE + HISTORY ONLY", WHITE, true);
-  drawText(24, 376, "NO DIRECT PENDING / PERMANENT CLEAR", 1, MUTED);
+  drawClearCard(20, 273, "CLEAR INACTIVE", "DM3 / ALL PREVIOUS", AMBER, true);
+  drawClearCard(410, 273, "CLEAR ALL", "ACTIVE + INACTIVE ONLY", WHITE, true);
+  drawText(24, 376, "NO DIRECT PENDING / PERMANENT CLEAR; SAVED LOG KEPT", 1, MUTED);
 }
 
 static void drawClearConfirmStatic() {
@@ -543,6 +677,7 @@ static void drawPageStatic() {
   else if (currentPage == Page::Engine) drawEngineStatic();
   else if (currentPage == Page::EnginePicker) drawEnginePickerStatic();
   else if (currentPage == Page::Diagnostics) drawDiagStatic();
+  else if (currentPage == Page::DiagnosticsHistoryDetail) drawSavedScanDetailStatic();
   else if (currentPage == Page::DiagnosticsClear) drawClearMenuStatic();
   else if (currentPage == Page::DiagnosticsConfirm) drawClearConfirmStatic();
   else drawEmptyFolderStatic();
@@ -1034,7 +1169,7 @@ static uint32_t clearStepPgn() {
 static void invalidateClearedDtcViews() {
   int index = findDiagNode(clearJob.sa, false);
   if (index < 0) return;
-  for (uint8_t view = 0; view < diagViewIndex(DiagView::Count); ++view) {
+  for (uint8_t view = 0; view < NETWORK_DIAG_VIEWS; ++view) {
     DiagBucket &bucket = diagNodes[index].buckets[view];
     bucket.known = false;
     bucket.count = 0;
@@ -1256,20 +1391,84 @@ static void beginDiagSweep(uint8_t sa) {
   Serial.printf("DTC five-category sweep started source=%02X\n", sa);
 }
 
+static void hashSavedByte(uint32_t &hash, uint8_t value) {
+  hash = (hash ^ value) * 16777619UL;
+}
+
+static void storeSavedScan(uint8_t sa) {
+  int nodeIndex = findDiagNode(sa, false);
+  if (nodeIndex < 0) return;
+  DiagNode &node = diagNodes[nodeIndex];
+  for (uint8_t view = 0; view < NETWORK_DIAG_VIEWS; ++view)
+    if (!node.buckets[view].known || node.buckets[view].timeout) return;
+  uint32_t signature = 2166136261UL;
+  hashSavedByte(signature, sa);
+  for (uint8_t view = 0; view < NETWORK_DIAG_VIEWS; ++view) {
+    const DiagBucket &bucket = node.buckets[view];
+    hashSavedByte(signature, view);
+    hashSavedByte(signature, bucket.count);
+    for (uint8_t i = 0; i < bucket.count; ++i) {
+      const DiagDtc &dtc = bucket.codes[i];
+      for (uint8_t shift = 0; shift < 3; ++shift)
+        hashSavedByte(signature, (dtc.spn >> (8 * shift)) & 0xFF);
+      hashSavedByte(signature, dtc.fmi);
+      hashSavedByte(signature, dtc.conversion);
+      if (dtc.conversion != 0)
+        for (uint8_t b = 0; b < 4; ++b) hashSavedByte(signature, dtc.raw[b]);
+    }
+  }
+  for (uint8_t i = 0; i < savedHistory.count; ++i) {
+    uint8_t slot = (savedHistory.nextSlot + MAX_SAVED_SCANS - 1 - i) % MAX_SAVED_SCANS;
+    const SavedScan &previous = savedHistory.scans[slot];
+    if (previous.sa == sa) {
+      if (previous.signature == signature) return;
+      break;
+    }
+  }
+  SavedScan &scan = savedHistory.scans[savedHistory.nextSlot];
+  memset(&scan, 0, sizeof(scan));
+  scan.sequence = savedHistory.nextSequence++;
+  scan.signature = signature;
+  scan.tripKm = static_cast<float>(trip.km);
+  scan.sa = sa;
+  for (uint8_t view = 0; view < NETWORK_DIAG_VIEWS; ++view) {
+    const DiagBucket &bucket = node.buckets[view];
+    scan.counts[view] = bucket.count;
+    if (bucket.truncated) scan.truncated = 1;
+    for (uint8_t i = 0; i < bucket.count; ++i) {
+      if (scan.codeCount == MAX_SAVED_CODES) { scan.truncated = 1; continue; }
+      const DiagDtc &dtc = bucket.codes[i];
+      scan.codes[scan.codeCount++] = {dtc.spn, dtc.fmi, view, dtc.conversion, 0};
+    }
+  }
+  savedHistory.nextSlot = (savedHistory.nextSlot + 1) % MAX_SAVED_SCANS;
+  if (savedHistory.count < MAX_SAVED_SCANS) ++savedHistory.count;
+  savedHistory.lastSa = sa;
+  savedHistory.lastSignature = signature;
+  if (historyPrefsReady &&
+      historyPrefs.putBytes("scans", &savedHistory, sizeof(savedHistory)) !=
+          sizeof(savedHistory)) Serial.println("Saved DTC scan write failed");
+  diagDirty = true;
+  Serial.printf("Saved DTC scan #%lu source=%02X codes=%u\n",
+                (unsigned long)scan.sequence, sa, scan.codeCount);
+}
+
 static void serviceDiagSweep(uint32_t now) {
-  if (currentPage != Page::Diagnostics || diagView != DiagView::Active) {
+  if (currentPage != Page::Diagnostics) {
     diagSweepActive = false;
     return;
   }
   if (!diagSweepActive) {
+    if (!diagAutoScan) return;
     if (now - lastDiagSweepFinishedMs < DIAG_SWEEP_INTERVAL_MS) return;
     beginDiagSweep(diagNodes[selectedDiagNode].sa);
   }
   if (diagQuery.active || diagPending.queued ||
       now - lastDiagSweepStepMs < DIAG_SWEEP_GAP_MS) return;
-  if (diagSweepNext == diagViewIndex(DiagView::Count)) {
+  if (diagSweepNext == NETWORK_DIAG_VIEWS) {
     diagSweepActive = false;
     lastDiagSweepFinishedMs = now;
+    storeSavedScan(diagSweepSa);
     diagDirty = true;
     Serial.printf("DTC five-category sweep complete source=%02X\n", diagSweepSa);
     return;
@@ -1358,6 +1557,7 @@ static bool inside(const TouchPoint &point, int x, int y, int w, int h) {
 
 static void openPage(Page page) {
   if (page == currentPage) return;
+  Page previousPage = currentPage;
   if (page == Page::DiagnosticsClear) {
     diagSweepActive = false;
     diagPending.queued = false;
@@ -1370,10 +1570,12 @@ static void openPage(Page page) {
   clearHoldMs = 0;
   clearHoldLatched = false;
   if (page == Page::Diagnostics) {
-    diagPage = 0;
+    if (previousPage != Page::DiagnosticsHistoryDetail) diagPage = 0;
     DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
-    if (diagView == DiagView::Active) beginDiagSweep(diagNodes[selectedDiagNode].sa);
-    else if (!bucket.known)
+    if (previousPage != Page::DiagnosticsHistoryDetail &&
+        (diagAutoScan || diagView == DiagView::Active))
+      beginDiagSweep(diagNodes[selectedDiagNode].sa);
+    else if (diagView != DiagView::SavedHistory && !bucket.known)
       queueDiagRequest(diagNodes[selectedDiagNode].sa, diagViewPgn(diagView));
     diagDirty = true;
   }
@@ -1417,7 +1619,8 @@ static void pollTouch(uint32_t now) {
       if (clearJob.phase == ClearPhase::Confirm) openPage(Page::DiagnosticsClear);
       else if (clearJob.phase != ClearPhase::ReadyToSend &&
                clearJob.phase != ClearPhase::WaitingAck) openPage(Page::Diagnostics);
-    } else if (currentPage == Page::DiagnosticsClear) openPage(Page::Diagnostics);
+    } else if (currentPage == Page::DiagnosticsClear ||
+               currentPage == Page::DiagnosticsHistoryDetail) openPage(Page::Diagnostics);
     else openPage(currentPage == Page::EnginePicker ? Page::Engine : Page::Home);
     return;
   }
@@ -1519,17 +1722,34 @@ static void pollTouch(uint32_t now) {
     }
     return;
   }
+  if (currentPage == Page::DiagnosticsHistoryDetail) {
+    if (!touched) return;
+    const SavedScan *scan = savedScanAt(selectedHistoryOrdinal);
+    if (!scan) return;
+    if (inside(point, 620, 160, 70, 40)) {
+      if (historyCodePage) --historyCodePage;
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+    } else if (inside(point, 710, 160, 70, 40)) {
+      if ((historyCodePage + 1) * DIAG_ROWS_PER_PAGE < scan->codeCount)
+        ++historyCodePage;
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+    }
+    return;
+  }
   if (currentPage == Page::Diagnostics) {
     if (!touched) return;
-    for (uint8_t index = 0; index < diagViewIndex(DiagView::Count); ++index) {
+    for (uint8_t index = 0; index < 5; ++index) {
       if (inside(point, 20 + index * 153, 104, 148, 48)) {
-        diagView = static_cast<DiagView>(index);
+        diagView = DIAG_TABS[index];
         diagPage = 0;
         pageNeedsRedraw = true;
         ignoreTouchUntilRelease = true;
         DiagNode &node = diagNodes[selectedDiagNode];
-        if (diagView == DiagView::Active) beginDiagSweep(node.sa);
-        else if (!node.buckets[index].known)
+        if (diagView == DiagView::Active && !diagSweepActive) beginDiagSweep(node.sa);
+        else if (diagView != DiagView::SavedHistory &&
+                 !node.buckets[diagViewIndex(diagView)].known)
           queueDiagRequest(node.sa, diagViewPgn(diagView));
         return;
       }
@@ -1540,31 +1760,50 @@ static void pollTouch(uint32_t now) {
       diagDirty = true;
       ignoreTouchUntilRelease = true;
       DiagNode &node = diagNodes[selectedDiagNode];
-      if (diagView == DiagView::Active) beginDiagSweep(node.sa);
-      else if (!node.buckets[diagViewIndex(diagView)].known)
+      if (diagAutoScan || diagView == DiagView::Active) beginDiagSweep(node.sa);
+      else if (diagView != DiagView::SavedHistory &&
+               !node.buckets[diagViewIndex(diagView)].known)
         queueDiagRequest(node.sa, diagViewPgn(diagView));
-    } else if (inside(point, 330, 158, 55, 44)) {
+    } else if (inside(point, 290, 158, 43, 44)) {
       if (diagPage) --diagPage;
       diagDirty = true;
       ignoreTouchUntilRelease = true;
-    } else if (inside(point, 393, 158, 55, 44)) {
-      DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
-      if ((diagPage + 1) * DIAG_ROWS_PER_PAGE < bucket.count) ++diagPage;
+    } else if (inside(point, 340, 158, 43, 44)) {
+      uint8_t count = diagView == DiagView::SavedHistory ? savedScanCountForSelected() :
+                      diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)].count;
+      if ((diagPage + 1) * DIAG_ROWS_PER_PAGE < count) ++diagPage;
       diagDirty = true;
       ignoreTouchUntilRelease = true;
-    } else if (inside(point, 456, 158, 154, 44)) {
+    } else if (inside(point, 390, 158, 122, 44)) {
       diagPage = 0;
-      if (diagView == DiagView::Active)
+      if (diagView == DiagView::Active || diagView == DiagView::SavedHistory)
         beginDiagSweep(diagNodes[selectedDiagNode].sa);
       else
         queueDiagRequest(diagNodes[selectedDiagNode].sa, diagViewPgn(diagView));
       ignoreTouchUntilRelease = true;
-    } else if (inside(point, 618, 158, 162, 44)) {
+    } else if (inside(point, 520, 158, 125, 44)) {
+      diagAutoScan = !diagAutoScan;
+      if (diagAutoScan && !diagSweepActive)
+        beginDiagSweep(diagNodes[selectedDiagNode].sa);
+      else if (!diagAutoScan) diagSweepActive = false;
+      diagDirty = true;
+      ignoreTouchUntilRelease = true;
+      Serial.printf("DTC automatic sweep %s\n", diagAutoScan ? "ON" : "OFF");
+    } else if (inside(point, 653, 158, 127, 44)) {
       clearSelection = {};
       openPage(Page::DiagnosticsClear);
     } else if (point.x >= 20 && point.x < 780 && point.y >= 211 && point.y < 379) {
       uint8_t row = (point.y - 211) / 42;
       uint8_t index = diagPage * DIAG_ROWS_PER_PAGE + row;
+      if (diagView == DiagView::SavedHistory) {
+        if (row < DIAG_ROWS_PER_PAGE &&
+            point.y < 211 + row * 42 + 39 && savedScanAt(index)) {
+          selectedHistoryOrdinal = index;
+          historyCodePage = 0;
+          openPage(Page::DiagnosticsHistoryDetail);
+        }
+        return;
+      }
       DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
       if (row < DIAG_ROWS_PER_PAGE && index < bucket.count &&
           point.y < 211 + row * 42 + 39 && bucket.codes[index].conversion == 0 &&
@@ -1652,7 +1891,22 @@ void setup() {
       valid = valid && saved.params[index] <= ENGINE_PARAM_COUNT;
     if (valid) engineLayout = saved;
   }
+  historyPrefsReady = historyPrefs.begin("dtcscans", false);
+  if (historyPrefsReady && historyPrefs.getBytesLength("scans") == sizeof(savedHistory)) {
+    SavedHistory loaded = {};
+    historyPrefs.getBytes("scans", &loaded, sizeof(loaded));
+    bool valid = loaded.version == 1 && loaded.count <= MAX_SAVED_SCANS &&
+                 loaded.nextSlot < MAX_SAVED_SCANS && loaded.nextSequence > 0;
+    for (const SavedScan &scan : loaded.scans)
+      valid = valid && scan.codeCount <= MAX_SAVED_CODES;
+    if (valid) savedHistory = loaded;
+  }
+  for (uint8_t i = 0; i < savedHistory.count; ++i) {
+    uint8_t slot = (savedHistory.nextSlot + MAX_SAVED_SCANS - 1 - i) % MAX_SAVED_SCANS;
+    findDiagNode(savedHistory.scans[slot].sa, true);
+  }
   Serial.printf("Engine layout loaded: %u windows\n", engineLayout.count);
+  Serial.printf("Saved DTC scans loaded: %u\n", savedHistory.count);
   canReady = startCan(TWAI_MODE_LISTEN_ONLY);
   canState = canReady ? TWAI_STATE_RUNNING : TWAI_STATE_STOPPED;
   firstCanMs = millis();

@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.7.0 — 2026-11-02 (candidate; not yet flashed)
+
+- Change the Diagnostics tab order to Active (DM1), Inactive (DM2), Emis (DM23), Permanent (DM28), and a new saved LCD History view. DM6 Pending remains part of a full scan and is included in saved snapshots.
+- Add an AUTO OFF/ON button. Automatic five-category scans default to OFF after reboot; ON starts a scan and repeats it ten seconds after each completion while Diagnostics is open. SCAN ALL remains available for a single manual full scan.
+- Save the eight most recent **changed** full-scan snapshots in LCD nonvolatile storage, including source address, trip distance, category counts, and up to 24 SPN/FMI records per snapshot. Identical repeat scans do not write flash. Tap a saved scan for its DTC detail pages.
+- Retain the v0.6.0 selected-module clear controls, confirmation hold, global DIM, and trip/Engine behavior. No clear command has been transmitted during development. Compiled but not yet flashed or verified on the LCD.
+
 ## 0.6.0 — 2026-11-02 (candidate; clear commands not live-tested)
 
 - Add selected-module clear menu: one displayed SPN/FMI via DM22, active category via DM11, history category via DM3, and a sequential active-then-history action.

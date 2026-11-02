@@ -1,0 +1,31 @@
+# Diagnostics scan and saved History — v0.7.0 candidate
+
+## Five tabs
+
+| LCD tab | Data source | Meaning |
+| --- | --- | --- |
+| ACTIVE | J1939 DM1, PGN `FECA` | Currently active DTCs |
+| INACTIVE | J1939 DM2, PGN `FECB` | Previously active DTCs |
+| EMIS | J1939 DM23, PGN `FDB5` | Emission-related, previously MIL-on DTCs |
+| PERMANENT | J1939 DM28, PGN `FD80` | OBD permanent DTCs reported by the module |
+| HISTORY | LCD nonvolatile storage | Completed scan snapshots saved by this dashboard |
+
+J1939 DM6 Pending (`FECF`) is still requested in every full scan and is included in the saved snapshot count and DTC detail. It has no dedicated tab in this layout.
+
+## Scan controls
+
+- Opening ACTIVE performs one full scan of DM1, DM2, DM6, DM23, and DM28 for the selected module.
+- SCAN ALL performs one full scan from any Diagnostics tab.
+- AUTO is OFF at every reboot. Tapping it ON starts a full scan immediately and repeats full scans ten seconds after each completion while Diagnostics remains open. Tapping it OFF stops new automatic scan steps; any already transmitted request may still receive its reply.
+- A live tab other than ACTIVE reads its PGN when first opened if no data is cached. REFRESH requests that one PGN again.
+- Leaving Diagnostics stops automatic scanning. Trip fuel and speed reads still run globally. Engine-only reads remain confined to Engine.
+
+## Saved History
+
+After all five categories reply to a full scan, the LCD compares the source, DTCs, and category counts with the last saved snapshot. It saves a new snapshot only when those data change, so identical ten-second repeats do not write flash. The first complete scan is saved even when all categories contain zero DTCs. A timeout or refusal in any category prevents that incomplete scan from being stored as a complete snapshot.
+
+The LCD retains the eight most recent changed snapshots. Each snapshot stores the selected module source address, an increasing scan number, resettable trip distance at the scan, counts for all five J1939 categories, and up to 24 SPN/FMI/category entries. If more than 24 entries exist, the detail page indicates truncation. HISTORY filters snapshots to the selected source. Tap a snapshot to page through its saved DTC details. These are past observations; they do not reflect current ECM fault state and cannot be selected as a clear target.
+
+The LCD has no verified wall clock in this firmware. The scan number provides order; trip distance is only a travel marker and can return to zero after a trip reset. The History archive is stored separately from trip and Engine window settings in the `dtcscans` NVS namespace. It is not erased by a DM3, DM11, or DM22 acknowledgement.
+
+**Verification status:** v0.7.0 is compiled but has not been flashed to the board. The saved-history UI and NVS persistence still need on-device verification. No DTC clear command has been transmitted during development.

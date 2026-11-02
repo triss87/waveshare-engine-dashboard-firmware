@@ -1,20 +1,20 @@
-# DTC clear controls — v0.6.0 candidate
+# DTC clear controls — v0.6.0 and v0.7.0 candidates
 
 **Status:** compiled only. No DM3, DM11, or DM22 command has been transmitted by this work. The connected ECM's support and source-address allowlist for these operations are unknown. The user will perform the live tests.
 
 ## Scope on the LCD
 
-The Diagnostics source selector chooses the target module. `CLEAR ALL` means the selected module only, and runs **DM11 followed by DM3**. It does not broadcast and does not claim to erase permanent DTCs. The menu offers:
+The Diagnostics source selector chooses the target module. `CLEAR ALL` means the selected module only, and runs **DM11 followed by DM3**. It does not broadcast, erase the LCD's saved History, or claim to erase permanent DTCs. The menu offers:
 
 | Control | Request | Scope |
 | --- | --- | --- |
 | Tap a listed Active DTC, then CLEAR ONE DTC | DM22 control `0x11` | Its SPN/FMI at the selected source |
-| Tap a listed History or Emissions History DTC, then CLEAR ONE DTC | DM22 control `0x01` | Its SPN/FMI at the selected source |
+| Tap a listed Inactive (DM2) or Emis (DM23) DTC, then CLEAR ONE DTC | DM22 control `0x01` | Its SPN/FMI at the selected source |
 | CLEAR ACTIVE | Request DM11 `0xFED3` | Active diagnostic data of the selected source |
-| CLEAR HISTORY | Request DM3 `0xFECC` | Previously active diagnostic data of the selected source |
-| CLEAR ALL | DM11, then DM3 after positive acknowledgement | Active and previously active data of the selected source |
+| CLEAR INACTIVE | Request DM3 `0xFECC` | Previously active diagnostic data of the selected source |
+| CLEAR ALL | DM11, then DM3 after positive acknowledgement | Active and previously active data of the selected source; LCD History is retained |
 
-Pending DM6 and Permanent DM28 are readable but have no separate direct clear control here. The Emissions History tab's individual clear uses the *previously active* DM22 operation. A legacy conversion-method-1 fault cannot be selected because its SPN cannot be safely reconstructed by the current decoder. The actual collateral effects of DM3/DM11 on readiness, freeze frames, counters, pending faults, or emissions-history faults depend on the ECU implementation; a warning appears before sending.
+Pending DM6 and Permanent DM28 have no separate direct clear control here. In v0.7.0, Pending is included in full scans and saved History detail; the saved History tab itself has no clear target. The Emis tab's individual clear uses the *previously active* DM22 operation. A legacy conversion-method-1 fault cannot be selected because its SPN cannot be safely reconstructed by the current decoder. The actual collateral effects of DM3/DM11 on readiness, freeze frames, counters, pending faults, or emissions-history faults depend on the ECU implementation; a warning appears before sending.
 
 ## CAN frames prepared by the firmware
 
