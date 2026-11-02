@@ -1,6 +1,6 @@
 {
   "version": "0.4.0",
-  "status": "flashed and core Diagnostics hardware verified; Active auto-refresh field check pending",
+  "status": "flashed; Diagnostics and final Active/History visual check verified; auto-request timing not serial-measured",
   "date": "2026-11-02",
   "board": "Waveshare ESP32-S3-Touch-LCD-7",
   "fqbn": "esp32:esp32:esp32s3:FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB",
