@@ -6,16 +6,20 @@
 #include "font5x7.h"
 
 // Waveshare ESP32-S3-Touch-LCD-7. CAN is connected to the truck's 250 kbps
-// engine backbone. This firmware transmits only PGN EA00 read requests for
+// engine backbone. This firmware transmits PGN EA00 read requests for
 // FEF2/FEF1, selected Engine parameters, and public diagnostic reads.
-// It never transmits actuator, calibration, or DTC-clear commands.
+// Public J1939 fault clear commands require an explicit confirmation hold.
+// No actuator or calibration commands are transmitted.
 using namespace esp_panel::board;
 using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.5.0";
-enum class Page : uint8_t { Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Diagnostics };
+static constexpr char APP_VERSION[] = "0.6.0";
+enum class Page : uint8_t {
+  Home, TripEconomy, Engine, EnginePicker, Aftertreatment,
+  Diagnostics, DiagnosticsClear, DiagnosticsConfirm
+};
 static Page currentPage = Page::Home;
 static bool pageNeedsRedraw = true;
 static constexpr uint8_t ECM_SA = 0x00;
@@ -32,6 +36,9 @@ static constexpr uint32_t DM2 = 0xFECB;
 static constexpr uint32_t DM6 = 0xFECF;
 static constexpr uint32_t DM23 = 0xFDB5;
 static constexpr uint32_t DM28 = 0xFD80;
+static constexpr uint32_t DM3 = 0xFECC;
+static constexpr uint32_t DM11 = 0xFED3;
+static constexpr uint32_t DM22 = 0xC300;
 static constexpr uint32_t REQUEST_MS = 200;
 static constexpr uint32_t SPEED_REQUEST_MS = 500;
 static constexpr uint32_t CAN_STATUS_MS = 250;
@@ -81,6 +88,32 @@ static uint32_t lastDiagSweepFinishedMs = 0, lastDiagSweepStepMs = 0;
 static uint8_t diagSweepNext = 0, diagSweepSa = ECM_SA;
 static bool diagSweepActive = false;
 static bool diagDirty = true;
+
+enum class ClearKind : uint8_t {
+  None, OneActive, OnePrevious, ActiveCategory, HistoryCategory, AllCategories
+};
+enum class ClearPhase : uint8_t {
+  Idle, Confirm, ReadyToSend, WaitingAck, Complete, Partial, Rejected, TimedOut, SendFailed
+};
+struct ClearSelection {
+  uint32_t spn;
+  uint8_t sa, fmi;
+  DiagView view;
+  bool valid;
+};
+struct ClearJob {
+  uint32_t spn, phaseMs;
+  uint8_t sa, fmi, step, ackCode;
+  ClearKind kind;
+  ClearPhase phase;
+};
+static ClearSelection clearSelection = {};
+static ClearJob clearJob = {};
+static uint32_t clearHoldMs = 0;
+static bool clearHoldLatched = false;
+static float engineRpm = 0;
+static uint32_t lastEngineRpmMs = 0;
+static uint32_t lastClearRpmRequestMs = 0;
 
 enum class EngineParam : uint8_t {
   None, Rpm, CoolantTemp, OilTemp, OilPressure,
@@ -204,6 +237,8 @@ static const char *pageTitle(Page page) {
     case Page::EnginePicker: return "SELECT PARAMETER";
     case Page::Aftertreatment: return "AFTERTREATMENT";
     case Page::Diagnostics: return "DIAGNOSTICS";
+    case Page::DiagnosticsClear: return "CLEAR FAULTS";
+    case Page::DiagnosticsConfirm: return "CONFIRM CLEAR";
   }
   return "DASHBOARD";
 }
@@ -214,12 +249,18 @@ static void drawHeader() {
                          "J1939 250 KBPS / PGN FEF2 / ECM 00" :
                          currentPage == Page::Engine ? "TAP A WINDOW TO CHOOSE ITS DATA" :
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
+                         currentPage == Page::Diagnostics ? "TAP A FAULT ROW TO CLEAR ONE" :
+                         currentPage == Page::DiagnosticsClear ? "SELECT A CLEAR ACTION FOR ONE MODULE" :
+                         currentPage == Page::DiagnosticsConfirm ? "REVIEW TARGET AND HOLD TO CONFIRM" :
                          "SELECT AN AREA / CAN 250 KBPS";
   drawText(24, 57, subtitle, 2, MUTED);
   if (currentPage != Page::Home) {
     fillRect(490, 15, 118, 70, GREEN);
     fillRect(493, 18, 112, 64, CARD);
-    drawText(513, 32, currentPage == Page::EnginePicker ? "BACK" : "HOME", 3, WHITE);
+    bool back = currentPage == Page::EnginePicker ||
+                currentPage == Page::DiagnosticsClear ||
+                currentPage == Page::DiagnosticsConfirm;
+    drawText(513, 32, back ? "BACK" : "HOME", 3, WHITE);
   }
   // DIM is part of the shared header, so it appears on every page.
   fillRect(620, 15, 160, 70, CYAN);
@@ -356,10 +397,10 @@ static bool drawDiagLive(uint32_t now, bool force) {
   DiagBucket &bucket = node.buckets[diagViewIndex(diagView)];
   char buf[44];
 
-  fillRect(20, 158, 185, 44, CARD);
+  fillRect(20, 158, 130, 44, CARD);
   if (node.sa == ECM_SA) snprintf(buf, sizeof(buf), "ECM %02X >", node.sa);
   else snprintf(buf, sizeof(buf), "SA %02X >", node.sa);
-  drawText(35, 171, buf, 2, CYAN);
+  drawText(28, 171, buf, 2, CYAN);
   if (bucket.waiting) snprintf(buf, sizeof(buf), "READING...");
   else if (bucket.timeout) snprintf(buf, sizeof(buf), "NO REPLY");
   else if (bucket.known) {
@@ -372,14 +413,16 @@ static bool drawDiagLive(uint32_t now, bool force) {
       snprintf(buf, sizeof(buf), "%u%s  %u/%u", bucket.count,
                bucket.truncated ? "+" : "", diagPage + 1, pages);
   } else snprintf(buf, sizeof(buf), "NOT READ");
-  drawText(222, 171, buf, 2, bucket.timeout ? AMBER : MUTED);
-  fillRect(405, 158, 72, 44, CARD);
-  drawText(415, 171, "<", 2, WHITE);
-  fillRect(486, 158, 72, 44, CARD);
-  drawText(517, 171, ">", 2, WHITE);
-  fillRect(568, 158, 212, 44, GREEN);
-  drawText(diagView == DiagView::Active ? 610 : 615, 171,
+  drawText(160, 171, buf, 2, bucket.timeout ? AMBER : MUTED);
+  fillRect(330, 158, 55, 44, CARD);
+  drawText(350, 171, "<", 2, WHITE);
+  fillRect(393, 158, 55, 44, CARD);
+  drawText(413, 171, ">", 2, WHITE);
+  fillRect(456, 158, 154, 44, GREEN);
+  drawText(diagView == DiagView::Active ? 481 : 491, 171,
            diagView == DiagView::Active ? "SCAN ALL" : "REFRESH", 2, BG);
+  fillRect(618, 158, 162, 44, AMBER);
+  drawText(663, 171, "CLEAR", 2, BG);
 
   if (!bucket.known || bucket.count == 0) {
     const char *message = bucket.waiting ? "READING FAULTS..." :
@@ -409,6 +452,83 @@ static bool drawDiagLive(uint32_t now, bool force) {
   return true;
 }
 
+static const char *clearKindLabel(ClearKind kind) {
+  switch (kind) {
+    case ClearKind::OneActive: return "ONE ACTIVE DTC";
+    case ClearKind::OnePrevious: return "ONE HISTORY DTC";
+    case ClearKind::ActiveCategory: return "ACTIVE CATEGORY";
+    case ClearKind::HistoryCategory: return "HISTORY CATEGORY";
+    case ClearKind::AllCategories: return "ACTIVE + HISTORY";
+    default: return "NO CLEAR SELECTED";
+  }
+}
+
+static void drawClearCard(int x, int y, const char *title, const char *detail,
+                          uint16_t accent, bool enabled) {
+  fillRect(x, y, 370, 96, CARD);
+  fillRect(x, y, 370, 6, enabled ? accent : MUTED);
+  drawText(x + 20, y + 20, title, 2, enabled ? accent : MUTED);
+  drawText(x + 20, y + 61, detail, 2, MUTED);
+}
+
+static void drawClearMenuStatic() {
+  char buf[44];
+  snprintf(buf, sizeof(buf), "TARGET MODULE: SA %02X", diagNodes[selectedDiagNode].sa);
+  drawText(24, 108, buf, 2, CYAN);
+  drawText(24, 135, "KEY ON / ENGINE OFF / STATIONARY", 2, MUTED);
+  if (clearSelection.valid)
+    snprintf(buf, sizeof(buf), "SPN %lu FMI %u", (unsigned long)clearSelection.spn,
+             clearSelection.fmi);
+  else snprintf(buf, sizeof(buf), "TAP A FAULT ROW FIRST");
+  drawClearCard(20, 165, "CLEAR ONE DTC", buf, CYAN, clearSelection.valid);
+  drawClearCard(410, 165, "CLEAR ACTIVE", "DM11 / ALL ACTIVE", GREEN, true);
+  drawClearCard(20, 273, "CLEAR HISTORY", "DM3 / ALL PREVIOUS", AMBER, true);
+  drawClearCard(410, 273, "CLEAR ALL", "ACTIVE + HISTORY ONLY", WHITE, true);
+  drawText(24, 376, "NO DIRECT PENDING / PERMANENT CLEAR", 1, MUTED);
+}
+
+static void drawClearConfirmStatic() {
+  char buf[60];
+  fillRect(20, 110, 760, 180, CARD);
+  drawText(42, 128, clearKindLabel(clearJob.kind), 3, AMBER);
+  snprintf(buf, sizeof(buf), "TARGET SA %02X", clearJob.sa);
+  drawText(42, 177, buf, 2, WHITE);
+  if (clearJob.kind == ClearKind::OneActive || clearJob.kind == ClearKind::OnePrevious) {
+    snprintf(buf, sizeof(buf), "SPN %lu / FMI %u / DM22", (unsigned long)clearJob.spn,
+             clearJob.fmi);
+  } else if (clearJob.kind == ClearKind::AllCategories) {
+    snprintf(buf, sizeof(buf), "DM11 THEN DM3 / PERMANENT NOT INCLUDED");
+  } else {
+    snprintf(buf, sizeof(buf), "%s / PERMANENT NOT INCLUDED",
+             clearJob.kind == ClearKind::ActiveCategory ? "DM11" : "DM3");
+  }
+  drawText(42, 210, buf, 2, MUTED);
+  drawText(42, 252, "CLEARING MAY RESET READINESS DATA", 2, AMBER);
+
+  if (clearJob.phase == ClearPhase::Confirm) {
+    fillRect(20, 311, 370, 63, CARD);
+    drawText(152, 332, "CANCEL", 2, WHITE);
+    fillRect(410, 311, 370, 63, AMBER);
+    drawText(470, 332, "HOLD 1.5S TO SEND", 2, BG);
+  } else {
+    fillRect(20, 311, 760, 63, CARD);
+    const char *message = "NO RESULT";
+    if (clearJob.phase == ClearPhase::ReadyToSend) message = "WAITING FOR CAN / ECM";
+    else if (clearJob.phase == ClearPhase::WaitingAck)
+      message = clearJob.kind == ClearKind::AllCategories && clearJob.step == 1 ?
+                "SENT DM3 / WAITING FOR ACK" : "SENT / WAITING FOR ACK";
+    else if (clearJob.phase == ClearPhase::Complete) message = "MODULE ACK / VERIFY DTC LIST";
+    else if (clearJob.phase == ClearPhase::Partial) message = "PARTIAL / DM11 ACK / DM3 UNKNOWN";
+    else if (clearJob.phase == ClearPhase::Rejected) {
+      snprintf(buf, sizeof(buf), "MODULE REJECTED / CODE %u", clearJob.ackCode);
+      message = buf;
+    } else if (clearJob.phase == ClearPhase::TimedOut) message = "NO ACK / RESULT UNKNOWN";
+    else if (clearJob.phase == ClearPhase::SendFailed) message = "NOT SENT / CHECK CAN AND SPEED";
+    drawText(42, 332, message, 2,
+             clearJob.phase == ClearPhase::Complete ? GREEN : AMBER);
+  }
+}
+
 static void drawEmptyFolderStatic() {
   fillRect(20, 110, 760, 260, CARD);
   drawText(48, 165, pageTitle(currentPage), 3, WHITE);
@@ -423,6 +543,8 @@ static void drawPageStatic() {
   else if (currentPage == Page::Engine) drawEngineStatic();
   else if (currentPage == Page::EnginePicker) drawEnginePickerStatic();
   else if (currentPage == Page::Diagnostics) drawDiagStatic();
+  else if (currentPage == Page::DiagnosticsClear) drawClearMenuStatic();
+  else if (currentPage == Page::DiagnosticsConfirm) drawClearConfirmStatic();
   else drawEmptyFolderStatic();
   fillRect(20, 388, 760, 2, rgb565(50, 66, 87));
 }
@@ -901,6 +1023,84 @@ static void serviceDiagTimeouts(uint32_t now) {
   }
 }
 
+static uint32_t clearStepPgn() {
+  if (clearJob.kind == ClearKind::OneActive || clearJob.kind == ClearKind::OnePrevious)
+    return DM22;
+  if (clearJob.kind == ClearKind::ActiveCategory) return DM11;
+  if (clearJob.kind == ClearKind::HistoryCategory) return DM3;
+  return clearJob.step == 0 ? DM11 : DM3;
+}
+
+static void invalidateClearedDtcViews() {
+  int index = findDiagNode(clearJob.sa, false);
+  if (index < 0) return;
+  for (uint8_t view = 0; view < diagViewIndex(DiagView::Count); ++view) {
+    DiagBucket &bucket = diagNodes[index].buckets[view];
+    bucket.known = false;
+    bucket.count = 0;
+    bucket.waiting = false;
+    bucket.timeout = false;
+  }
+  diagDirty = true;
+}
+
+static void clearStepAcknowledged() {
+  uint32_t acknowledgedPgn = clearStepPgn();
+  invalidateClearedDtcViews();
+  if (clearJob.kind == ClearKind::AllCategories && clearJob.step == 0) {
+    clearJob.step = 1;
+    clearJob.phase = ClearPhase::ReadyToSend;
+  } else {
+    clearJob.phase = ClearPhase::Complete;
+  }
+  clearJob.phaseMs = millis();
+  pageNeedsRedraw = true;
+  Serial.printf("DTC clear ACK source=%02X pgn=%04lX step=%u\n", clearJob.sa,
+                (unsigned long)acknowledgedPgn, clearJob.step);
+}
+
+static bool handleClearFrame(uint32_t pgn, uint8_t sa, uint8_t destination,
+                             const twai_message_t &message) {
+  if (clearJob.phase != ClearPhase::WaitingAck || sa != clearJob.sa ||
+      (destination != OUR_SA && destination != 0xFF) ||
+      message.data_length_code != 8) return false;
+  const uint8_t *data = message.data;
+  uint32_t target = clearStepPgn();
+  if (pgn == 0xE800) {
+    uint32_t ackTarget = data[5] | (uint32_t(data[6]) << 8) |
+                         (uint32_t(data[7]) << 16);
+    if (ackTarget != target) return false;
+    if (target == DM22 && data[0] == 0) return true; // DM22 needs its own DTC ACK.
+    if (data[0] == 0) clearStepAcknowledged();
+    else {
+      clearJob.ackCode = data[0];
+      clearJob.phase = clearJob.kind == ClearKind::AllCategories && clearJob.step == 1 ?
+                       ClearPhase::Partial : ClearPhase::Rejected;
+      pageNeedsRedraw = true;
+      Serial.printf("DTC clear NACK source=%02X pgn=%04lX code=%u\n", sa,
+                    (unsigned long)target, data[0]);
+    }
+    return true;
+  }
+  if (pgn != DM22 || target != DM22) return false;
+  uint32_t spn = data[5] | (uint32_t(data[6]) << 8) |
+                 (uint32_t(data[7] >> 5) << 16);
+  uint8_t fmi = data[7] & 0x1F;
+  if (spn != clearJob.spn || fmi != clearJob.fmi) return false;
+  bool active = clearJob.kind == ClearKind::OneActive;
+  uint8_t positive = active ? 0x12 : 0x02;
+  uint8_t negative = active ? 0x13 : 0x03;
+  if (data[0] == positive) clearStepAcknowledged();
+  else if (data[0] == negative) {
+    clearJob.ackCode = data[1];
+    clearJob.phase = ClearPhase::Rejected;
+    pageNeedsRedraw = true;
+    Serial.printf("DM22 negative source=%02X SPN=%lu FMI=%u code=%u\n", sa,
+                  (unsigned long)spn, fmi, data[1]);
+  }
+  return true;
+}
+
 static void receiveCan() {
   twai_message_t msg;
   int count = 0;
@@ -912,11 +1112,19 @@ static void receiveCan() {
     uint8_t destination = ((msg.identifier >> 16) & 0xFF) < 0xF0 ?
                           (msg.identifier >> 8) & 0xFF : 0xFF;
     if (sa == OUR_SA && !activeRequests) sourceConflict = true;
-    handleDiagFrame(pgn, sa, destination, msg);
+    if (!handleClearFrame(pgn, sa, destination, msg))
+      handleDiagFrame(pgn, sa, destination, msg);
     if (sa != ECM_SA) continue;
     if (pgn == F004) {
       ecmSeen = true;
       lastEcmMs = millis();
+      if (msg.data_length_code >= 5) {
+        uint16_t rawRpm = msg.data[3] | (uint16_t(msg.data[4]) << 8);
+        if (rawRpm < 0xFA00) {
+          engineRpm = rawRpm * 0.125f;
+          lastEngineRpmMs = millis();
+        }
+      }
     }
     decodeSelectedEngineFrame(pgn, msg);
     if (pgn == FEF1 && msg.data_length_code >= 3) {
@@ -959,8 +1167,77 @@ static bool requestPgnTo(uint32_t pgn, uint8_t destination) {
 
 static bool requestPgn(uint32_t pgn) { return requestPgnTo(pgn, ECM_SA); }
 
+static void serviceClearJob(uint32_t now) {
+  if (clearJob.phase == ClearPhase::WaitingAck) {
+    if (now - clearJob.phaseMs > 5000) {
+      clearJob.phase = clearJob.kind == ClearKind::AllCategories && clearJob.step == 1 ?
+                       ClearPhase::Partial : ClearPhase::TimedOut;
+      pageNeedsRedraw = true;
+      Serial.printf("DTC clear ACK timeout source=%02X pgn=%04lX\n", clearJob.sa,
+                    (unsigned long)clearStepPgn());
+    }
+    return;
+  }
+  if (clearJob.phase != ClearPhase::ReadyToSend) return;
+  // Clear traffic never overlaps an outstanding diagnostic read or TP session.
+  if (diagQuery.active) {
+    if (now - clearJob.phaseMs <= 6000) return;
+    clearJob.phase = clearJob.kind == ClearKind::AllCategories && clearJob.step == 1 ?
+                     ClearPhase::Partial : ClearPhase::SendFailed;
+    pageNeedsRedraw = true;
+    return;
+  }
+  bool freshEcm = ecmSeen && now - lastEcmMs <= 1500;
+  bool stationary = lastSpeedMs && now - lastSpeedMs <= 1500 && speedKmH < 0.5f;
+  bool engineOff = lastEngineRpmMs && now - lastEngineRpmMs <= 1500 && engineRpm < 0.5f;
+  if (freshEcm && activeRequests && canState == TWAI_STATE_RUNNING && !engineOff &&
+      now - lastClearRpmRequestMs >= 1000) {
+    lastClearRpmRequestMs = now;
+    requestPgnTo(F004, ECM_SA);
+  }
+  if (!activeRequests || sourceConflict || canState != TWAI_STATE_RUNNING ||
+      !freshEcm || !stationary || !engineOff) {
+    if (now - clearJob.phaseMs <= 6000) return;
+    clearJob.phase = clearJob.kind == ClearKind::AllCategories && clearJob.step == 1 ?
+                     ClearPhase::Partial : ClearPhase::SendFailed;
+    pageNeedsRedraw = true;
+    Serial.println("DTC clear NOT sent: CAN, ECM, speed, or RPM gate");
+    return;
+  }
+  uint32_t target = clearStepPgn();
+  bool sent = false;
+  if (target == DM22) {
+    twai_message_t msg = {};
+    msg.identifier = 0x18C30000 | (uint32_t(clearJob.sa) << 8) | OUR_SA;
+    msg.extd = 1;
+    msg.data_length_code = 8;
+    msg.data[0] = clearJob.kind == ClearKind::OneActive ? 0x11 : 0x01;
+    for (uint8_t i = 1; i <= 4; ++i) msg.data[i] = 0xFF;
+    msg.data[5] = clearJob.spn & 0xFF;
+    msg.data[6] = (clearJob.spn >> 8) & 0xFF;
+    msg.data[7] = ((clearJob.spn >> 16) & 0x07) << 5 | (clearJob.fmi & 0x1F);
+    sent = twai_transmit(&msg, pdMS_TO_TICKS(5)) == ESP_OK;
+  } else {
+    sent = requestPgnTo(target, clearJob.sa);
+  }
+  if (!sent) {
+    clearJob.phase = clearJob.kind == ClearKind::AllCategories && clearJob.step == 1 ?
+                     ClearPhase::Partial : ClearPhase::SendFailed;
+    Serial.printf("DTC clear transmit failed source=%02X pgn=%04lX\n", clearJob.sa,
+                  (unsigned long)target);
+  } else {
+    clearJob.phase = ClearPhase::WaitingAck;
+    Serial.printf("DTC clear sent source=%02X pgn=%04lX step=%u\n", clearJob.sa,
+                  (unsigned long)target, clearJob.step);
+  }
+  clearJob.phaseMs = now;
+  pageNeedsRedraw = true;
+}
+
 static void serviceDiagRequest(uint32_t now) {
-  if (!diagPending.queued || diagQuery.active || !activeRequests ||
+  if (currentPage != Page::Diagnostics || !diagPending.queued || diagQuery.active ||
+      clearJob.phase == ClearPhase::ReadyToSend ||
+      clearJob.phase == ClearPhase::WaitingAck || !activeRequests ||
       canState != TWAI_STATE_RUNNING || sourceConflict) return;
   if (diagPending.sa == ECM_SA && (!ecmSeen || now - lastEcmMs > 3000)) return;
   if (!requestPgnTo(diagPending.pgn, diagPending.sa)) return;
@@ -1081,11 +1358,17 @@ static bool inside(const TouchPoint &point, int x, int y, int w, int h) {
 
 static void openPage(Page page) {
   if (page == currentPage) return;
+  if (page == Page::DiagnosticsClear) {
+    diagSweepActive = false;
+    diagPending.queued = false;
+  }
   currentPage = page;
   pageNeedsRedraw = true;
   ignoreTouchUntilRelease = true;
   resetHoldMs = 0;
   resetLatched = false;
+  clearHoldMs = 0;
+  clearHoldLatched = false;
   if (page == Page::Diagnostics) {
     diagPage = 0;
     DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
@@ -1130,7 +1413,12 @@ static void pollTouch(uint32_t now) {
     return;
   }
   if (touched && currentPage != Page::Home && inside(point, 490, 15, 118, 70)) {
-    openPage(currentPage == Page::EnginePicker ? Page::Engine : Page::Home);
+    if (currentPage == Page::DiagnosticsConfirm) {
+      if (clearJob.phase == ClearPhase::Confirm) openPage(Page::DiagnosticsClear);
+      else if (clearJob.phase != ClearPhase::ReadyToSend &&
+               clearJob.phase != ClearPhase::WaitingAck) openPage(Page::Diagnostics);
+    } else if (currentPage == Page::DiagnosticsClear) openPage(Page::Diagnostics);
+    else openPage(currentPage == Page::EnginePicker ? Page::Engine : Page::Home);
     return;
   }
   if (currentPage == Page::Home) {
@@ -1191,6 +1479,46 @@ static void pollTouch(uint32_t now) {
     }
     return;
   }
+  if (currentPage == Page::DiagnosticsClear) {
+    if (!touched) return;
+    ClearKind kind = ClearKind::None;
+    if (inside(point, 20, 165, 370, 96) && clearSelection.valid)
+      kind = clearSelection.view == DiagView::Active ?
+             ClearKind::OneActive : ClearKind::OnePrevious;
+    else if (inside(point, 410, 165, 370, 96)) kind = ClearKind::ActiveCategory;
+    else if (inside(point, 20, 273, 370, 96)) kind = ClearKind::HistoryCategory;
+    else if (inside(point, 410, 273, 370, 96)) kind = ClearKind::AllCategories;
+    if (kind != ClearKind::None) {
+      clearJob = {clearSelection.spn, now, diagNodes[selectedDiagNode].sa,
+                  clearSelection.fmi, 0, 0, kind, ClearPhase::Confirm};
+      openPage(Page::DiagnosticsConfirm);
+    }
+    return;
+  }
+  if (currentPage == Page::DiagnosticsConfirm) {
+    if (clearJob.phase != ClearPhase::Confirm) return;
+    if (touched && inside(point, 20, 311, 370, 63)) {
+      openPage(Page::DiagnosticsClear);
+      return;
+    }
+    bool holdHit = touched && inside(point, 410, 311, 370, 63);
+    if (!holdHit) {
+      clearHoldMs = 0;
+      clearHoldLatched = false;
+      return;
+    }
+    if (!clearHoldMs) clearHoldMs = now;
+    if (!clearHoldLatched && now - clearHoldMs >= 1500) {
+      clearHoldLatched = true;
+      clearJob.phase = ClearPhase::ReadyToSend;
+      clearJob.phaseMs = now;
+      ignoreTouchUntilRelease = true;
+      pageNeedsRedraw = true;
+      Serial.printf("DTC clear confirmed source=%02X kind=%u\n", clearJob.sa,
+                    static_cast<unsigned>(clearJob.kind));
+    }
+    return;
+  }
   if (currentPage == Page::Diagnostics) {
     if (!touched) return;
     for (uint8_t index = 0; index < diagViewIndex(DiagView::Count); ++index) {
@@ -1206,7 +1534,7 @@ static void pollTouch(uint32_t now) {
         return;
       }
     }
-    if (inside(point, 20, 158, 185, 44)) {
+    if (inside(point, 20, 158, 130, 44)) {
       selectedDiagNode = (selectedDiagNode + 1) % diagNodeCount;
       diagPage = 0;
       diagDirty = true;
@@ -1215,22 +1543,38 @@ static void pollTouch(uint32_t now) {
       if (diagView == DiagView::Active) beginDiagSweep(node.sa);
       else if (!node.buckets[diagViewIndex(diagView)].known)
         queueDiagRequest(node.sa, diagViewPgn(diagView));
-    } else if (inside(point, 405, 158, 72, 44)) {
+    } else if (inside(point, 330, 158, 55, 44)) {
       if (diagPage) --diagPage;
       diagDirty = true;
       ignoreTouchUntilRelease = true;
-    } else if (inside(point, 486, 158, 72, 44)) {
+    } else if (inside(point, 393, 158, 55, 44)) {
       DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
       if ((diagPage + 1) * DIAG_ROWS_PER_PAGE < bucket.count) ++diagPage;
       diagDirty = true;
       ignoreTouchUntilRelease = true;
-    } else if (inside(point, 568, 158, 212, 44)) {
+    } else if (inside(point, 456, 158, 154, 44)) {
       diagPage = 0;
       if (diagView == DiagView::Active)
         beginDiagSweep(diagNodes[selectedDiagNode].sa);
       else
         queueDiagRequest(diagNodes[selectedDiagNode].sa, diagViewPgn(diagView));
       ignoreTouchUntilRelease = true;
+    } else if (inside(point, 618, 158, 162, 44)) {
+      clearSelection = {};
+      openPage(Page::DiagnosticsClear);
+    } else if (point.x >= 20 && point.x < 780 && point.y >= 211 && point.y < 379) {
+      uint8_t row = (point.y - 211) / 42;
+      uint8_t index = diagPage * DIAG_ROWS_PER_PAGE + row;
+      DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
+      if (row < DIAG_ROWS_PER_PAGE && index < bucket.count &&
+          point.y < 211 + row * 42 + 39 && bucket.codes[index].conversion == 0 &&
+          (diagView == DiagView::Active || diagView == DiagView::Previous ||
+           diagView == DiagView::EmissionsHistory)) {
+        const DiagDtc &dtc = bucket.codes[index];
+        clearSelection = {dtc.spn, diagNodes[selectedDiagNode].sa, dtc.fmi,
+                          diagView, true};
+        openPage(Page::DiagnosticsClear);
+      }
     }
     return;
   }
@@ -1347,6 +1691,7 @@ void loop() {
     serviceDiagTimeouts(now);
     serviceDiagRequest(now);
     serviceDiagSweep(now);
+    serviceClearJob(now);
   }
   integrateTrip(now);
   pollTouch(now);

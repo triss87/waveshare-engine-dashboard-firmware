@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.6.0 — 2026-11-02 (candidate; clear commands not live-tested)
+
+- Add selected-module clear menu: one displayed SPN/FMI via DM22, active category via DM11, history category via DM3, and a sequential active-then-history action.
+- Require a 1.5-second confirmation hold, fresh zero speed and RPM, live ECM/CAN, and a matching acknowledgement. Show rejection, timeout, and incomplete two-step results distinctly.
+- Do not offer a direct Pending or Permanent clear. The two-step action does not claim to clear Permanent entries. Source-address authorization and actual ECM support remain unverified.
+- Compiled for the 8 MB Waveshare ESP32-S3. The user reserved live clear-command testing for themselves. No clear command was transmitted during development. This candidate is not tagged as a verified release.
+
 ## 0.5.0 — 2026-11-02
 
 - While Diagnostics > Active is open, request all five read-only fault categories from the selected source, one at a time: DM1, DM2, DM6, DM23, and DM28. Repeat the sweep ten seconds after it completes.
