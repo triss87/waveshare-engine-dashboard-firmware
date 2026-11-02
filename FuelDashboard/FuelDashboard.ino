@@ -14,7 +14,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.3.2";
+static constexpr char APP_VERSION[] = "0.3.3";
 enum class Page : uint8_t { Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Diagnostics };
 static Page currentPage = Page::Home;
 static bool pageNeedsRedraw = true;
@@ -564,8 +564,14 @@ static void pollEngineRequests(uint32_t now) {
 static void saveTrip() {
   if (!tripDirty) return;
   trip.version = 1;
-  if (prefs.putBytes("state", &trip, sizeof(trip)) == sizeof(trip)) tripDirty = false;
+  uint32_t started = millis();
+  Serial.printf("Trip NVS save begin ms=%lu\n", (unsigned long)started);
+  size_t saved = prefs.putBytes("state", &trip, sizeof(trip));
+  if (saved == sizeof(trip)) tripDirty = false;
   lastSaveMs = millis();
+  Serial.printf("Trip NVS save end ms=%lu duration_ms=%lu bytes=%u\n",
+                (unsigned long)lastSaveMs, (unsigned long)(lastSaveMs - started),
+                (unsigned)saved);
 }
 
 static void saveEngineLayout() {

@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.3.3 — 2026-11-02 (hardware verification pending)
+
+- Build the partial-refresh dashboard with an isolated ESP32 3.2.0 high-performance SDK that enables 64-byte cache lines and PSRAM XIP for the RGB bounce buffer.
+- Log the start and duration of each trip-data NVS save to correlate flash writes with visual drift.
+- Retain the v0.3.2 partial-screen updates, global trip/CAN behavior, and 20-line RGB bounce buffer.
+
 ## 0.3.2 — 2026-11-02 (hardware verification pending)
 
 - Replaced repeated full-screen RGB copies with narrow updates for live values and footer; full-screen copy now occurs only on page changes or layout edits.
