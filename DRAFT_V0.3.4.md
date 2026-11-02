@@ -1,0 +1,9 @@
+# CAN disconnect/reconnect recovery — v0.3.4 candidate
+
+The user observed that unplugging the CAN wires makes the gauges go stale and they do not resume after reconnecting them. The v0.3.3 firmware switches from listen-only mode to normal mode for read requests, but did not inspect the TWAI controller state. With an open bus, requests can fail for lack of acknowledgement until TWAI enters bus-off. A bus-off controller requires explicit recovery and restart; simply reconnecting the wires does not resume it. This is the likely cause, pending a physical disconnect/reconnect test.
+
+The v0.3.4 code checks TWAI status every 250 ms. On bus-off it calls `twai_initiate_recovery()`. When recovery returns the driver to STOPPED, it calls `twai_start()`. It also retries a failed initialization or mode switch. FEF1/FEF2 and Engine read requests are sent only when the controller is RUNNING and ECM PGN F004 has been seen within three seconds. The footer reports CAN recovery, and serial diagnostics report state and recovery count. The existing stale-data checks prevent trip accumulation while the bus is disconnected.
+
+Build: isolated Arduino ESP32 core 3.2.0 plus `esp32-3.2.0-h` high-performance SDK, same board FQBN and display settings as v0.3.3. The app binary is `drafts/v0.3.4/FuelDashboard.ino.bin`, 462,064 bytes, SHA-256 `1AA8E0C9622960E2E659915143987208794B9024E032D91FDA9C6533DBC105D2`. Matching bootloader and partition hashes are unchanged from v0.3.3. The image is compiled but has not yet been flashed or hardware tested.
+
+Validation after app-only flash at `0x10000`: confirm Home and Engine values, unplug CAN wires while the truck is stationary, observe stale gauges and a CAN recovery count, reconnect CAN, and verify fresh FEF1/FEF2 plus selected Engine values resume without resetting the LCD. Confirm the trip total does not increase from stale data during the disconnect. Keep the truck stationary for this test.

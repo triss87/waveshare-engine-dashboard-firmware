@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.3.4 — 2026-11-02 (hardware verification pending)
+
+- Recover the ESP32 CAN controller after it enters bus-off when the CAN wires are disconnected.
+- Resume read requests only after fresh ECM traffic returns, preventing repeat bus-off while the bus is unplugged.
+- Show the controller recovery state in the footer and include its state and recovery count in serial diagnostics.
+- Retain the v0.3.3 high-performance display SDK and existing trip, Engine, DIM, and touch behavior.
+
 ## 0.3.3 — 2026-11-02 (hardware verification pending)
 
 - Build the partial-refresh dashboard with an isolated ESP32 3.2.0 high-performance SDK that enables 64-byte cache lines and PSRAM XIP for the RGB bounce buffer.

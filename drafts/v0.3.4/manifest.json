@@ -1,0 +1,15 @@
+{
+  "version": "0.3.4",
+  "status": "compiled; hardware verification pending",
+  "date": "2026-11-02",
+  "board": "Waveshare ESP32-S3-Touch-LCD-7",
+  "fqbn": "esp32:esp32:esp32s3:FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB",
+  "arduino_esp32_core": "3.2.0",
+  "sdk_variant": "esp32-3.2.0-h",
+  "app_flash_offset": "0x10000",
+  "app_binary": "FuelDashboard.ino.bin",
+  "app_binary_size_bytes": 462064,
+  "app_binary_sha256": "1AA8E0C9622960E2E659915143987208794B9024E032D91FDA9C6533DBC105D2",
+  "bootloader_sha256": "FF3D579F93B41D6A504924F6BA97837AC4178494604981D3965BC2594867F958",
+  "partition_sha256": "1D9CCA96DE0FE07AD7FC0648B9878DDECD9CE565E38B589AD20FEA698ED4C80C"
+}

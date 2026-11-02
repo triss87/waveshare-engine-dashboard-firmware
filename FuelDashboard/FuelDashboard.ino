@@ -14,7 +14,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.3.3";
+static constexpr char APP_VERSION[] = "0.3.4";
 enum class Page : uint8_t { Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Diagnostics };
 static Page currentPage = Page::Home;
 static bool pageNeedsRedraw = true;
@@ -30,6 +30,7 @@ static constexpr uint32_t FCFD = 0xFCFD;
 static constexpr uint32_t REQUEST_ID = 0x18EA00F8;
 static constexpr uint32_t REQUEST_MS = 200;
 static constexpr uint32_t SPEED_REQUEST_MS = 500;
+static constexpr uint32_t CAN_STATUS_MS = 250;
 static constexpr uint32_t ENGINE_FAST_REQUEST_MS = 200;
 static constexpr uint32_t ENGINE_SLOW_REQUEST_MS = 1000;
 static constexpr uint32_t STALE_MS = 1600;
@@ -72,6 +73,9 @@ static TripData trip = {1, 0, 0};
 static bool tripDirty = false;
 static bool canReady = false;
 static bool activeRequests = false;
+static twai_state_t canState = TWAI_STATE_STOPPED;
+static uint32_t lastCanStatusMs = 0;
+static uint32_t canRecoveryCount = 0;
 static bool sourceConflict = false;
 static bool ecmSeen = false;
 static uint32_t firstCanMs = 0;
@@ -349,6 +353,9 @@ static void drawFooter(uint32_t now) {
   fillRect(20, 399, 760, 74, BG);
   if (sourceConflict) drawText(24, 403, "SOURCE F8 IN USE - PASSIVE ONLY", 2, AMBER);
   else if (!canReady) drawText(24, 403, "CAN INIT FAILED", 2, AMBER);
+  else if (canState == TWAI_STATE_BUS_OFF || canState == TWAI_STATE_RECOVERING)
+    drawText(24, 403, "CAN BUS RECOVERING", 2, AMBER);
+  else if (canState == TWAI_STATE_STOPPED) drawText(24, 403, "CAN RESTARTING", 2, AMBER);
   else if (!ecmSeen || now - lastEcmMs > 3000) drawText(24, 403, "WAITING FOR ECM TRAFFIC", 2, AMBER);
   else if (!fresh && activeRequests) drawText(24, 403, "REQUESTING FEF2 - WAITING FOR REPLY", 2, AMBER);
   else if (!fresh) drawText(24, 403, "LISTENING FOR FEF2", 2, AMBER);
@@ -414,10 +421,56 @@ static bool startCan(twai_mode_t mode) {
   return true;
 }
 
+static void serviceCan(uint32_t now) {
+  if (now - lastCanStatusMs < CAN_STATUS_MS) return;
+  lastCanStatusMs = now;
+  if (!canReady) {
+    // Also retry a failed initial installation or a failed mode switch.
+    if (now - firstCanMs < 2000) return;
+    firstCanMs = now;
+    canReady = startCan(TWAI_MODE_LISTEN_ONLY);
+    if (canReady) {
+      activeRequests = false;
+      canState = TWAI_STATE_RUNNING;
+      Serial.println("CAN listen-only restarted");
+    }
+    return;
+  }
+
+  twai_status_info_t status = {};
+  if (twai_get_status_info(&status) != ESP_OK) {
+    Serial.println("CAN status unavailable; reinstalling");
+    twai_stop();
+    twai_driver_uninstall();
+    canReady = false;
+    canState = TWAI_STATE_STOPPED;
+    activeRequests = false;
+    firstCanMs = now;
+    return;
+  }
+  canState = status.state;
+  if (status.state == TWAI_STATE_BUS_OFF) {
+    if (twai_initiate_recovery() == ESP_OK) {
+      ++canRecoveryCount;
+      canState = TWAI_STATE_RECOVERING;
+      Serial.printf("CAN bus-off recovery started count=%lu tx_failed=%lu bus_errors=%lu\n",
+                    (unsigned long)canRecoveryCount,
+                    (unsigned long)status.tx_failed_count,
+                    (unsigned long)status.bus_error_count);
+    }
+  } else if (status.state == TWAI_STATE_STOPPED) {
+    if (twai_start() == ESP_OK) {
+      canState = TWAI_STATE_RUNNING;
+      Serial.println("CAN recovery complete; controller restarted");
+    }
+  }
+}
+
 static bool switchToRequests() {
   twai_stop();
   twai_driver_uninstall();
   canReady = startCan(TWAI_MODE_NORMAL);
+  canState = canReady ? TWAI_STATE_RUNNING : TWAI_STATE_STOPPED;
   activeRequests = canReady;
   lastFuelRequestMs = millis() - REQUEST_MS;
   lastSpeedRequestMs = millis() - SPEED_REQUEST_MS;
@@ -504,7 +557,8 @@ static void receiveCan() {
 }
 
 static bool requestPgn(uint32_t pgn) {
-  if (!activeRequests || sourceConflict) return false;
+  if (!activeRequests || sourceConflict || canState != TWAI_STATE_RUNNING ||
+      !ecmSeen || millis() - lastEcmMs > 3000) return false;
   twai_message_t msg = {};
   msg.identifier = REQUEST_ID;
   msg.extd = 1;
@@ -777,6 +831,7 @@ void setup() {
   }
   Serial.printf("Engine layout loaded: %u windows\n", engineLayout.count);
   canReady = startCan(TWAI_MODE_LISTEN_ONLY);
+  canState = canReady ? TWAI_STATE_RUNNING : TWAI_STATE_STOPPED;
   firstCanMs = millis();
   Serial.println(canReady ? "CAN listen-only 250000" : "CAN init failed");
   drawLive();
@@ -784,20 +839,27 @@ void setup() {
 
 void loop() {
   uint32_t now = millis();
+  serviceCan(now);
   if (canReady) {
     receiveCan();
     // Allow broadcast traffic first. If this ECM does not broadcast FEF2,
     // switch to the same read-only request that worked on COM4.
-    if (!activeRequests && !sourceConflict && ecmSeen && now - firstCanMs >= 3000 &&
+    if (!activeRequests && !sourceConflict && ecmSeen && now - lastEcmMs <= 3000 &&
+        now - firstCanMs >= 3000 &&
         ((!lastFuelMs || now - lastFuelMs > 2000) ||
          (!lastSpeedMs || now - lastSpeedMs > 2000) || engineNeedsRequests(now))) {
       switchToRequests();
     }
-    if (activeRequests && now - lastFuelRequestMs >= REQUEST_MS) {
+    // Wait for a fresh ECM heartbeat after reconnecting. Transmitting into a
+    // disconnected bus accumulates ACK errors and puts TWAI back into bus-off.
+    bool ecmOnline = ecmSeen && now - lastEcmMs <= 3000;
+    if (activeRequests && canState == TWAI_STATE_RUNNING && ecmOnline &&
+        now - lastFuelRequestMs >= REQUEST_MS) {
       lastFuelRequestMs = now;
       if (!lastFuelMs || now - lastFuelMs > 150) requestPgn(FEF2);
     }
-    if (activeRequests && now - lastSpeedRequestMs >= SPEED_REQUEST_MS) {
+    if (activeRequests && canState == TWAI_STATE_RUNNING && ecmOnline &&
+        now - lastSpeedRequestMs >= SPEED_REQUEST_MS) {
       lastSpeedRequestMs = now;
       if (!lastSpeedMs || now - lastSpeedMs > 300) requestPgn(FEF1);
     }
@@ -814,11 +876,14 @@ void loop() {
   }
   if (now - lastSerialMs >= 1000) {
     lastSerialMs = now;
-    Serial.printf("CAN %s page=%s engine_requests=%lu frames=%lu ECM=%u FEF2_age=%lu FEF1_age=%lu rate=%.2f speed=%.2f trip_km=%.3f trip_L=%.3f trip_kmL=%.2f instant=%.2f ecm_average=%.2f\n",
-                  activeRequests ? "request" : "listen", pageTitle(currentPage),
+    Serial.printf("CAN %s state=%u recoveries=%lu page=%s engine_requests=%lu frames=%lu ECM=%u FEF2_age=%lu FEF1_age=%lu rate=%.2f speed=%.2f trip_km=%.3f trip_L=%.3f trip_kmL=%.2f instant=%.2f ecm_average=%.2f\n",
+                  activeRequests ? "request" : "listen",
+                  (unsigned)canState, (unsigned long)canRecoveryCount,
+                  pageTitle(currentPage),
                   (unsigned long)engineRequestCount,
                   (unsigned long)frameCount,
-                  ecmSeen ? 1 : 0, lastFuelMs ? (unsigned long)(now - lastFuelMs) : 999999UL,
+                  ecmSeen && now - lastEcmMs <= 3000 ? 1 : 0,
+                  lastFuelMs ? (unsigned long)(now - lastFuelMs) : 999999UL,
                   lastSpeedMs ? (unsigned long)(now - lastSpeedMs) : 999999UL,
                   fuelLph, speedKmH, trip.km, trip.liters,
                   trip.liters > 0.00001 ? trip.km / trip.liters : 0.0,
