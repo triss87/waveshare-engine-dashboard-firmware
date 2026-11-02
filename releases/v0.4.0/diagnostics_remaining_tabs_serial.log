@@ -1,0 +1,105 @@
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=8934 ECM=1 FEF2_age=98 FEF1_age=270 rate=3.50 speed=0.00 trip_km=8.900 trip_L=14.851 trip_kmL=0.60 instant=0.00 ecm_average=2.09
+DTC read queued source=00 pgn=FECF
+DTC request sent source=00 pgn=FECF
+DTC response source=00 pgn=FECF count=0 bytes=8
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=9032 ECM=1 FEF2_age=100 FEF1_age=244 rate=3.30 speed=0.00 trip_km=8.900 trip_L=14.852 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=9129 ECM=1 FEF2_age=95 FEF1_age=246 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.853 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=9226 ECM=1 FEF2_age=96 FEF1_age=246 rate=2.60 speed=0.00 trip_km=8.900 trip_L=14.854 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=9323 ECM=1 FEF2_age=97 FEF1_age=241 rate=2.40 speed=0.00 trip_km=8.900 trip_L=14.855 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=9420 ECM=1 FEF2_age=92 FEF1_age=242 rate=2.25 speed=0.00 trip_km=8.900 trip_L=14.855 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=9517 ECM=1 FEF2_age=93 FEF1_age=242 rate=2.15 speed=0.00 trip_km=8.900 trip_L=14.856 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=9613 ECM=1 FEF2_age=88 FEF1_age=242 rate=2.00 speed=0.00 trip_km=8.900 trip_L=14.857 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=9710 ECM=1 FEF2_age=88 FEF1_age=238 rate=2.25 speed=0.00 trip_km=8.900 trip_L=14.857 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+DTC read queued source=00 pgn=FDB5
+DTC request sent source=00 pgn=FDB5
+DTC response source=00 pgn=FDB5 count=7 bytes=30
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=9813 ECM=1 FEF2_age=82 FEF1_age=228 rate=2.35 speed=0.00 trip_km=8.900 trip_L=14.858 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=9910 ECM=1 FEF2_age=78 FEF1_age=228 rate=2.40 speed=0.00 trip_km=8.900 trip_L=14.858 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10007 ECM=1 FEF2_age=80 FEF1_age=230 rate=2.15 speed=0.00 trip_km=8.900 trip_L=14.859 trip_kmL=0.60 instant=0.00 ecm_average=2.09
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10104 ECM=1 FEF2_age=80 FEF1_age=225 rate=2.55 speed=0.00 trip_km=8.900 trip_L=14.860 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+DTC read queued source=00 pgn=FD80
+DTC request sent source=00 pgn=FD80
+DTC response source=00 pgn=FD80 count=0 bytes=8
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10200 ECM=1 FEF2_age=180 FEF1_age=80 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.861 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10297 ECM=1 FEF2_age=180 FEF1_age=79 rate=3.30 speed=0.00 trip_km=8.900 trip_L=14.862 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10394 ECM=1 FEF2_age=121 FEF1_age=22 rate=2.60 speed=0.00 trip_km=8.900 trip_L=14.862 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10491 ECM=1 FEF2_age=116 FEF1_age=22 rate=2.70 speed=0.00 trip_km=8.900 trip_L=14.863 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10588 ECM=1 FEF2_age=118 FEF1_age=24 rate=2.75 speed=0.00 trip_km=8.900 trip_L=14.864 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10685 ECM=1 FEF2_age=113 FEF1_age=18 rate=3.20 speed=0.00 trip_km=8.900 trip_L=14.865 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10782 ECM=1 FEF2_age=114 FEF1_age=18 rate=3.15 speed=0.00 trip_km=8.900 trip_L=14.866 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10878 ECM=1 FEF2_age=109 FEF1_age=18 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.867 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=10975 ECM=1 FEF2_age=108 FEF1_age=18 rate=3.30 speed=0.00 trip_km=8.900 trip_L=14.868 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=11072 ECM=1 FEF2_age=109 FEF1_age=19 rate=3.20 speed=0.00 trip_km=8.900 trip_L=14.869 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=11169 ECM=1 FEF2_age=110 FEF1_age=20 rate=3.30 speed=0.00 trip_km=8.900 trip_L=14.870 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=11266 ECM=1 FEF2_age=105 FEF1_age=19 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.870 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=11363 ECM=1 FEF2_age=106 FEF1_age=16 rate=3.35 speed=0.00 trip_km=8.900 trip_L=14.871 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=11460 ECM=1 FEF2_age=101 FEF1_age=17 rate=3.30 speed=0.00 trip_km=8.900 trip_L=14.872 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+Trip NVS save begin ms=120007
+Trip NVS save end ms=120012 duration_ms=5 bytes=24
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=11556 ECM=1 FEF2_age=96 FEF1_age=16 rate=3.30 speed=0.00 trip_km=8.900 trip_L=14.873 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=11653 ECM=1 FEF2_age=97 FEF1_age=16 rate=3.40 speed=0.00 trip_km=8.900 trip_L=14.874 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=11750 ECM=1 FEF2_age=92 FEF1_age=12 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.875 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=11847 ECM=1 FEF2_age=92 FEF1_age=12 rate=3.40 speed=0.00 trip_km=8.900 trip_L=14.876 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=11944 ECM=1 FEF2_age=88 FEF1_age=12 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.877 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=12041 ECM=1 FEF2_age=88 FEF1_age=14 rate=3.40 speed=0.00 trip_km=8.900 trip_L=14.878 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=12137 ECM=1 FEF2_age=88 FEF1_age=14 rate=4.15 speed=0.00 trip_km=8.900 trip_L=14.879 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=12234 ECM=1 FEF2_age=84 FEF1_age=14 rate=4.10 speed=0.00 trip_km=8.900 trip_L=14.880 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=12331 ECM=1 FEF2_age=84 FEF1_age=10 rate=3.30 speed=0.00 trip_km=8.900 trip_L=14.881 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=12429 ECM=1 FEF2_age=80 FEF1_age=10 rate=3.40 speed=0.00 trip_km=8.900 trip_L=14.882 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=12525 ECM=1 FEF2_age=82 FEF1_age=12 rate=3.35 speed=0.00 trip_km=8.900 trip_L=14.883 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=12622 ECM=1 FEF2_age=82 FEF1_age=12 rate=3.30 speed=0.00 trip_km=8.900 trip_L=14.884 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=12719 ECM=1 FEF2_age=76 FEF1_age=6 rate=3.10 speed=0.00 trip_km=8.900 trip_L=14.885 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=12815 ECM=1 FEF2_age=72 FEF1_age=8 rate=3.20 speed=0.00 trip_km=8.900 trip_L=14.886 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=12912 ECM=1 FEF2_age=72 FEF1_age=7 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.886 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13009 ECM=1 FEF2_age=68 FEF1_age=8 rate=3.45 speed=0.00 trip_km=8.900 trip_L=14.887 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13106 ECM=1 FEF2_age=63 FEF1_age=8 rate=3.20 speed=0.00 trip_km=8.900 trip_L=14.888 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13203 ECM=1 FEF2_age=62 FEF1_age=8 rate=3.20 speed=0.00 trip_km=8.900 trip_L=14.889 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13300 ECM=1 FEF2_age=57 FEF1_age=2 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.890 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13396 ECM=1 FEF2_age=54 FEF1_age=4 rate=3.35 speed=0.00 trip_km=8.900 trip_L=14.891 trip_kmL=0.60 instant=0.00 ecm_average=2.09
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13493 ECM=1 FEF2_age=53 FEF1_age=4 rate=3.50 speed=0.00 trip_km=8.900 trip_L=14.892 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13590 ECM=1 FEF2_age=53 FEF1_age=4 rate=3.35 speed=0.00 trip_km=8.900 trip_L=14.893 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13687 ECM=1 FEF2_age=54 FEF1_age=4 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.894 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13784 ECM=1 FEF2_age=49 FEF1_age=4 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.895 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13881 ECM=1 FEF2_age=50 FEF1_age=0 rate=3.35 speed=0.00 trip_km=8.900 trip_L=14.896 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=13978 ECM=1 FEF2_age=49 FEF1_age=0 rate=3.50 speed=0.00 trip_km=8.900 trip_L=14.896 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+Backlight off by DIM x=698 y=62
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=14074 ECM=1 FEF2_age=44 FEF1_age=0 rate=2.85 speed=0.00 trip_km=8.900 trip_L=14.897 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+Backlight on by touch x=381 y=93
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=14171 ECM=1 FEF2_age=46 FEF1_age=0 rate=2.75 speed=0.00 trip_km=8.900 trip_L=14.898 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=14267 ECM=1 FEF2_age=40 FEF1_age=496 rate=2.75 speed=0.00 trip_km=8.900 trip_L=14.899 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+Open page: ENGINE DASHBOARD
+CAN request state=1 recoveries=0 page=ENGINE DASHBOARD engine_requests=0 frames=14363 ECM=1 FEF2_age=140 FEF1_age=494 rate=2.30 speed=0.00 trip_km=8.900 trip_L=14.900 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+Open page: DIAGNOSTICS
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=14460 ECM=1 FEF2_age=11 FEF1_age=411 rate=3.00 speed=0.00 trip_km=8.900 trip_L=14.900 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=14557 ECM=1 FEF2_age=12 FEF1_age=413 rate=2.95 speed=0.00 trip_km=8.900 trip_L=14.901 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=14653 ECM=1 FEF2_age=9 FEF1_age=413 rate=2.70 speed=0.00 trip_km=8.900 trip_L=14.902 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=14749 ECM=1 FEF2_age=70 FEF1_age=414 rate=3.00 speed=0.00 trip_km=8.900 trip_L=14.903 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=14859 ECM=1 FEF2_age=208 FEF1_age=552 rate=2.75 speed=0.00 trip_km=8.900 trip_L=14.903 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=14956 ECM=1 FEF2_age=191 FEF1_age=498 rate=2.90 speed=0.00 trip_km=8.900 trip_L=14.904 trip_kmL=0.60 instant=0.00 ecm_average=2.09
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=15052 ECM=1 FEF2_age=107 FEF1_age=496 rate=3.35 speed=0.00 trip_km=8.900 trip_L=14.905 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=15149 ECM=1 FEF2_age=108 FEF1_age=496 rate=3.30 speed=0.00 trip_km=8.900 trip_L=14.906 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=15251 ECM=1 FEF2_age=172 FEF1_age=567 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.907 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=15348 ECM=1 FEF2_age=173 FEF1_age=493 rate=3.35 speed=0.00 trip_km=8.900 trip_L=14.908 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=15447 ECM=1 FEF2_age=175 FEF1_age=491 rate=3.45 speed=0.00 trip_km=8.900 trip_L=14.909 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=15544 ECM=1 FEF2_age=176 FEF1_age=482 rate=3.35 speed=0.00 trip_km=8.900 trip_L=14.910 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=15641 ECM=1 FEF2_age=42 FEF1_age=482 rate=3.00 speed=0.00 trip_km=8.900 trip_L=14.911 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=15738 ECM=1 FEF2_age=37 FEF1_age=471 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.912 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=15833 ECM=1 FEF2_age=38 FEF1_age=473 rate=3.50 speed=0.00 trip_km=8.900 trip_L=14.913 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=15929 ECM=1 FEF2_age=37 FEF1_age=472 rate=3.50 speed=0.00 trip_km=8.900 trip_L=14.914 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16025 ECM=1 FEF2_age=32 FEF1_age=472 rate=3.35 speed=0.00 trip_km=8.900 trip_L=14.915 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16121 ECM=1 FEF2_age=33 FEF1_age=473 rate=3.25 speed=0.00 trip_km=8.900 trip_L=14.915 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16217 ECM=1 FEF2_age=30 FEF1_age=475 rate=3.40 speed=0.00 trip_km=8.900 trip_L=14.916 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16313 ECM=1 FEF2_age=29 FEF1_age=475 rate=3.50 speed=0.00 trip_km=8.900 trip_L=14.917 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16409 ECM=1 FEF2_age=26 FEF1_age=476 rate=3.45 speed=0.00 trip_km=8.900 trip_L=14.918 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16505 ECM=1 FEF2_age=22 FEF1_age=472 rate=2.00 speed=0.00 trip_km=8.900 trip_L=14.919 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16601 ECM=1 FEF2_age=21 FEF1_age=472 rate=2.25 speed=0.00 trip_km=8.900 trip_L=14.920 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16697 ECM=1 FEF2_age=22 FEF1_age=472 rate=2.30 speed=0.00 trip_km=8.900 trip_L=14.920 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16794 ECM=1 FEF2_age=17 FEF1_age=472 rate=2.40 speed=0.00 trip_km=8.900 trip_L=14.921 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16889 ECM=1 FEF2_age=16 FEF1_age=466 rate=2.30 speed=0.00 trip_km=8.900 trip_L=14.922 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=16986 ECM=1 FEF2_age=13 FEF1_age=467 rate=2.15 speed=0.00 trip_km=8.900 trip_L=14.922 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=17081 ECM=1 FEF2_age=14 FEF1_age=468 rate=2.05 speed=0.00 trip_km=8.900 trip_L=14.923 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=17177 ECM=1 FEF2_age=10 FEF1_age=470 rate=2.35 speed=0.00 trip_km=8.900 trip_L=14.924 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=17274 ECM=1 FEF2_age=6 FEF1_age=471 rate=2.35 speed=0.00 trip_km=8.900 trip_L=14.924 trip_kmL=0.60 instant=0.00 ecm_average=2.08
+Trip NVS save begin ms=180075
+Trip NVS save end ms=180079 duration_ms=4 bytes=24
+CAN request state=1 recoveries=0 page=DIAGNOSTICS engine_requests=0 frames=17370 ECM=1 FEF2_age=6 FEF1_age=466 rate=2.85 speed=0.00 trip_km=8.900 trip_L=14.925 trip_kmL=0.60 instant=0.00 ecm_average=2.08

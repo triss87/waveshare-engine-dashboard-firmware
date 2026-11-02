@@ -7,14 +7,14 @@
 
 // Waveshare ESP32-S3-Touch-LCD-7. CAN is connected to the truck's 250 kbps
 // engine backbone. This firmware transmits only PGN EA00 read requests for
-// FEF2/FEF1 and the Engine parameters selected on the screen.
-// It never transmits actuator, calibration, or diagnostic-control commands.
+// FEF2/FEF1, selected Engine parameters, and one-shot public diagnostic reads.
+// It never transmits actuator, calibration, or DTC-clear commands.
 using namespace esp_panel::board;
 using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.3.4";
+static constexpr char APP_VERSION[] = "0.4.0";
 enum class Page : uint8_t { Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Diagnostics };
 static Page currentPage = Page::Home;
 static bool pageNeedsRedraw = true;
@@ -27,7 +27,11 @@ static constexpr uint32_t FEEE = 0xFEEE;
 static constexpr uint32_t FEEF = 0xFEEF;
 static constexpr uint32_t FEDB = 0xFEDB;
 static constexpr uint32_t FCFD = 0xFCFD;
-static constexpr uint32_t REQUEST_ID = 0x18EA00F8;
+static constexpr uint32_t DM1 = 0xFECA;
+static constexpr uint32_t DM2 = 0xFECB;
+static constexpr uint32_t DM6 = 0xFECF;
+static constexpr uint32_t DM23 = 0xFDB5;
+static constexpr uint32_t DM28 = 0xFD80;
 static constexpr uint32_t REQUEST_MS = 200;
 static constexpr uint32_t SPEED_REQUEST_MS = 500;
 static constexpr uint32_t CAN_STATUS_MS = 250;
@@ -35,6 +39,44 @@ static constexpr uint32_t ENGINE_FAST_REQUEST_MS = 200;
 static constexpr uint32_t ENGINE_SLOW_REQUEST_MS = 1000;
 static constexpr uint32_t STALE_MS = 1600;
 static constexpr uint8_t MAX_ENGINE_WINDOWS = 6;
+static constexpr uint8_t MAX_DIAG_NODES = 12;
+static constexpr uint8_t MAX_DIAG_DTC = 32;
+static constexpr uint8_t MAX_DIAG_TP = 4;
+static constexpr uint16_t MAX_TP_BYTES = 1785;
+static constexpr uint8_t DIAG_ROWS_PER_PAGE = 4;
+static constexpr uint8_t TP_CTS_WINDOW = 8;
+
+enum class DiagView : uint8_t { Active, Previous, Pending, EmissionsHistory, Permanent, Count };
+struct DiagDtc { uint32_t spn; uint8_t fmi, occurrence, conversion, raw[4]; };
+struct DiagBucket {
+  DiagDtc codes[MAX_DIAG_DTC];
+  uint32_t lastMs;
+  uint8_t count;
+  bool known, truncated, waiting, timeout;
+};
+struct DiagNode {
+  DiagBucket buckets[static_cast<uint8_t>(DiagView::Count)];
+  uint32_t lastSeenMs;
+  uint8_t sa;
+};
+struct DiagQuery { uint32_t pgn, sentMs; uint8_t sa; bool active; };
+struct DiagPending { uint32_t pgn; uint8_t sa; bool queued; };
+struct DiagTpSession {
+  uint8_t data[MAX_TP_BYTES];
+  uint32_t lastMs, targetPgn;
+  uint16_t size;
+  uint8_t sa, destination, packetCount, nextPacket, windowEnd;
+  bool active, connectionMode;
+};
+static DiagNode diagNodes[MAX_DIAG_NODES] = {};
+static DiagTpSession diagTp[MAX_DIAG_TP] = {};
+static DiagQuery diagQuery = {};
+static DiagPending diagPending = {};
+static uint8_t diagNodeCount = 1, selectedDiagNode = 0, diagPage = 0;
+static DiagView diagView = DiagView::Active;
+static uint32_t lastDiagDrawMs = 0;
+static uint32_t lastActiveDiagPollMs = 0;
+static bool diagDirty = true;
 
 enum class EngineParam : uint8_t {
   None, Rpm, CoolantTemp, OilTemp, OilPressure,
@@ -255,6 +297,109 @@ static void drawEnginePickerStatic() {
   }
 }
 
+static uint8_t diagViewIndex(DiagView view) { return static_cast<uint8_t>(view); }
+
+static uint32_t diagViewPgn(DiagView view) {
+  switch (view) {
+    case DiagView::Active: return DM1;
+    case DiagView::Previous: return DM2;
+    case DiagView::Pending: return DM6;
+    case DiagView::EmissionsHistory: return DM23;
+    case DiagView::Permanent: return DM28;
+    default: return DM1;
+  }
+}
+
+static DiagView diagViewForPgn(uint32_t pgn) {
+  if (pgn == DM2) return DiagView::Previous;
+  if (pgn == DM6) return DiagView::Pending;
+  if (pgn == DM23) return DiagView::EmissionsHistory;
+  if (pgn == DM28) return DiagView::Permanent;
+  return DiagView::Active;
+}
+
+static const char *diagLabel(uint32_t spn) {
+  switch (spn) {
+    case 3597: return "ECU POWER OUTPUT";
+    case 3361: return "DEF DOSER COMMUNICATION";
+    case 1761: return "DEF TANK LEVEL";
+    case 3489: return "AIR ENABLE ACTUATOR";
+    case 4334: return "DEF DOSING PRESSURE";
+    case 3362: return "DEF DOSER INPUT LINES";
+    case 5392: return "DEF DOSER LOSS OF PRIME";
+    case 563: return "ABS COMMUNICATION";
+    default: return "SPN / FMI - LOOK UP CODE";
+  }
+}
+
+static void drawDiagStatic() {
+  static const char *titles[] = {"ACTIVE", "HISTORY", "PENDING", "EMIS HIST", "PERMANENT"};
+  for (uint8_t i = 0; i < diagViewIndex(DiagView::Count); ++i) {
+    int x = 20 + i * 153;
+    bool selected = i == diagViewIndex(diagView);
+    fillRect(x, 104, 148, 48, selected ? CYAN : CARD);
+    fillRect(x + 3, 107, 142, 42, CARD);
+    drawText(x + 12, 121, titles[i], 2, selected ? CYAN : MUTED);
+  }
+}
+
+static bool drawDiagLive(uint32_t now, bool force) {
+  if (!force && !diagDirty && now - lastDiagDrawMs < 1000) return false;
+  lastDiagDrawMs = now;
+  diagDirty = false;
+  fillRect(20, 157, 760, 228, BG);
+  DiagNode &node = diagNodes[selectedDiagNode];
+  DiagBucket &bucket = node.buckets[diagViewIndex(diagView)];
+  char buf[44];
+
+  fillRect(20, 158, 185, 44, CARD);
+  if (node.sa == ECM_SA) snprintf(buf, sizeof(buf), "ECM %02X >", node.sa);
+  else snprintf(buf, sizeof(buf), "SA %02X >", node.sa);
+  drawText(35, 171, buf, 2, CYAN);
+  if (bucket.waiting) snprintf(buf, sizeof(buf), "READING...");
+  else if (bucket.timeout) snprintf(buf, sizeof(buf), "NO REPLY");
+  else if (bucket.known) {
+    uint8_t pages = max(1, (bucket.count + DIAG_ROWS_PER_PAGE - 1) / DIAG_ROWS_PER_PAGE);
+    if (diagPage >= pages) diagPage = pages - 1;
+    snprintf(buf, sizeof(buf), "%u%s  %u/%u", bucket.count,
+             bucket.truncated ? "+" : "", diagPage + 1, pages);
+  } else snprintf(buf, sizeof(buf), "NOT READ");
+  drawText(222, 171, buf, 2, bucket.timeout ? AMBER : MUTED);
+  fillRect(405, 158, 72, 44, CARD);
+  drawText(415, 171, "<", 2, WHITE);
+  fillRect(486, 158, 72, 44, CARD);
+  drawText(517, 171, ">", 2, WHITE);
+  fillRect(568, 158, 212, 44, GREEN);
+  drawText(615, 171, "REFRESH", 2, BG);
+
+  if (!bucket.known || bucket.count == 0) {
+    const char *message = bucket.waiting ? "READING FAULTS..." :
+                          bucket.timeout ? "NO RESPONSE - TAP REFRESH" :
+                          bucket.known ? "NO DTC ENTRIES REPORTED" :
+                          "TAP REFRESH TO READ FAULTS";
+    drawText(55, 267, message, 2, bucket.timeout ? AMBER : MUTED);
+    return true;
+  }
+  for (uint8_t row = 0; row < DIAG_ROWS_PER_PAGE; ++row) {
+    uint8_t index = diagPage * DIAG_ROWS_PER_PAGE + row;
+    if (index >= bucket.count) break;
+    const DiagDtc &dtc = bucket.codes[index];
+    int y = 211 + row * 42;
+    fillRect(20, y, 760, 39, CARD);
+    fillRect(20, y, 5, 39, row % 2 ? GREEN : CYAN);
+    if (dtc.conversion == 0)
+      snprintf(buf, sizeof(buf), "SPN %lu  FMI %u  X%u", (unsigned long)dtc.spn,
+               dtc.fmi, dtc.occurrence);
+    else
+      snprintf(buf, sizeof(buf), "LEGACY DTC %02X%02X%02X%02X", dtc.raw[0],
+               dtc.raw[1], dtc.raw[2], dtc.raw[3]);
+    drawText(36, y + 3, buf, 2, WHITE);
+    drawText(36, y + 22, dtc.conversion == 0 ? diagLabel(dtc.spn) :
+             "CONVERSION METHOD 1 - RAW", 2, MUTED);
+  }
+  return true;
+}
+
 static void drawEmptyFolderStatic() {
   fillRect(20, 110, 760, 260, CARD);
   drawText(48, 165, pageTitle(currentPage), 3, WHITE);
@@ -268,6 +413,7 @@ static void drawPageStatic() {
   else if (currentPage == Page::TripEconomy) drawTripStatic();
   else if (currentPage == Page::Engine) drawEngineStatic();
   else if (currentPage == Page::EnginePicker) drawEnginePickerStatic();
+  else if (currentPage == Page::Diagnostics) drawDiagStatic();
   else drawEmptyFolderStatic();
   fillRect(20, 388, 760, 2, rgb565(50, 66, 87));
 }
@@ -385,6 +531,7 @@ static void drawLive() {
   uint32_t now = millis();
   if (currentPage == Page::TripEconomy) drawTripLive(now);
   else if (currentPage == Page::Engine) drawEngineLive(now);
+  bool diagPainted = currentPage == Page::Diagnostics && drawDiagLive(now, fullRedraw);
   bool footerDue = fullRedraw || now - lastFooterDrawMs >= 1000;
   if (footerDue) {
     drawFooter(now);
@@ -405,12 +552,15 @@ static void drawLive() {
       flushRows(211, 30);  // First row of small-card values.
       flushRows(319, 30);  // Second row of small-card values.
     }
+  } else if (diagPainted) {
+    flushRows(157, 228);
   }
   if (footerDue) flushRows(399, 74);
 }
 
 static bool startCan(twai_mode_t mode) {
   twai_general_config_t general = TWAI_GENERAL_CONFIG_DEFAULT(GPIO_NUM_20, GPIO_NUM_19, mode);
+  general.rx_queue_len = 48; // Leave room for a full diagnostic TP burst.
   twai_timing_config_t timing = TWAI_TIMING_CONFIG_250KBITS();
   twai_filter_config_t filter = TWAI_FILTER_CONFIG_ACCEPT_ALL();
   if (twai_driver_install(&general, &timing, &filter) != ESP_OK) return false;
@@ -520,6 +670,231 @@ static void decodeSelectedEngineFrame(uint32_t pgn, const twai_message_t &msg) {
   }
 }
 
+static uint32_t j1939Pgn(uint32_t id) {
+  uint32_t pgn = (id >> 8) & 0x3FFFF;
+  if (((id >> 16) & 0xFF) < 0xF0) pgn &= 0x3FF00;
+  return pgn;
+}
+
+static bool diagnosticPgn(uint32_t pgn) {
+  return pgn == DM1 || pgn == DM2 || pgn == DM6 || pgn == DM23 || pgn == DM28;
+}
+
+static int findDiagNode(uint8_t sa, bool create) {
+  for (uint8_t i = 0; i < diagNodeCount; ++i)
+    if (diagNodes[i].sa == sa) return i;
+  if (!create || sa == OUR_SA || sa == 0xFF || diagNodeCount >= MAX_DIAG_NODES) return -1;
+  uint8_t index = diagNodeCount++;
+  diagNodes[index].sa = sa;
+  diagDirty = true;
+  Serial.printf("DTC source discovered: %02X\n", sa);
+  return index;
+}
+
+static void storeDiagPayload(uint8_t sa, uint32_t pgn, const uint8_t *data, uint16_t length) {
+  if (!diagnosticPgn(pgn) || length < 6) return;
+  int nodeIndex = findDiagNode(sa, true);
+  if (nodeIndex < 0) return;
+  DiagNode &node = diagNodes[nodeIndex];
+  node.lastSeenMs = millis();
+  DiagBucket &bucket = node.buckets[diagViewIndex(diagViewForPgn(pgn))];
+  bucket.count = 0;
+  bucket.truncated = false;
+  for (uint16_t at = 2; at + 3 < length; at += 4) {
+    const uint8_t *raw = data + at;
+    if ((raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0) ||
+        (raw[0] == 0xFF && raw[1] == 0xFF && raw[2] == 0xFF && raw[3] == 0xFF)) continue;
+    if (bucket.count == MAX_DIAG_DTC) { bucket.truncated = true; continue; }
+    DiagDtc &dtc = bucket.codes[bucket.count++];
+    dtc.spn = raw[0] | (uint32_t(raw[1]) << 8) | (uint32_t(raw[2] >> 5) << 16);
+    dtc.fmi = raw[2] & 0x1F;
+    dtc.occurrence = raw[3] & 0x7F;
+    dtc.conversion = raw[3] >> 7;
+    memcpy(dtc.raw, raw, 4);
+  }
+  bucket.known = true;
+  bucket.waiting = false;
+  bucket.timeout = false;
+  bucket.lastMs = millis();
+  if (diagQuery.active && diagQuery.sa == sa && diagQuery.pgn == pgn)
+    diagQuery.active = false;
+  if (diagPending.queued && diagPending.sa == sa && diagPending.pgn == pgn)
+    diagPending.queued = false;
+  if (selectedDiagNode == nodeIndex && diagViewPgn(diagView) == pgn) diagDirty = true;
+  Serial.printf("DTC response source=%02X pgn=%04lX count=%u bytes=%u%s\n", sa,
+                (unsigned long)pgn, bucket.count, length, bucket.truncated ? " truncated" : "");
+}
+
+static bool sendDiagTpControl(uint8_t destination, uint8_t control, uint8_t byte1,
+                              uint8_t byte2, uint8_t byte3, uint32_t targetPgn) {
+  if (!activeRequests || sourceConflict || canState != TWAI_STATE_RUNNING) return false;
+  twai_message_t message = {};
+  message.identifier = 0x1CEC0000 | (uint32_t(destination) << 8) | OUR_SA;
+  message.extd = 1;
+  message.data_length_code = 8;
+  message.data[0] = control;
+  message.data[1] = byte1;
+  message.data[2] = byte2;
+  message.data[3] = byte3;
+  message.data[4] = 0xFF;
+  message.data[5] = targetPgn & 0xFF;
+  message.data[6] = (targetPgn >> 8) & 0xFF;
+  message.data[7] = (targetPgn >> 16) & 0xFF;
+  return twai_transmit(&message, pdMS_TO_TICKS(5)) == ESP_OK;
+}
+
+static DiagTpSession *findTpSession(uint8_t sa, uint8_t destination) {
+  for (DiagTpSession &session : diagTp)
+    if (session.active && session.sa == sa && session.destination == destination) return &session;
+  return nullptr;
+}
+
+static DiagTpSession *newTpSession(uint8_t sa, uint8_t destination) {
+  DiagTpSession *existing = findTpSession(sa, destination);
+  if (existing) return existing;
+  for (DiagTpSession &session : diagTp)
+    if (!session.active) return &session;
+  return nullptr;
+}
+
+static void handleDiagFrame(uint32_t pgn, uint8_t sa, uint8_t destination,
+                            const twai_message_t &message) {
+  const uint8_t *data = message.data;
+  uint8_t length = message.data_length_code;
+  if (diagnosticPgn(pgn)) {
+    storeDiagPayload(sa, pgn, data, length);
+    return;
+  }
+  if (pgn == 0xE800 && sa != OUR_SA && length == 8) {
+    uint32_t target = data[5] | (uint32_t(data[6]) << 8) | (uint32_t(data[7]) << 16);
+    int index = findDiagNode(sa, false);
+    if (index >= 0 && diagQuery.active && diagQuery.sa == sa &&
+        diagQuery.pgn == target && data[0] != 0) {
+      DiagBucket &bucket = diagNodes[index].buckets[diagViewIndex(diagViewForPgn(target))];
+      bucket.waiting = false;
+      bucket.timeout = true;
+      diagQuery.active = false;
+      diagDirty = true;
+      Serial.printf("DTC request NACK source=%02X pgn=%04lX code=%u\n", sa,
+                    (unsigned long)target, data[0]);
+    }
+    return;
+  }
+  if (pgn == 0xEC00 && length == 8) {
+    uint8_t control = data[0];
+    uint32_t target = data[5] | (uint32_t(data[6]) << 8) | (uint32_t(data[7]) << 16);
+    if (!diagnosticPgn(target)) return;
+    if (control == 0xFF) {
+      DiagTpSession *session = findTpSession(sa, destination);
+      if (session && session->targetPgn == target) session->active = false;
+      if (diagQuery.active && diagQuery.sa == sa && diagQuery.pgn == target) {
+        int index = findDiagNode(sa, false);
+        if (index >= 0) {
+          DiagBucket &bucket = diagNodes[index].buckets[diagViewIndex(diagViewForPgn(target))];
+          bucket.timeout = true;
+          bucket.waiting = false;
+        }
+        diagQuery.active = false;
+        diagDirty = true;
+      }
+      return;
+    }
+    if (control != 0x10 && control != 0x20) return;
+    bool requested = diagQuery.active && diagQuery.sa == sa && diagQuery.pgn == target;
+    if (control == 0x10 && (!requested || destination != OUR_SA)) return;
+    if (control == 0x20 && (destination != 0xFF || target != DM1)) return;
+    uint16_t size = data[1] | (uint16_t(data[2]) << 8);
+    uint8_t packets = data[3];
+    if (size < 6 || size > MAX_TP_BYTES || packets != (size + 6) / 7) return;
+    DiagTpSession *session = newTpSession(sa, destination);
+    if (!session) return;
+    session->sa = sa;
+    session->destination = destination;
+    session->targetPgn = target;
+    session->size = size;
+    session->packetCount = packets;
+    session->nextPacket = 1;
+    session->windowEnd = min(int(TP_CTS_WINDOW), int(packets));
+    session->connectionMode = control == 0x10;
+    session->lastMs = millis();
+    session->active = true;
+    if (session->connectionMode && !sendDiagTpControl(sa, 0x11, session->windowEnd,
+                                                       1, 0xFF, target)) {
+      session->active = false;
+      Serial.println("DTC TP CTS failed");
+    }
+    return;
+  }
+  if (pgn != 0xEB00 || length != 8) return;
+  DiagTpSession *session = findTpSession(sa, destination);
+  if (!session) return;
+  uint8_t sequence = data[0];
+  if (sequence != session->nextPacket) {
+    session->active = false;
+    Serial.printf("DTC TP sequence error source=%02X got=%u expected=%u\n",
+                  sa, sequence, session->nextPacket);
+    return;
+  }
+  uint16_t offset = (uint16_t(sequence) - 1) * 7;
+  uint8_t copyLength = min(7, int(session->size - offset));
+  memcpy(session->data + offset, data + 1, copyLength);
+  session->lastMs = millis();
+  ++session->nextPacket;
+  if (sequence == session->packetCount) {
+    if (session->connectionMode &&
+        !sendDiagTpControl(sa, 0x13, session->size & 0xFF, session->size >> 8,
+                           session->packetCount, session->targetPgn))
+      Serial.println("DTC TP EOM ACK failed");
+    storeDiagPayload(sa, session->targetPgn, session->data, session->size);
+    session->active = false;
+  } else if (session->connectionMode && sequence == session->windowEnd) {
+    uint8_t remaining = session->packetCount - sequence;
+    uint8_t window = min(int(TP_CTS_WINDOW), int(remaining));
+    session->windowEnd = sequence + window;
+    if (!sendDiagTpControl(sa, 0x11, window, sequence + 1, 0xFF, session->targetPgn)) {
+      session->active = false;
+      Serial.println("DTC TP next CTS failed");
+    }
+  }
+}
+
+static void queueDiagRequest(uint8_t sa, uint32_t pgn) {
+  int index = findDiagNode(sa, true);
+  if (index < 0 || !diagnosticPgn(pgn)) return;
+  if (diagPending.queued && (diagPending.sa != sa || diagPending.pgn != pgn)) {
+    int oldIndex = findDiagNode(diagPending.sa, false);
+    if (oldIndex >= 0)
+      diagNodes[oldIndex].buckets[diagViewIndex(diagViewForPgn(diagPending.pgn))].waiting =
+          diagQuery.active && diagQuery.sa == diagPending.sa && diagQuery.pgn == diagPending.pgn;
+  }
+  diagPending = {pgn, sa, true};
+  DiagBucket &bucket = diagNodes[index].buckets[diagViewIndex(diagViewForPgn(pgn))];
+  bucket.known = false;
+  bucket.count = 0;
+  bucket.truncated = false;
+  bucket.waiting = true;
+  bucket.timeout = false;
+  if (pgn == DM1) lastActiveDiagPollMs = millis();
+  diagDirty = true;
+  Serial.printf("DTC read queued source=%02X pgn=%04lX\n", sa, (unsigned long)pgn);
+}
+
+static void serviceDiagTimeouts(uint32_t now) {
+  for (DiagTpSession &session : diagTp)
+    if (session.active && now - session.lastMs > 2000) session.active = false;
+  if (diagQuery.active && now - diagQuery.sentMs > 5000) {
+    int index = findDiagNode(diagQuery.sa, false);
+    if (index >= 0) {
+      DiagBucket &bucket = diagNodes[index].buckets[diagViewIndex(diagViewForPgn(diagQuery.pgn))];
+      bucket.waiting = false;
+      bucket.timeout = true;
+    }
+    diagQuery.active = false;
+    diagDirty = true;
+    Serial.println("DTC read timed out");
+  }
+}
+
 static void receiveCan() {
   twai_message_t msg;
   int count = 0;
@@ -527,8 +902,11 @@ static void receiveCan() {
     ++frameCount;
     if (!msg.extd) continue;
     uint8_t sa = msg.identifier & 0xFF;
-    uint32_t pgn = (msg.identifier >> 8) & 0x3FFFF;
+    uint32_t pgn = j1939Pgn(msg.identifier);
+    uint8_t destination = ((msg.identifier >> 16) & 0xFF) < 0xF0 ?
+                          (msg.identifier >> 8) & 0xFF : 0xFF;
     if (sa == OUR_SA && !activeRequests) sourceConflict = true;
+    handleDiagFrame(pgn, sa, destination, msg);
     if (sa != ECM_SA) continue;
     if (pgn == F004) {
       ecmSeen = true;
@@ -556,11 +934,11 @@ static void receiveCan() {
   }
 }
 
-static bool requestPgn(uint32_t pgn) {
+static bool requestPgnTo(uint32_t pgn, uint8_t destination) {
   if (!activeRequests || sourceConflict || canState != TWAI_STATE_RUNNING ||
       !ecmSeen || millis() - lastEcmMs > 3000) return false;
   twai_message_t msg = {};
-  msg.identifier = REQUEST_ID;
+  msg.identifier = 0x18EA0000 | (uint32_t(destination) << 8) | OUR_SA;
   msg.extd = 1;
   msg.data_length_code = 3;
   msg.data[0] = pgn & 0xFF;
@@ -571,6 +949,19 @@ static bool requestPgn(uint32_t pgn) {
     return false;
   }
   return true;
+}
+
+static bool requestPgn(uint32_t pgn) { return requestPgnTo(pgn, ECM_SA); }
+
+static void serviceDiagRequest(uint32_t now) {
+  if (!diagPending.queued || diagQuery.active || !activeRequests ||
+      canState != TWAI_STATE_RUNNING || sourceConflict) return;
+  if (diagPending.sa == ECM_SA && (!ecmSeen || now - lastEcmMs > 3000)) return;
+  if (!requestPgnTo(diagPending.pgn, diagPending.sa)) return;
+  diagQuery = {diagPending.pgn, now, diagPending.sa, true};
+  diagPending.queued = false;
+  Serial.printf("DTC request sent source=%02X pgn=%04lX\n", diagQuery.sa,
+                (unsigned long)diagQuery.pgn);
 }
 
 static bool engineReadingOld(EngineParam param, uint32_t now, uint32_t ageMs) {
@@ -658,6 +1049,13 @@ static void openPage(Page page) {
   ignoreTouchUntilRelease = true;
   resetHoldMs = 0;
   resetLatched = false;
+  if (page == Page::Diagnostics) {
+    diagPage = 0;
+    DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
+    if (diagView == DiagView::Active || !bucket.known)
+      queueDiagRequest(diagNodes[selectedDiagNode].sa, diagViewPgn(diagView));
+    diagDirty = true;
+  }
   Serial.printf("Open page: %s\n", pageTitle(page));
 }
 
@@ -755,6 +1153,44 @@ static void pollTouch(uint32_t now) {
     }
     return;
   }
+  if (currentPage == Page::Diagnostics) {
+    if (!touched) return;
+    for (uint8_t index = 0; index < diagViewIndex(DiagView::Count); ++index) {
+      if (inside(point, 20 + index * 153, 104, 148, 48)) {
+        diagView = static_cast<DiagView>(index);
+        diagPage = 0;
+        pageNeedsRedraw = true;
+        ignoreTouchUntilRelease = true;
+        DiagNode &node = diagNodes[selectedDiagNode];
+        if (diagView == DiagView::Active || !node.buckets[index].known)
+          queueDiagRequest(node.sa, diagViewPgn(diagView));
+        return;
+      }
+    }
+    if (inside(point, 20, 158, 185, 44)) {
+      selectedDiagNode = (selectedDiagNode + 1) % diagNodeCount;
+      diagPage = 0;
+      diagDirty = true;
+      ignoreTouchUntilRelease = true;
+      DiagNode &node = diagNodes[selectedDiagNode];
+      if (diagView == DiagView::Active || !node.buckets[diagViewIndex(diagView)].known)
+        queueDiagRequest(node.sa, diagViewPgn(diagView));
+    } else if (inside(point, 405, 158, 72, 44)) {
+      if (diagPage) --diagPage;
+      diagDirty = true;
+      ignoreTouchUntilRelease = true;
+    } else if (inside(point, 486, 158, 72, 44)) {
+      DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
+      if ((diagPage + 1) * DIAG_ROWS_PER_PAGE < bucket.count) ++diagPage;
+      diagDirty = true;
+      ignoreTouchUntilRelease = true;
+    } else if (inside(point, 568, 158, 212, 44)) {
+      diagPage = 0;
+      queueDiagRequest(diagNodes[selectedDiagNode].sa, diagViewPgn(diagView));
+      ignoreTouchUntilRelease = true;
+    }
+    return;
+  }
   if (currentPage != Page::TripEconomy) return;
   bool hit = touched && inside(point, 554, 318, 212, 45);
   if (hit) {
@@ -847,7 +1283,8 @@ void loop() {
     if (!activeRequests && !sourceConflict && ecmSeen && now - lastEcmMs <= 3000 &&
         now - firstCanMs >= 3000 &&
         ((!lastFuelMs || now - lastFuelMs > 2000) ||
-         (!lastSpeedMs || now - lastSpeedMs > 2000) || engineNeedsRequests(now))) {
+         (!lastSpeedMs || now - lastSpeedMs > 2000) ||
+         engineNeedsRequests(now) || diagPending.queued)) {
       switchToRequests();
     }
     // Wait for a fresh ECM heartbeat after reconnecting. Transmitting into a
@@ -864,12 +1301,23 @@ void loop() {
       if (!lastSpeedMs || now - lastSpeedMs > 300) requestPgn(FEF1);
     }
     pollEngineRequests(now);
+    serviceDiagTimeouts(now);
+    serviceDiagRequest(now);
+    if (currentPage == Page::Diagnostics && diagView == DiagView::Active &&
+        !diagPending.queued && !diagQuery.active &&
+        now - lastActiveDiagPollMs >= 10000) {
+      DiagNode &node = diagNodes[selectedDiagNode];
+      DiagBucket &bucket = node.buckets[diagViewIndex(DiagView::Active)];
+      if (!bucket.lastMs || now - bucket.lastMs >= 10000)
+        queueDiagRequest(node.sa, DM1);
+    }
   }
   integrateTrip(now);
   pollTouch(now);
   if (tripDirty && now - lastSaveMs > 60000) saveTrip();
   const uint32_t drawIntervalMs =
-      (currentPage == Page::TripEconomy || currentPage == Page::Engine) ? 200 : 1000;
+      (currentPage == Page::TripEconomy || currentPage == Page::Engine ||
+       currentPage == Page::Diagnostics) ? 200 : 1000;
   if (lcd && pixels && (pageNeedsRedraw || now - lastDrawMs >= drawIntervalMs)) {
     lastDrawMs = now;
     drawLive();

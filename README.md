@@ -2,9 +2,15 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
 
-Current installed version: **v0.3.4**. It recovers the ESP32 CAN controller after a disconnected CAN branch causes bus-off. On 2 November 2026 the user disconnected and reconnected the LCD's CAN branch while stationary and confirmed that the gauges resumed without resetting the LCD; see `releases/v0.3.4/TEST_RECORD.md`. The earlier top-left RGB display artifact has not been reported on this version yet, but its longer-term status is still being watched.
+Current installed version: **v0.4.0**. It adds a read-only Diagnostics screen and retains the v0.3.4 CAN reconnect fix. On 2 November 2026, COM5 logged live ECM fault responses and the user confirmed the fault tabs, paging, and DIM/touch-to-wake; see `releases/v0.4.0/TEST_RECORD.md`. The earlier top-left RGB display artifact remains under longer-term observation.
 
-The Home screen has four folders: **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Aftertreatment and Diagnostics are navigation spaces for later gauges. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen.
+The Home screen has four folders: **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Diagnostics has a read-only fault display. Aftertreatment is a navigation space for later gauges. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen.
+
+## Diagnostics (v0.4.0)
+
+The Diagnostics page has five read-only views: **Active** (DM1, `FECA`), **History** (DM2, `FECB`), **Pending** (DM6, `FECF`), **Emissions History** (DM23, `FDB5`), and **Permanent** (DM28, `FD80`). Opening Active requests a fresh result; while Active remains selected, it re-requests after ten seconds without a new DM1. Selecting another unread tab requests that view once. **REFRESH** repeats the selected read. The source selector cycles through ECM/module addresses that have supplied diagnostic messages. Each row displays SPN, FMI, occurrence count, and a short catalog label where one is available. Multi-packet RTS/CTS/DT/EOM responses are reassembled; a timeout or refusal is shown rather than interpreting silence as zero faults. No clear command is implemented.
+
+The protocol implementation is based on the actual COM4 read exchanges in [`LIVE_J1939_DTC_TEST_2026-11-02.md`](../../DTC_RESEARCH/LIVE_J1939_DTC_TEST_2026-11-02.md). The installed LCD then confirmed ECM replies to its address `F8`, including the 34-byte DM2 and 30-byte DM23 multi-packet responses. The short SPN descriptions are catalog hints, not definitive Cummins fault-code mappings. Trip fuel and speed requests continue globally while Diagnostics is open; Engine-only reads remain gated to Engine. The source selector can display other modules when their diagnostic traffic is seen, but that path was not tested with a second module in this release. The final image's ten-second Active auto-refresh was compiled and flashed but not tested while stationary after its addition.
 
 Trip & Economy shows ECM source address `0x00`, PGN `0xFEF2`:
 

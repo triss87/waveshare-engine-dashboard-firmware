@@ -1,0 +1,17 @@
+{
+  "version": "0.4.0",
+  "status": "flashed and core Diagnostics hardware verified; Active auto-refresh field check pending",
+  "date": "2026-11-02",
+  "board": "Waveshare ESP32-S3-Touch-LCD-7",
+  "fqbn": "esp32:esp32:esp32s3:FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB",
+  "arduino_esp32_core": "3.2.0",
+  "sdk_variant": "esp32-3.2.0-h",
+  "flash_method": "app-only",
+  "app_flash_offset": "0x10000",
+  "app_binary": "FuelDashboard.ino.bin",
+  "app_binary_size_bytes": 467984,
+  "app_binary_sha256": "00CA2B86F3E20911852C55DF89992D5E0583F7BAA5C632BD5D29D3F7216F6083",
+  "test_log_active_history": "diagnostics_active_history_serial.log",
+  "test_log_remaining_tabs": "diagnostics_remaining_tabs_serial.log",
+  "test_log_final_image_passive": "final_image_passive_serial.log"
+}

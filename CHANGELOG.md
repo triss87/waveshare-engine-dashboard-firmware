@@ -2,6 +2,14 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.4.0 — 2026-11-02
+
+- Add a read-only Diagnostics screen with Active DM1, History DM2, Pending DM6, Emissions History DM23, and Permanent DM28 tabs.
+- Request the selected diagnostic PGN when opened or on REFRESH; refresh Active after ten seconds without a newer DM1. Display SPN, FMI, occurrence count, source address, and response status.
+- Reassemble destination-specific J1939 TP responses using CTS and end-of-message acknowledgement; accept broadcast DM1 and multi-packet DM1.
+- Keep trip collection running globally, Engine-only reads gated to Engine, and DIM/touch-to-wake available on Diagnostics.
+- No fault clearing or actuation command is included. Flashed and hash-verified on COM5. The LCD read 0 active, 8 historical, 0 pending, 7 emissions-historical, and 0 permanent ECM faults from address F8. The user confirmed paging and DIM/wake, while serial showed FEF1/FEF2 and trip fuel continuing on Diagnostics. The final image also ran with live CAN after the auto-refresh addition; the ten-second Active refresh itself and other-module discovery were not field-tested.
+
 ## 0.3.4 — 2026-11-02
 
 - Recover the ESP32 CAN controller after it enters bus-off when the CAN wires are disconnected.
