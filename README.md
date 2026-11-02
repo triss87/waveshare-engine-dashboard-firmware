@@ -39,6 +39,12 @@ The firmware starts in CAN listen-only mode. If it sees ECM traffic but no fresh
 
 The ECFG establishes that this ECM family implements the LFE/`FEF2` broadcast; SAE J1939-71 defines the byte fields and scale. The older ECM-reported SPN 185 value is still read for serial diagnostics but is no longer used for the third tile.
 
+## RGB display drift investigation
+
+On 2 November 2026 the user reported horizontal display glitches that disappear after RESET but persist across page changes. The `v0.3.1` candidate, which increased the RGB bounce buffer from 10 to 20 lines and reduced static-page full-frame transfers to 1 Hz, was flashed and hash-verified. The glitches returned after a while; they were significantly less visible on Home and more severe again on the 5 Hz Engine page. The unsuccessful `v0.3.1` image and report remain on branch `fix/rgb-drift-v0.3.1` and were not tagged as a release.
+
+The installed ESP32 Arduino SDK lacks the PSRAM XIP options recommended for RGB drift by [Espressif](https://docs.espressif.com/projects/esp-faq/en/latest/software-framework/peripherals/lcd.html). The current firmware copies a complete 800×480 RGB565 frame from the application buffer to the RGB panel buffer five times per second on live pages. Espressif documents that RGB `draw_bitmap` performs a memory copy while the panel scans its frame buffer asynchronously. The difference between Home and Engine is consistent with PSRAM transfer pressure, though it does not prove that this is the only cause. The `v0.3.2` candidate keeps a 20-line bounce buffer and copies only changed horizontal bands after an initial full-page redraw. On a six-window Engine page, the expected repeated transfer falls from roughly 3.8 MB/s to 0.6 MB/s; the live values remain at 5 Hz. See `DRAFT_V0.3.2.md` for the saved image and verification plan.
+
 ## Hardware and build
 
 - Board: ESP32-S3-Touch-LCD-7. The connected ESP32-S3 reports 8 MB flash and 8 MB OPI PSRAM. Waveshare's current FAQ says to select 16 MB flash, but the connected unit's detected flash capacity is 8 MB, so this build uses 8 MB.

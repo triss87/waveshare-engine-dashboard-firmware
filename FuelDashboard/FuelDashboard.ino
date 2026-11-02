@@ -14,7 +14,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.3.0";
+static constexpr char APP_VERSION[] = "0.3.2";
 enum class Page : uint8_t { Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Diagnostics };
 static Page currentPage = Page::Home;
 static bool pageNeedsRedraw = true;
@@ -97,6 +97,7 @@ static bool wakeArmed = false;
 static bool ignoreTouchUntilRelease = false;
 static uint32_t lastAnyTouchMs = 0;
 static uint32_t lastDrawMs = 0;
+static uint32_t lastFooterDrawMs = 0;
 static uint32_t lastSerialMs = 0;
 static uint32_t frameCount = 0;
 static float fuelLph = 0;
@@ -222,6 +223,20 @@ static void drawEngineStatic() {
   fillRect(615, 103, 165, 48, engineLayout.count > 0 ? AMBER : MUTED);
   drawText(649, 118, "- REMOVE", 2, BG);
   if (engineLayout.count == 0) drawText(42, 240, "TAP + ADD TO CREATE A WINDOW", 2, MUTED);
+  for (uint8_t index = 0; index < engineLayout.count; ++index) {
+    WindowRect r = engineWindowRect(index);
+    uint8_t paramIndex = engineLayout.params[index] <= ENGINE_PARAM_COUNT ? engineLayout.params[index] : 0;
+    const ParamSpec &spec = PARAMS[paramIndex];
+    fillRect(r.x, r.y, r.w, r.h, CARD);
+    drawText(r.x + 16, r.y + 13, spec.label, 2, index % 2 ? GREEN : CYAN);
+    if (paramIndex == 0) {
+      drawText(r.x + 16, r.y + (r.h > 100 ? 87 : 54), "CHOOSE", r.h > 100 ? 5 : 3, MUTED);
+    } else if (r.h > 100) {
+      drawText(r.x + 18, r.y + 160, spec.unit, 3, MUTED);
+    } else {
+      drawText(r.x + r.w - 79, r.y + 61, spec.unit, 2, MUTED);
+    }
+  }
 }
 
 static void drawEnginePickerStatic() {
@@ -310,12 +325,7 @@ static void drawEngineLive(uint32_t now) {
     WindowRect r = engineWindowRect(index);
     uint8_t paramIndex = engineLayout.params[index] <= ENGINE_PARAM_COUNT ? engineLayout.params[index] : 0;
     const ParamSpec &spec = PARAMS[paramIndex];
-    fillRect(r.x, r.y, r.w, r.h, CARD);
-    drawText(r.x + 16, r.y + 13, spec.label, 2, index % 2 ? GREEN : CYAN);
-    if (paramIndex == 0) {
-      drawText(r.x + 16, r.y + (r.h > 100 ? 87 : 54), "CHOOSE", r.h > 100 ? 5 : 3, MUTED);
-      continue;
-    }
+    if (paramIndex == 0) continue;
     float value = 0;
     bool fresh = currentEngineValue(static_cast<EngineParam>(paramIndex), now, value);
     if (!fresh) snprintf(buf, sizeof(buf), "--");
@@ -323,11 +333,11 @@ static void drawEngineLive(uint32_t now) {
     else if (spec.decimals == 1) snprintf(buf, sizeof(buf), "%.1f", value);
     else snprintf(buf, sizeof(buf), "%.2f", value);
     if (r.h > 100) {
+      fillRect(r.x + 18, r.y + 85, r.w - 36, 40, CARD);
       drawText(r.x + 18, r.y + 85, buf, 5, fresh ? WHITE : MUTED);
-      drawText(r.x + 18, r.y + 160, spec.unit, 3, MUTED);
     } else {
+      fillRect(r.x + 16, r.y + 51, r.w - 110, 30, CARD);
       drawText(r.x + 16, r.y + 51, buf, r.w == 240 ? 3 : 4, fresh ? WHITE : MUTED);
-      drawText(r.x + r.w - 79, r.y + 61, spec.unit, 2, MUTED);
     }
   }
 }
@@ -353,16 +363,43 @@ static void drawFooter(uint32_t now) {
   drawText(645, 442, "CAN 250K", 2, MUTED);
 }
 
+static bool flushRows(int y, int height) {
+  // Full-width rows are contiguous in the application buffer. The RGB driver
+  // copies only this band into its own PSRAM frame buffer.
+  return lcd->drawBitmap(0, y, W, height,
+                         reinterpret_cast<const uint8_t *>(pixels + y * W), 1000);
+}
+
 static void drawLive() {
-  if (pageNeedsRedraw) {
+  bool fullRedraw = pageNeedsRedraw;
+  if (fullRedraw) {
     drawPageStatic();
-    pageNeedsRedraw = false;
   }
   uint32_t now = millis();
   if (currentPage == Page::TripEconomy) drawTripLive(now);
   else if (currentPage == Page::Engine) drawEngineLive(now);
-  drawFooter(now);
-  lcd->drawBitmap(0, 0, W, H, reinterpret_cast<const uint8_t *>(pixels), 1000);
+  bool footerDue = fullRedraw || now - lastFooterDrawMs >= 1000;
+  if (footerDue) {
+    drawFooter(now);
+    lastFooterDrawMs = now;
+  }
+  if (fullRedraw) {
+    if (flushRows(0, H)) pageNeedsRedraw = false;
+    else Serial.println("LCD full redraw failed");
+    return;
+  }
+  if (currentPage == Page::TripEconomy) {
+    flushRows(195, 58);    // Three numeric values.
+    flushRows(318, 45);    // Trip reset button.
+  } else if (currentPage == Page::Engine && engineLayout.count > 0) {
+    if (engineLayout.count <= 2) {
+      flushRows(245, 40);  // Large-card values.
+    } else {
+      flushRows(211, 30);  // First row of small-card values.
+      flushRows(319, 30);  // Second row of small-card values.
+    }
+  }
+  if (footerDue) flushRows(399, 74);
 }
 
 static bool startCan(twai_mode_t mode) {
@@ -696,7 +733,11 @@ void setup() {
     return;
   }
   lcd->configFrameBufferNumber(1);
-  static_cast<BusRGB *>(lcd->getBus())->configRGB_BounceBufferSize(W * 10);
+  if (!static_cast<BusRGB *>(lcd->getBus())->configRGB_BounceBufferSize(W * 20)) {
+    Serial.println("RGB bounce buffer configuration failed");
+    return;
+  }
+  Serial.println("RGB bounce buffer: 20 lines");
   if (!board->begin()) {
     Serial.println("Board begin failed");
     return;
@@ -759,7 +800,9 @@ void loop() {
   integrateTrip(now);
   pollTouch(now);
   if (tripDirty && now - lastSaveMs > 60000) saveTrip();
-  if (lcd && pixels && now - lastDrawMs >= 200) {
+  const uint32_t drawIntervalMs =
+      (currentPage == Page::TripEconomy || currentPage == Page::Engine) ? 200 : 1000;
+  if (lcd && pixels && (pageNeedsRedraw || now - lastDrawMs >= drawIntervalMs)) {
     lastDrawMs = now;
     drawLive();
   }

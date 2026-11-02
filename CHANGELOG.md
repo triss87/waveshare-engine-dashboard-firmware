@@ -2,6 +2,14 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.3.2 — 2026-11-02 (hardware verification pending)
+
+- Replaced repeated full-screen RGB copies with narrow updates for live values and footer; full-screen copy now occurs only on page changes or layout edits.
+- Kept the 20-line bounce buffer from unsuccessful `v0.3.1` candidate and retained 5 Hz live Engine/Trip value updates.
+- Preserved the existing CAN requests, trip integration, global DIM, and Engine window settings.
+
+`v0.3.1` was flashed as a test candidate but failed long-run visual verification: the display glitch returned and was worse on 5 Hz pages than on Home. It was not tagged as a release.
+
 ## 0.3.0 — 2026-11-02
 
 - Added zero to six configurable Engine live windows with tap-to-select parameters.
