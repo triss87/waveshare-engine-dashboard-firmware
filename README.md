@@ -2,9 +2,15 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
 
-Current installed version: **v0.7.0**. It adds selected-module DTC clear controls, toggleable scanning, and saved scan History. The UI and read-only scans were verified on COM5; the DTC clear commands were **not** tested at the user's request. See `DTC_CLEAR_DESIGN.md`, `SCAN_HISTORY.md`, and `releases/v0.7.0/TEST_RECORD.md`. The earlier top-left RGB display artifact remains under longer-term observation.
+Current installed version: **v0.8.1**. It was flashed and hash-verified on COM5. The user confirmed the LCD listed their Starlink network, and COM5 logged a successful Wi-Fi connection after password entry on the LCD. The prior v0.8.0 phone-setup image remains archived as a superseded test build. Diagnostics retains the v0.7.0 selected-module clear controls, toggleable scanning, and saved scan History. See `DTC_CLEAR_DESIGN.md`, `SCAN_HISTORY.md`, and `releases/v0.8.1/TEST_RECORD.md`. The earlier top-left RGB display artifact remains under longer-term observation.
 
-The Home screen has four folders: **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Aftertreatment is a navigation space for later gauges. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen.
+The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Aftertreatment is a navigation space for later gauges. Wireless Update checks for later firmware releases over Wi-Fi. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
+
+## Wireless Update (v0.8.1)
+
+The first installation of v0.8.1 used the physical COM5 programming cable. Later firmware can be installed from the LCD once a public update release is available and the LCD has Wi-Fi access. On **Wireless Update**, tap **SET WI-FI**, select the Starlink or another 2.4 GHz network shown on the LCD, and type its password using the LCD keyboard. Hidden networks can be entered manually. The LCD saves the network locally and connects; **CHECK** reads the latest release. If it finds a newer compatible version, hold **INSTALL** to download and verify it before restart. The LCD does not install updates automatically.
+
+The release feed is pinned to `https://github.com/triss87/waveshare-engine-dashboard-firmware/releases/latest/download/manifest.json`. The public repository exists; its first release is being published. Release creation and the validated manifest format are documented in `ota/README.md`. The updater uses the existing second 0x330000-byte app partition, verifies a SHA-256 digest before activation, and retains the separate NVS trip/Engine/History settings. A successful Wi-Fi connection is verified; HTTPS manifest retrieval and over-the-air installation still require live testing.
 
 ## Diagnostics (v0.4.0 onward)
 
@@ -60,7 +66,7 @@ The installed ESP32 Arduino 3.3.10 SDK has 32-byte data-cache lines and PSRAM XI
 - The board's onboard CAN transceiver is routed to GPIO20 TX and GPIO19 RX when CH422G EXIO5 is high.
 - Use the board's 5 V power input. Set its selectable CAN termination according to the position of the tap on the vehicle bus.
 - Compile with Arduino ESP32 core and FQBN `esp32:esp32:esp32s3:FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB`.
-- Source: `FuelDashboard/FuelDashboard.ino`; the Waveshare board configuration is in the same sketch directory.
+- Source: `FuelDashboard/FuelDashboard.ino` and `FuelDashboard/ota_update.cpp`; the Waveshare board configuration is in the same sketch directory.
 - Vendored Waveshare display/IO libraries are under `vendor/libraries`. The `font5x7.h` font comes from Adafruit GFX and its BSD license is in `FuelDashboard/font_license.txt`.
 
 Waveshare's board example: https://github.com/waveshareteam/ESP32-S3-Touch-LCD-7
@@ -93,4 +99,4 @@ The `v0.3.0` app image was flashed to COM5 at offset `0x10000`; esptool verified
 
 COM5 serial diagnostics showed `engine_requests` increasing on the Engine page, remaining at 295 for several seconds on the parameter picker, and remaining at 612 on Home while FEF1/FEF2 stayed fresh and trip fuel increased from 3.864 to 3.872 L. The user confirmed DIM/touch-to-wake and BACK worked on the parameter picker. The serial logs are retained locally under ignored `build8m/`; the verified app image, hash, and concise test record are archived in `releases/v0.3.0/`.
 
-Version metadata and immutable app images are described in `VERSIONING.md`. Releases through `v0.7.0` have annotated tags and archived app images. The unflashed v0.6.0 candidate and unsuccessful display candidates remain separately documented.
+Version metadata and immutable app images are described in `VERSIONING.md`. Releases through `v0.7.0` have annotated tags. The superseded v0.8.0 test image is archived locally. The unflashed v0.6.0 candidate and unsuccessful display candidates remain separately documented.

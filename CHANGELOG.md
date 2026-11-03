@@ -2,6 +2,18 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.8.1 — 2026-11-03 (hardware verification in progress)
+
+- Replace phone-based Wi-Fi provisioning with a nearby-network list and touchscreen keyboard on the LCD. Scanning runs asynchronously; the user can rescan, select a visible network, or enter a hidden SSID. The LCD saves credentials separately from trip, Engine, and diagnostic data and starts connecting without blocking the dashboard loop.
+- Retain the Wireless Update page, pinned GitHub release feed, HTTPS validation, image-size and SHA-256 checks, inactive-slot installation, and rollback support introduced in the v0.8.0 candidate. Hardware and over-the-air verification are recorded in `releases/v0.8.1/TEST_RECORD.md`.
+
+## 0.8.0 — 2026-11-03 (superseded test build; not published)
+
+- Add **Wireless Update** to Home with the same theme, global DIM button, and touch-to-wake behavior. The update page shows installed and available versions, Wi-Fi setup, Check, Install, and download progress. Installing requires a deliberate hold.
+- This test build used a temporary phone/browser Wi-Fi setup network. The user requested direct setup on the LCD instead, so it was superseded before public release. Its exact image and source snapshot remain in `releases/v0.8.0/`.
+- Pause CAN traffic and trip persistence during installation; defer OTA boot acceptance until dashboard startup checks pass so the SDK's rollback support remains usable. Keep existing trip, Engine, Diagnostics, and DIM behavior.
+- Compile for the 8 MB board using the isolated high-performance Arduino ESP32 3.2.0 SDK. The exact 1,348,944-byte app image was flashed to COM5 and hash-verified. The user confirmed the UPDATE tile appears on Home after reset; serial showed the main loop running and retained trip totals of 717.607 km and 455.775 L. No Wi-Fi or end-to-end download test was run on this candidate.
+
 ## 0.7.0 — 2026-11-02
 
 - Change the Diagnostics tab order to Active (DM1), Inactive (DM2), Emis (DM23), Permanent (DM28), and a new saved LCD History view. DM6 Pending remains part of a full scan and is included in saved snapshots.

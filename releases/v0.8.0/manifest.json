@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "board": "waveshare-esp32-s3-touch-lcd-7",
+  "channel": "stable",
+  "version": "0.8.0",
+  "size": 1348944,
+  "sha256": "b1a4263b694924d668e1714d4d1ac4b0f8c3e3fe3eefb65ffac83f84e0b477f6",
+  "firmware": "https://github.com/triss87/waveshare-engine-dashboard-firmware/releases/download/v0.8.0/FuelDashboard.ino.bin"
+}

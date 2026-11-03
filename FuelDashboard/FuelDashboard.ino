@@ -3,7 +3,9 @@
 #include <driver/twai.h>
 #include <esp_heap_caps.h>
 #include <Preferences.h>
+#include <ctype.h>
 #include "font5x7.h"
+#include "ota_update.h"
 
 // Waveshare ESP32-S3-Touch-LCD-7. CAN is connected to the truck's 250 kbps
 // engine backbone. This firmware transmits PGN EA00 read requests for
@@ -15,9 +17,10 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.7.0";
+static constexpr char APP_VERSION[] = "0.8.1";
 enum class Page : uint8_t {
-  Home, TripEconomy, Engine, EnginePicker, Aftertreatment,
+  Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
+  WifiScan, WifiKeyboard,
   Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm
 };
 static Page currentPage = Page::Home;
@@ -201,6 +204,18 @@ static bool backlightOff = false;
 static bool wakeArmed = false;
 static bool ignoreTouchUntilRelease = false;
 static uint32_t lastAnyTouchMs = 0;
+static uint32_t otaInstallHoldMs = 0;
+static uint32_t otaSafetyBlockedMs = 0;
+static uint8_t wifiScanPage = 0;
+static uint8_t wifiKeyboardMode = 0; // Letters, numbers/symbols, extra symbols.
+static bool wifiCaps = false;
+static bool wifiShowPassword = false;
+static bool wifiEnteringSsid = false;
+static bool wifiSelectedSecured = true;
+static bool wifiKeyHeld = false;
+static char wifiSelectedSsid[33] = {};
+static char wifiPassword[64] = {};
+static char wifiInputError[48] = {};
 static uint32_t lastDrawMs = 0;
 static uint32_t lastFooterDrawMs = 0;
 static uint32_t lastSerialMs = 0;
@@ -258,6 +273,9 @@ static const char *pageTitle(Page page) {
     case Page::Engine: return "ENGINE";
     case Page::EnginePicker: return "SELECT PARAMETER";
     case Page::Aftertreatment: return "AFTERTREATMENT";
+    case Page::Update: return "WIRELESS UPDATE";
+    case Page::WifiScan: return "SELECT WI-FI";
+    case Page::WifiKeyboard: return wifiEnteringSsid ? "ENTER NETWORK NAME" : "ENTER WI-FI PASSWORD";
     case Page::Diagnostics: return "DIAGNOSTICS";
     case Page::DiagnosticsHistoryDetail: return "SAVED SCAN DETAIL";
     case Page::DiagnosticsClear: return "CLEAR FAULTS";
@@ -272,6 +290,9 @@ static void drawHeader() {
                          "J1939 250 KBPS / PGN FEF2 / ECM 00" :
                          currentPage == Page::Engine ? "TAP A WINDOW TO CHOOSE ITS DATA" :
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
+                          currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
+                          currentPage == Page::WifiScan ? "CHOOSE A NETWORK OR ENTER A HIDDEN SSID" :
+                          currentPage == Page::WifiKeyboard ? "TYPE ON THE LCD / THEN TAP NEXT OR CONNECT" :
                          currentPage == Page::Diagnostics ?
                            (diagView == DiagView::SavedHistory ?
                             "TAP SAVED SCAN FOR FAULT DETAILS" :
@@ -285,6 +306,7 @@ static void drawHeader() {
     fillRect(490, 15, 118, 70, GREEN);
     fillRect(493, 18, 112, 64, CARD);
     bool back = currentPage == Page::EnginePicker ||
+                currentPage == Page::WifiScan || currentPage == Page::WifiKeyboard ||
                 currentPage == Page::DiagnosticsHistoryDetail ||
                 currentPage == Page::DiagnosticsClear ||
                 currentPage == Page::DiagnosticsConfirm;
@@ -298,20 +320,21 @@ static void drawHeader() {
   drawText(741, 90, APP_VERSION, 1, MUTED);
 }
 
-static void drawFolderCard(int x, int y, const char *title, const char *description,
+static void drawFolderCard(int x, int y, int width, const char *title, const char *description,
                            uint16_t accent) {
-  fillRect(x + 18, y, 102, 12, accent);
-  fillRect(x, y + 10, 370, 110, CARD);
-  drawText(x + 20, y + 29, title, 3, accent);
-  drawText(x + 20, y + 81, description, 2, MUTED);
-  drawText(x + 332, y + 75, ">", 3, accent);
+  fillRect(x + 18, y, 102, 8, accent);
+  fillRect(x, y + 8, width, 74, CARD);
+  drawText(x + 20, y + 19, title, 3, accent);
+  drawText(x + 20, y + 52, description, 2, MUTED);
+  drawText(x + width - 38, y + 42, ">", 3, accent);
 }
 
 static void drawHomeStatic() {
-  drawFolderCard(20, 107, "TRIP & ECONOMY", "FUEL / DISTANCE / KM PER L", CYAN);
-  drawFolderCard(410, 107, "ENGINE", "LIVE ENGINE DATA", GREEN);
-  drawFolderCard(20, 243, "AFTERTREATMENT", "DEF / NOX DATA", AMBER);
-  drawFolderCard(410, 243, "DIAGNOSTICS", "FAULTS / SERVICE", WHITE);
+  drawFolderCard(20, 102, 370, "TRIP & ECONOMY", "FUEL / DIST / KM/L", CYAN);
+  drawFolderCard(410, 102, 370, "ENGINE", "LIVE ENGINE DATA", GREEN);
+  drawFolderCard(20, 194, 370, "AFTERTREATMENT", "DEF / NOX DATA", AMBER);
+  drawFolderCard(410, 194, 370, "DIAGNOSTICS", "FAULTS / SERVICE", WHITE);
+  drawFolderCard(20, 286, 760, "UPDATE", "WI-FI FIRMWARE / GITHUB RELEASES", CYAN);
 }
 
 static void drawTripStatic() {
@@ -669,6 +692,114 @@ static void drawEmptyFolderStatic() {
   drawText(48, 236, "NO GAUGES IN THIS FOLDER YET", 2, MUTED);
 }
 
+static void drawUpdateLive(uint32_t now) {
+  ota::Snapshot state = ota::snapshot();
+  char buf[96];
+  fillRect(20, 110, 760, 265, CARD);
+  snprintf(buf, sizeof(buf), "INSTALLED V%s", APP_VERSION);
+  drawText(42, 124, buf, 3, CYAN);
+  snprintf(buf, sizeof(buf), "WI-FI: %s", state.configured ? state.wifi : "NOT SET");
+  drawText(42, 170, buf, 2, state.connected ? GREEN : MUTED);
+  snprintf(buf, sizeof(buf), "LATEST: %s",
+           state.availableVersion[0] ? state.availableVersion : "NOT CHECKED");
+  drawText(42, 208, buf, 2, WHITE);
+  const char *status = otaSafetyBlockedMs && now - otaSafetyBlockedMs < 4000 ?
+                       "PARK VEHICLE AND STOP ENGINE" : state.status;
+  snprintf(buf, sizeof(buf), "STATUS: %.50s", status);
+  drawText(42, 247, buf, 2, state.phase == ota::Phase::Failed ? AMBER : MUTED);
+  if (state.phase == ota::Phase::Downloading && state.total) {
+    fillRect(42, 284, 716, 12, rgb565(67, 81, 106));
+    fillRect(42, 284, 716 * state.received / state.total, 12, GREEN);
+  } else {
+    drawText(42, 284, "INSTALL ONLY WHEN PARKED / ENGINE OFF", 1, MUTED);
+  }
+  fillRect(40, 318, 225, 50, CYAN);
+  drawText(86, 333, "SET WI-FI", 2, BG);
+  fillRect(285, 318, 225, 50, state.configured && !ota::busy() ? GREEN : MUTED);
+  drawText(359, 333, "CHECK", 2, BG);
+  fillRect(530, 318, 230, 50,
+           state.phase == ota::Phase::Available ? AMBER : MUTED);
+  drawText(554, 333, otaInstallHoldMs ? "HOLD 2S" : "INSTALL", 2, BG);
+}
+
+static void drawWifiButton(int x, int y, int w, int h, const char *label,
+                           uint16_t color) {
+  fillRect(x, y, w, h, color);
+  int textWidth = static_cast<int>(strlen(label)) * 12;
+  drawText(x + (w - textWidth) / 2, y + (h - 14) / 2, label, 2, BG);
+}
+
+static const char *wifiKeyRow(uint8_t mode, uint8_t row) {
+  static const char *letters[] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+  static const char *numbers[] = {"1234567890", "-_@./:\\?!", "#$%&*+="};
+  static const char *symbols[] = {"`~^|[]{}()", ";,'\"<>", ""};
+  return mode == 0 ? letters[row] : mode == 1 ? numbers[row] : symbols[row];
+}
+
+static void drawWifiScanLive() {
+  ota::Snapshot state = ota::snapshot();
+  fillRect(20, 110, 760, 265, CARD);
+  char buf[80];
+  snprintf(buf, sizeof(buf), "%s / %u NETWORKS",
+           state.scanBusy ? "SCANNING" : "NEARBY WI-FI", state.networkCount);
+  drawText(42, 122, buf, 2, CYAN);
+  if (!state.scanBusy && state.networkCount == 0)
+    drawText(62, 225, "NO NETWORKS FOUND - TAP RESCAN", 2, AMBER);
+  for (uint8_t row = 0; row < 4; ++row) {
+    uint8_t index = wifiScanPage * 4 + row;
+    if (index >= state.networkCount) break;
+    int y = 150 + row * 46;
+    fillRect(42, y, 716, 40, rgb565(39, 57, 82));
+    snprintf(buf, sizeof(buf), "%.32s", state.networks[index].ssid);
+    drawText(57, y + 10, buf, 2, WHITE);
+    snprintf(buf, sizeof(buf), "%s %d", state.networks[index].secured ? "LOCK" : "OPEN",
+             static_cast<int>(state.networks[index].rssi));
+    drawText(613, y + 10, buf, 1, MUTED);
+  }
+  drawWifiButton(42, 338, 178, 38, "RESCAN", CYAN);
+  drawWifiButton(230, 338, 126, 38, "< PREV", wifiScanPage ? GREEN : MUTED);
+  drawWifiButton(366, 338, 126, 38, "NEXT >",
+                 (wifiScanPage + 1) * 4 < state.networkCount ? GREEN : MUTED);
+  drawWifiButton(502, 338, 256, 38, "HIDDEN SSID", AMBER);
+}
+
+static void drawWifiKeyboardLive() {
+  fillRect(20, 110, 760, 265, CARD);
+  char buf[96];
+  snprintf(buf, sizeof(buf), wifiEnteringSsid ? "HIDDEN NETWORK NAME" : "PASSWORD FOR %.30s",
+           wifiSelectedSsid);
+  drawText(42, 120, buf, 2, CYAN);
+  if (wifiInputError[0]) drawText(42, 143, wifiInputError, 1, AMBER);
+  fillRect(42, 160, 716, 43, rgb565(39, 57, 82));
+  const char *input = wifiEnteringSsid ? wifiSelectedSsid : wifiPassword;
+  size_t length = strlen(input);
+  size_t start = length > 54 ? length - 54 : 0;
+  char shown[55] = {};
+  size_t shownLength = length - start;
+  for (size_t i = 0; i < shownLength; ++i)
+    shown[i] = (!wifiEnteringSsid && !wifiShowPassword) ? '*' : input[start + i];
+  drawText(53, 172, shown, 2, WHITE);
+  for (uint8_t row = 0; row < 3; ++row) {
+    const char *keys = wifiKeyRow(wifiKeyboardMode, row);
+    int x0 = row == 0 ? 42 : row == 1 ? 78 : 114;
+    for (size_t index = 0; keys[index]; ++index) {
+      int x = x0 + static_cast<int>(index) * 72;
+      char label[2] = {keys[index], 0};
+      if (wifiKeyboardMode == 0 && wifiCaps)
+        label[0] = static_cast<char>(toupper(static_cast<unsigned char>(label[0])));
+      drawWifiButton(x, 211 + row * 42, 68, 38, label, rgb565(67, 81, 106));
+    }
+  }
+  drawWifiButton(42, 295, 68, 38, wifiCaps ? "CAP" : "SHIFT", GREEN);
+  drawWifiButton(618, 295, 68, 38, "DEL", AMBER);
+  drawWifiButton(690, 295, 68, 38, wifiShowPassword ? "HIDE" : "SHOW", CYAN);
+  drawWifiButton(42, 338, 125, 38, "ABC", wifiKeyboardMode == 0 ? GREEN : MUTED);
+  drawWifiButton(174, 338, 125, 38, "123", wifiKeyboardMode == 1 ? GREEN : MUTED);
+  drawWifiButton(306, 338, 125, 38, "SYMS", wifiKeyboardMode == 2 ? GREEN : MUTED);
+  drawWifiButton(438, 338, 144, 38, "SPACE", rgb565(67, 81, 106));
+  drawWifiButton(590, 338, 168, 38, wifiEnteringSsid ? "NEXT" : "CONNECT", CYAN);
+}
+
 static void drawPageStatic() {
   fillRect(0, 0, W, H, BG);
   drawHeader();
@@ -680,6 +811,8 @@ static void drawPageStatic() {
   else if (currentPage == Page::DiagnosticsHistoryDetail) drawSavedScanDetailStatic();
   else if (currentPage == Page::DiagnosticsClear) drawClearMenuStatic();
   else if (currentPage == Page::DiagnosticsConfirm) drawClearConfirmStatic();
+  else if (currentPage == Page::Update) { /* Dynamic card below. */ }
+  else if (currentPage == Page::WifiScan || currentPage == Page::WifiKeyboard) { /* Dynamic card below. */ }
   else drawEmptyFolderStatic();
   fillRect(20, 388, 760, 2, rgb565(50, 66, 87));
 }
@@ -797,6 +930,9 @@ static void drawLive() {
   uint32_t now = millis();
   if (currentPage == Page::TripEconomy) drawTripLive(now);
   else if (currentPage == Page::Engine) drawEngineLive(now);
+  else if (currentPage == Page::Update) drawUpdateLive(now);
+  else if (currentPage == Page::WifiScan) drawWifiScanLive();
+  else if (currentPage == Page::WifiKeyboard) drawWifiKeyboardLive();
   bool diagPainted = currentPage == Page::Diagnostics && drawDiagLive(now, fullRedraw);
   bool footerDue = fullRedraw || now - lastFooterDrawMs >= 1000;
   if (footerDue) {
@@ -820,6 +956,9 @@ static void drawLive() {
     }
   } else if (diagPainted) {
     flushRows(157, 228);
+  } else if (currentPage == Page::Update || currentPage == Page::WifiScan ||
+             currentPage == Page::WifiKeyboard) {
+    flushRows(110, 265);
   }
   if (footerDue) flushRows(399, 74);
 }
@@ -1555,6 +1694,20 @@ static bool inside(const TouchPoint &point, int x, int y, int w, int h) {
   return point.x >= x && point.x < x + w && point.y >= y && point.y < y + h;
 }
 
+static void appendWifiCharacter(char key) {
+  char *input = wifiEnteringSsid ? wifiSelectedSsid : wifiPassword;
+  size_t capacity = wifiEnteringSsid ? sizeof(wifiSelectedSsid) : sizeof(wifiPassword);
+  size_t length = strlen(input);
+  if (length >= capacity - 1) {
+    snprintf(wifiInputError, sizeof(wifiInputError), "MAXIMUM %u CHARACTERS",
+             static_cast<unsigned>(capacity - 1));
+    return;
+  }
+  input[length] = key;
+  input[length + 1] = '\0';
+  wifiInputError[0] = '\0';
+}
+
 static void openPage(Page page) {
   if (page == currentPage) return;
   Page previousPage = currentPage;
@@ -1569,6 +1722,8 @@ static void openPage(Page page) {
   resetLatched = false;
   clearHoldMs = 0;
   clearHoldLatched = false;
+  otaInstallHoldMs = 0;
+  wifiKeyHeld = false;
   if (page == Page::Diagnostics) {
     if (previousPage != Page::DiagnosticsHistoryDetail) diagPage = 0;
     DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
@@ -1615,21 +1770,182 @@ static void pollTouch(uint32_t now) {
     return;
   }
   if (touched && currentPage != Page::Home && inside(point, 490, 15, 118, 70)) {
+    if (currentPage == Page::Update && ota::installing()) return;
     if (currentPage == Page::DiagnosticsConfirm) {
       if (clearJob.phase == ClearPhase::Confirm) openPage(Page::DiagnosticsClear);
       else if (clearJob.phase != ClearPhase::ReadyToSend &&
                clearJob.phase != ClearPhase::WaitingAck) openPage(Page::Diagnostics);
     } else if (currentPage == Page::DiagnosticsClear ||
                currentPage == Page::DiagnosticsHistoryDetail) openPage(Page::Diagnostics);
-    else openPage(currentPage == Page::EnginePicker ? Page::Engine : Page::Home);
+    else if (currentPage == Page::WifiScan) {
+      if (ota::snapshot().scanBusy) ota::cancelWifiScan();
+      openPage(Page::Update);
+    } else if (currentPage == Page::WifiKeyboard) {
+      openPage(Page::WifiScan);
+      if (ota::snapshot().networkCount == 0 && !ota::snapshot().scanBusy)
+        ota::startWifiScan();
+    } else openPage(currentPage == Page::EnginePicker ? Page::Engine : Page::Home);
     return;
   }
   if (currentPage == Page::Home) {
     if (!touched) return;
-    if (inside(point, 20, 107, 370, 120)) openPage(Page::TripEconomy);
-    else if (inside(point, 410, 107, 370, 120)) openPage(Page::Engine);
-    else if (inside(point, 20, 243, 370, 120)) openPage(Page::Aftertreatment);
-    else if (inside(point, 410, 243, 370, 120)) openPage(Page::Diagnostics);
+    if (inside(point, 20, 102, 370, 82)) openPage(Page::TripEconomy);
+    else if (inside(point, 410, 102, 370, 82)) openPage(Page::Engine);
+    else if (inside(point, 20, 194, 370, 82)) openPage(Page::Aftertreatment);
+    else if (inside(point, 410, 194, 370, 82)) openPage(Page::Diagnostics);
+    else if (inside(point, 20, 286, 760, 82)) openPage(Page::Update);
+    return;
+  }
+  if (currentPage == Page::WifiScan) {
+    if (!touched) return;
+    ota::Snapshot state = ota::snapshot();
+    if (inside(point, 42, 338, 178, 38)) {
+      wifiScanPage = 0;
+      ota::startWifiScan();
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+      return;
+    }
+    if (inside(point, 230, 338, 126, 38) && wifiScanPage > 0) {
+      --wifiScanPage;
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+      return;
+    }
+    if (inside(point, 366, 338, 126, 38) &&
+        (wifiScanPage + 1) * 4 < state.networkCount) {
+      ++wifiScanPage;
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+      return;
+    }
+    if (inside(point, 502, 338, 256, 38)) {
+      wifiSelectedSsid[0] = '\0';
+      wifiPassword[0] = '\0';
+      wifiInputError[0] = '\0';
+      wifiEnteringSsid = true;
+      wifiSelectedSecured = false;
+      wifiKeyboardMode = 0;
+      wifiCaps = false;
+      wifiShowPassword = false;
+      if (state.scanBusy) ota::cancelWifiScan();
+      openPage(Page::WifiKeyboard);
+      return;
+    }
+    for (uint8_t row = 0; row < 4; ++row) {
+      uint8_t index = wifiScanPage * 4 + row;
+      if (index >= state.networkCount ||
+          !inside(point, 42, 150 + row * 46, 716, 40)) continue;
+      snprintf(wifiSelectedSsid, sizeof(wifiSelectedSsid), "%s", state.networks[index].ssid);
+      wifiPassword[0] = '\0';
+      wifiInputError[0] = '\0';
+      wifiEnteringSsid = false;
+      wifiSelectedSecured = state.networks[index].secured;
+      wifiKeyboardMode = 0;
+      wifiCaps = false;
+      wifiShowPassword = false;
+      if (wifiSelectedSecured) openPage(Page::WifiKeyboard);
+      else if (ota::saveWifiCredentials(wifiSelectedSsid, "")) openPage(Page::Update);
+      return;
+    }
+    return;
+  }
+  if (currentPage == Page::WifiKeyboard) {
+    if (!touched) {
+      wifiKeyHeld = false;
+      return;
+    }
+    if (wifiKeyHeld) return;
+    wifiKeyHeld = true;
+    if (inside(point, 42, 338, 125, 38)) wifiKeyboardMode = 0;
+    else if (inside(point, 174, 338, 125, 38)) wifiKeyboardMode = 1;
+    else if (inside(point, 306, 338, 125, 38)) wifiKeyboardMode = 2;
+    else if (inside(point, 438, 338, 144, 38)) appendWifiCharacter(' ');
+    else if (inside(point, 590, 338, 168, 38)) {
+      if (wifiEnteringSsid) {
+        if (!wifiSelectedSsid[0])
+          snprintf(wifiInputError, sizeof(wifiInputError), "ENTER A NETWORK NAME");
+        else {
+          wifiEnteringSsid = false;
+          wifiPassword[0] = '\0';
+          wifiShowPassword = false;
+          wifiKeyboardMode = 0;
+          wifiCaps = false;
+        }
+      } else {
+        size_t passwordLength = strlen(wifiPassword);
+        if ((wifiSelectedSecured && passwordLength == 0) ||
+            (passwordLength > 0 && passwordLength < 8))
+          snprintf(wifiInputError, sizeof(wifiInputError), "PASSWORD NEEDS 8-63 CHARACTERS");
+        else if (ota::saveWifiCredentials(wifiSelectedSsid, wifiPassword)) {
+          memset(wifiPassword, 0, sizeof(wifiPassword));
+          wifiShowPassword = false;
+          openPage(Page::Update);
+        } else snprintf(wifiInputError, sizeof(wifiInputError), "WI-FI SETTINGS COULD NOT BE SAVED");
+      }
+    } else if (inside(point, 42, 295, 68, 38)) wifiCaps = !wifiCaps;
+    else if (inside(point, 618, 295, 68, 38)) {
+      char *input = wifiEnteringSsid ? wifiSelectedSsid : wifiPassword;
+      size_t length = strlen(input);
+      if (length) input[length - 1] = '\0';
+      wifiInputError[0] = '\0';
+    } else if (inside(point, 690, 295, 68, 38)) wifiShowPassword = !wifiShowPassword;
+    else {
+      for (uint8_t row = 0; row < 3; ++row) {
+        const char *keys = wifiKeyRow(wifiKeyboardMode, row);
+        int x0 = row == 0 ? 42 : row == 1 ? 78 : 114;
+        for (size_t index = 0; keys[index]; ++index) {
+          if (!inside(point, x0 + static_cast<int>(index) * 72, 211 + row * 42, 68, 38))
+            continue;
+          char key = keys[index];
+          if (wifiKeyboardMode == 0 && wifiCaps)
+            key = static_cast<char>(toupper(static_cast<unsigned char>(key)));
+          appendWifiCharacter(key);
+          break;
+        }
+      }
+    }
+    pageNeedsRedraw = true;
+    return;
+  }
+  if (currentPage == Page::Update) {
+    ota::Snapshot state = ota::snapshot();
+    if (!touched) {
+      otaInstallHoldMs = 0;
+      return;
+    }
+    if (inside(point, 40, 318, 225, 50) && !ota::busy()) {
+      wifiScanPage = 0;
+      wifiInputError[0] = '\0';
+      if (ota::startWifiScan()) openPage(Page::WifiScan);
+      return;
+    }
+    if (inside(point, 285, 318, 225, 50) && state.configured && !ota::busy()) {
+      ota::check();
+      ignoreTouchUntilRelease = true;
+      pageNeedsRedraw = true;
+      return;
+    }
+    if (inside(point, 530, 318, 230, 50) &&
+        state.phase == ota::Phase::Available) {
+      bool freshMoving = lastSpeedMs && now - lastSpeedMs <= STALE_MS && speedKmH > 0.5f;
+      bool freshRunning = lastEngineRpmMs && now - lastEngineRpmMs <= STALE_MS && engineRpm > 50.0f;
+      if (freshMoving || freshRunning) {
+        otaSafetyBlockedMs = now;
+        otaInstallHoldMs = 0;
+        return;
+      }
+      if (!otaInstallHoldMs) otaInstallHoldMs = now;
+      if (now - otaInstallHoldMs >= 2000) {
+        if (tripDirty) saveTrip();
+        if (ota::install()) Serial.println("OTA install confirmed by hold");
+        otaInstallHoldMs = 0;
+        ignoreTouchUntilRelease = true;
+        pageNeedsRedraw = true;
+      }
+      return;
+    }
+    otaInstallHoldMs = 0;
     return;
   }
   if (currentPage == Page::EnginePicker) {
@@ -1847,21 +2163,25 @@ void setup() {
   board = new Board();
   if (!board || !board->init()) {
     Serial.println("Board init failed");
+    ota::rollbackOnStartupFailure();
     return;
   }
   lcd = board->getLCD();
   if (!lcd) {
     Serial.println("LCD missing");
+    ota::rollbackOnStartupFailure();
     return;
   }
   lcd->configFrameBufferNumber(1);
   if (!static_cast<BusRGB *>(lcd->getBus())->configRGB_BounceBufferSize(W * 20)) {
     Serial.println("RGB bounce buffer configuration failed");
+    ota::rollbackOnStartupFailure();
     return;
   }
   Serial.println("RGB bounce buffer: 20 lines");
   if (!board->begin()) {
     Serial.println("Board begin failed");
+    ota::rollbackOnStartupFailure();
     return;
   }
   touch = board->getTouch();
@@ -1872,6 +2192,7 @@ void setup() {
   pixels = static_cast<uint16_t *>(heap_caps_malloc(W * H * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (!pixels) {
     Serial.println("PSRAM framebuffer allocation failed");
+    ota::rollbackOnStartupFailure();
     return;
   }
   if (prefs.begin("fueltrip", false) && prefs.getBytesLength("state") == sizeof(trip)) {
@@ -1907,17 +2228,21 @@ void setup() {
   }
   Serial.printf("Engine layout loaded: %u windows\n", engineLayout.count);
   Serial.printf("Saved DTC scans loaded: %u\n", savedHistory.count);
+  ota::begin(APP_VERSION);
   canReady = startCan(TWAI_MODE_LISTEN_ONLY);
   canState = canReady ? TWAI_STATE_RUNNING : TWAI_STATE_STOPPED;
   firstCanMs = millis();
   Serial.println(canReady ? "CAN listen-only 250000" : "CAN init failed");
   drawLive();
+  if (!pageNeedsRedraw && touch && backlight && canReady) ota::markBootHealthy();
+  else ota::rollbackOnStartupFailure();
 }
 
 void loop() {
   uint32_t now = millis();
-  serviceCan(now);
-  if (canReady) {
+  ota::service();
+  if (!ota::installing()) serviceCan(now);
+  if (canReady && !ota::installing()) {
     receiveCan();
     // Allow broadcast traffic first. If this ECM does not broadcast FEF2,
     // switch to the same read-only request that worked on COM4.
@@ -1947,9 +2272,10 @@ void loop() {
     serviceDiagSweep(now);
     serviceClearJob(now);
   }
-  integrateTrip(now);
+  if (!ota::installing()) integrateTrip(now);
+  else lastIntegrationMs = now;
   pollTouch(now);
-  if (tripDirty && now - lastSaveMs > 60000) saveTrip();
+  if (tripDirty && !ota::installing() && now - lastSaveMs > 60000) saveTrip();
   const uint32_t drawIntervalMs =
       (currentPage == Page::TripEconomy || currentPage == Page::Engine ||
        currentPage == Page::Diagnostics) ? 200 : 1000;
