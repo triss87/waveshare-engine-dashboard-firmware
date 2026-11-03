@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.8.3 — 2026-11-03
+
+- Show CHANGE WI-FI on the Update page once a network has been saved. This is the first release intended to be installed directly over Wi-Fi from v0.8.2, validating the complete download, SHA-256 check, inactive-slot install, restart, and settings retention path.
+- Installed over Starlink directly from the LCD without USB programming. COM5 logged the completed install, automatic restart, v0.8.3 startup, and `ESP_OK` boot confirmation. Wi-Fi, trip totals, six Engine windows, and two saved DTC scans persisted. The user confirmed the up-to-date CHECK result and DIM/touch-to-wake on the Update page.
+
 ## 0.8.2 — 2026-11-03 (wireless installation still to be tested)
 
 - Increase HTTP receive and transmit buffers for GitHub's long response headers and signed release-asset redirect URL. The v0.8.1 LCD reached GitHub over Wi-Fi but its default HTTP buffer reported `Out of buffer`; this version addresses that observed failure.

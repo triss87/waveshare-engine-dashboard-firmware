@@ -17,7 +17,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.8.2";
+static constexpr char APP_VERSION[] = "0.8.3";
 enum class Page : uint8_t {
   Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
   WifiScan, WifiKeyboard,
@@ -714,7 +714,8 @@ static void drawUpdateLive(uint32_t now) {
     drawText(42, 284, "INSTALL ONLY WHEN PARKED / ENGINE OFF", 1, MUTED);
   }
   fillRect(40, 318, 225, 50, CYAN);
-  drawText(86, 333, "SET WI-FI", 2, BG);
+  drawText(state.configured ? 72 : 86, 333,
+           state.configured ? "CHANGE WI-FI" : "SET WI-FI", 2, BG);
   fillRect(285, 318, 225, 50, state.configured && !ota::busy() ? GREEN : MUTED);
   drawText(359, 333, "CHECK", 2, BG);
   fillRect(530, 318, 230, 50,

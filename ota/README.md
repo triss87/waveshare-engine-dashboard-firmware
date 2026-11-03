@@ -18,7 +18,7 @@ retrieve these files; a repository or release returning HTTP 404 is not ready.
 2. From the dashboard repository, make the OTA JSON asset:
 
    ```powershell
-   python ota/make_manifest.py --version 0.8.2 --firmware releases/v0.8.2/FuelDashboard.ino.bin --output releases/v0.8.2/manifest.json
+   python ota/make_manifest.py --version 0.8.3 --firmware releases/v0.8.3/FuelDashboard.ino.bin --output releases/v0.8.3/manifest.json
    ```
 
    The generator checks the ESP image header, image size against the 0x330000
@@ -29,7 +29,7 @@ retrieve these files; a repository or release returning HTTP 404 is not ready.
    example, after creating the repository and authenticating `gh`:
 
    ```powershell
-   gh release create v0.8.2 releases/v0.8.2/FuelDashboard.ino.bin releases/v0.8.2/manifest.json --repo triss87/waveshare-engine-dashboard-firmware --title "v0.8.2" --notes "Dashboard firmware v0.8.2"
+   gh release create v0.8.3 releases/v0.8.3/FuelDashboard.ino.bin releases/v0.8.3/manifest.json --repo triss87/waveshare-engine-dashboard-firmware --title "v0.8.3" --notes "Dashboard firmware v0.8.3"
    ```
 
 4. Before using the LCD's Install button, check that the `latest/download`
