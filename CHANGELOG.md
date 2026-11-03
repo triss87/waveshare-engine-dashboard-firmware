@@ -2,7 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
-## 0.8.1 — 2026-11-03 (hardware verification in progress)
+## 0.8.2 — 2026-11-03 (wireless installation still to be tested)
+
+- Increase HTTP receive and transmit buffers for GitHub's long response headers and signed release-asset redirect URL. The v0.8.1 LCD reached GitHub over Wi-Fi but its default HTTP buffer reported `Out of buffer`; this version addresses that observed failure.
+- Log only the HTTPS hop number and host while checking releases, to diagnose redirects without exposing Wi-Fi credentials or signed CDN URLs. All on-device Wi-Fi setup and dashboard behavior from v0.8.1 remains.
+- Flashed and hash-verified on COM5. The LCD reconnected to saved Wi-Fi after reset; the user confirmed CHECK showed latest v0.8.1 and an up-to-date result. Serial logged the GitHub and release-assets HTTPS hops without the earlier buffer error.
+
+## 0.8.1 — 2026-11-03
 
 - Replace phone-based Wi-Fi provisioning with a nearby-network list and touchscreen keyboard on the LCD. Scanning runs asynchronously; the user can rescan, select a visible network, or enter a hidden SSID. The LCD saves credentials separately from trip, Engine, and diagnostic data and starts connecting without blocking the dashboard loop.
 - Retain the Wireless Update page, pinned GitHub release feed, HTTPS validation, image-size and SHA-256 checks, inactive-slot installation, and rollback support introduced in the v0.8.0 candidate. Hardware and over-the-air verification are recorded in `releases/v0.8.1/TEST_RECORD.md`.

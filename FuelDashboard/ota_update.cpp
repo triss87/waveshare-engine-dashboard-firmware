@@ -136,8 +136,14 @@ bool openHttp(const char *initialUrl, HttpResponse &response) {
     config.user_data = &response;
     config.crt_bundle_attach = esp_crt_bundle_attach;
     config.timeout_ms = kHttpTimeoutMs;
+    // GitHub sends long security headers, and its release CDN uses a signed
+    // redirect URL. The default 512-byte RX/TX buffers cannot hold either.
+    config.buffer_size = 8192;
+    config.buffer_size_tx = 4096;
     config.disable_auto_redirect = true;
     config.user_agent = "EngineDashboard-OTA/1";
+    String host = url.substring(8, url.indexOf('/', 8));
+    Serial.printf("OTA: HTTPS hop %u to %s\n", redirect, host.c_str());
     response.client = esp_http_client_init(&config);
     if (!response.client) {
       setFailed("HTTPS client could not start");
@@ -145,6 +151,7 @@ bool openHttp(const char *initialUrl, HttpResponse &response) {
     }
     esp_err_t err = esp_http_client_open(response.client, 0);
     if (err != ESP_OK) {
+      Serial.printf("OTA: HTTPS open error %s\n", esp_err_to_name(err));
       closeHttp(response);
       setFailed("HTTPS connection failed");
       return false;
