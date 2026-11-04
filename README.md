@@ -2,7 +2,7 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.9.1**. It repairs Wi-Fi setup when a saved network is unavailable and retains the v0.9.0 Aftertreatment gauges. See `releases/v0.9.1/TEST_RECORD.md` for the hardware result and `AFTERTREATMENT_SIGNALS.md` for the CAN evidence. The prior v0.8.0 phone-setup image remains archived as a superseded test build. Diagnostics retains the v0.7.0 selected-module clear controls, toggleable scanning, and saved scan History. See `DTC_CLEAR_DESIGN.md` and `SCAN_HISTORY.md`. The earlier top-left RGB display artifact remains under longer-term observation.
+Current firmware version: **v0.10.0**. It adds a resettable estimated DEF total to the footer and simplifies the on-screen status. It retains the v0.9.1 Wi-Fi switching repair and v0.9.0 Aftertreatment gauges. See `releases/v0.10.0/TEST_RECORD.md` for verification and `AFTERTREATMENT_SIGNALS.md` for the DEF-rate evidence. The prior v0.8.0 phone-setup image remains archived as a superseded test build. Diagnostics retains the v0.7.0 selected-module clear controls, toggleable scanning, and saved scan History. See `DTC_CLEAR_DESIGN.md` and `SCAN_HISTORY.md`. The earlier top-left RGB display artifact remains under longer-term observation.
 
 The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Aftertreatment displays live outlet NOx and DEF dosing rates. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Wireless Update checks for later firmware releases over Wi-Fi. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
 
@@ -10,7 +10,13 @@ The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagno
 
 The Aftertreatment screen shows three passive CAN readings. **NOx Outlet** uses PGN `F00F` / SPN 3226 in ppm, with the responding sensor address shown on screen. **DEF Requested** uses ECM `FFC4` source `00`; **UDA Estimated** uses dosing-unit `FFC3` source `3D`. Both rates are displayed in mL/min. The UDA value is an estimate over the preceding 200 ms, not a measured delivered-flow quantity. No dosing command is sent by this screen.
 
-Values appear only for fresh, valid frames. An all-`FF` NOx field or out-of-range DEF rate displays `--` and UNAVAILABLE; a missing or old frame displays WAITING or STALE. These aftertreatment broadcasts are decoded only while the folder is open, without adding CAN requests. The global trip fuel and speed requests continue on this screen.
+Values appear only for fresh, valid frames. An all-`FF` NOx field or out-of-range DEF rate displays `--` and UNAVAILABLE; a missing or old frame displays WAITING or STALE. NOx and the ECM requested rate are decoded while the folder is open; the UDA estimated rate is decoded on every screen for the trip DEF total. These broadcasts add no requests. Global trip fuel and speed requests continue on this screen.
+
+## Trip DEF estimate (v0.10.0)
+
+The footer places **TRIP** and **FUEL** on the left and **DEF EST** on the right. The DEF figure is the accumulated UDA estimate in litres, with three decimal places. The UDA sends PGN `FFC3` from source `3D` about every 200 ms. Its first four payload bytes form a little-endian rate at 0.01 mL/h per count. Each fresh, valid, positive report contributes `raw / 1,800,000,000` litres, representing the preceding 200 ms. Missing reports contribute nothing. It remains an estimate, not a measured delivered volume, and nonzero-rate accuracy has not yet been checked against a flow measurement.
+
+The existing Trip & Economy reset hold clears trip distance, fuel, and DEF estimate together. All three totals are stored in the trip record. The new record migrates existing distance and fuel totals from the prior format, starting the DEF estimate at zero. The footer no longer shows CAN labels or a frame count; the communication stack still operates as before.
 
 ## Wireless Update (v0.8.3)
 
@@ -34,7 +40,7 @@ Trip & Economy shows ECM source address `0x00`, PGN `0xFEF2`:
 | Instantaneous economy | SPN 184 | 3-4 | little-endian count ÷ 512 km/L |
 | Vehicle speed for trip economy | SPN 84, PGN FEF1 | 2-3 | little-endian count ÷ 256 km/h |
 
-The third tile now shows **resettable trip economy**. It integrates speed to obtain trip distance and fuel rate to obtain trip fuel, then displays `trip km ÷ trip L`. A 1.5-second hold on the on-screen reset button clears both totals. The totals are saved to nonvolatile storage about once per minute, and immediately on reset, so they survive an ordinary power cycle. This is a derived display value, not the ECM's SPN 185.
+The third tile now shows **resettable trip economy**. It integrates speed to obtain trip distance and fuel rate to obtain trip fuel, then displays `trip km ÷ trip L`. A 1.5-second hold on the on-screen reset button clears the trip distance, fuel, and estimated DEF totals. The totals are saved to nonvolatile storage about once per minute, and immediately on reset, so they survive an ordinary power cycle. This is a derived display value, not the ECM's SPN 185.
 
 The top-right **DIM** button switches the LCD backlight off. The display and CAN monitor keep running. Release the DIM button, then touch anywhere on the screen to turn the backlight on again. The backlight is wired as an on/off output through the board's IO expander, so this unit does not offer intermediate brightness levels in the current hardware configuration.
 

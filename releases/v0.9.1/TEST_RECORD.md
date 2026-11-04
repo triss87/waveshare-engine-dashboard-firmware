@@ -10,8 +10,10 @@
 
 - Wrote the exact archived app image to the active OTA 0 slot at `0x10000` through COM5. Esptool verified the flash hash and left the bootloader active; a normal reset started the new application.
 - COM5 logged `FuelDashboard v0.9.1 starting`, board initialization, `Backlight switch ready`, six Engine windows loaded, two saved DTC scans loaded, and `OTA: initialized for v0.9.1`. Saved trip totals were present after restart.
-- COM5 logged entry to `SELECT WI-FI` from the Update screen. The network-list contents and connection to a replacement SSID still require a stationary on-device check.
+- COM5 logged entry to `SELECT WI-FI` from the Update screen. Network selection and connection were checked later, after the cable was removed.
+- Later on 4 November, the user confirmed that the LCD connected to a different Wi-Fi network and that CHECK worked from the Update page. The password was entered only on the LCD. This verifies the network-change path after the USB recovery flash; the COM5 cable was no longer attached, so no serial trace of the association was captured.
+- Published v0.9.1 as a GitHub release. The public `latest/download/manifest.json` returned version `0.9.1`, size `1320096`, and SHA-256 `289494e6d8f99959ce5033876b3a35a0f4058e49d914ba6f1f2eff38e5e8f918`.
 
 ## Limits
 
-- The v0.9.0 Aftertreatment gauges are retained but live CAN values are outside the scope of this Wi-Fi recovery test.
+- The v0.9.0 Aftertreatment gauges are retained but live CAN values are outside the scope of this Wi-Fi recovery test. Reconnection to the newly selected Wi-Fi after a power cycle has not yet been checked.

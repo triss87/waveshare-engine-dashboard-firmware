@@ -17,7 +17,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.9.1";
+static constexpr char APP_VERSION[] = "0.10.0";
 enum class Page : uint8_t {
   Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
   WifiScan, WifiKeyboard,
@@ -179,8 +179,9 @@ static uint16_t *pixels = nullptr;
 static Preferences prefs;
 static Preferences enginePrefs;
 static bool enginePrefsReady = false;
-struct TripData { uint32_t version; double km; double liters; };
-static TripData trip = {1, 0, 0};
+struct LegacyTripData { uint32_t version; double km; double liters; };
+struct TripData { uint32_t version; double km; double liters; double defEstimatedLiters; };
+static TripData trip = {2, 0, 0, 0};
 static bool tripDirty = false;
 static bool canReady = false;
 static bool activeRequests = false;
@@ -226,7 +227,6 @@ static char wifiInputError[48] = {};
 static uint32_t lastDrawMs = 0;
 static uint32_t lastFooterDrawMs = 0;
 static uint32_t lastSerialMs = 0;
-static uint32_t frameCount = 0;
 static float fuelLph = 0;
 static float speedKmH = 0;
 static float instantKmL = 0;
@@ -237,6 +237,7 @@ struct AftertreatmentReading { float value; uint32_t lastMs; bool valid; };
 static AftertreatmentReading outletNox = {};
 static AftertreatmentReading defRequested = {};
 static AftertreatmentReading defEstimated = {};
+static uint32_t lastDefEstimateCountMs = 0;
 static uint8_t outletNoxSa = 0xFF;
 
 static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
@@ -299,9 +300,9 @@ static const char *pageTitle(Page page) {
 static void drawHeader() {
   drawText(24, 19, pageTitle(currentPage), 3, WHITE);
   const char *subtitle = currentPage == Page::TripEconomy ?
-                         "J1939 250 KBPS / PGN FEF2 / ECM 00" :
+                         "LIVE FUEL / DISTANCE / ECONOMY" :
                          currentPage == Page::Engine ? "TAP A WINDOW TO CHOOSE ITS DATA" :
-                         currentPage == Page::Aftertreatment ? "LIVE NOX AND DEF DOSING / PASSIVE CAN" :
+                         currentPage == Page::Aftertreatment ? "LIVE NOX AND DEF DOSING" :
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
                           currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
                           currentPage == Page::WifiScan ? "CHOOSE A NETWORK OR ENTER ITS NAME" :
@@ -313,7 +314,7 @@ static void drawHeader() {
                          currentPage == Page::DiagnosticsHistoryDetail ? "SAVED DTC SNAPSHOT / NO CLEAR ACTION" :
                          currentPage == Page::DiagnosticsClear ? "SELECT A CLEAR ACTION FOR ONE MODULE" :
                          currentPage == Page::DiagnosticsConfirm ? "REVIEW TARGET AND HOLD TO CONFIRM" :
-                         "SELECT AN AREA / CAN 250 KBPS";
+                         "SELECT AN AREA";
   drawText(24, 57, subtitle, 2, MUTED);
   if (currentPage != Page::Home) {
     fillRect(490, 15, 118, 70, GREEN);
@@ -697,7 +698,7 @@ static void drawClearConfirmStatic() {
   } else {
     fillRect(20, 311, 760, 63, CARD);
     const char *message = "NO RESULT";
-    if (clearJob.phase == ClearPhase::ReadyToSend) message = "WAITING FOR CAN / ECM";
+    if (clearJob.phase == ClearPhase::ReadyToSend) message = "WAITING FOR ENGINE MODULE";
     else if (clearJob.phase == ClearPhase::WaitingAck)
       message = clearJob.kind == ClearKind::AllCategories && clearJob.step == 1 ?
                 "SENT DM3 / WAITING FOR ACK" : "SENT / WAITING FOR ACK";
@@ -707,7 +708,7 @@ static void drawClearConfirmStatic() {
       snprintf(buf, sizeof(buf), "MODULE REJECTED / CODE %u", clearJob.ackCode);
       message = buf;
     } else if (clearJob.phase == ClearPhase::TimedOut) message = "NO ACK / RESULT UNKNOWN";
-    else if (clearJob.phase == ClearPhase::SendFailed) message = "NOT SENT / CHECK CAN AND SPEED";
+    else if (clearJob.phase == ClearPhase::SendFailed) message = "NOT SENT / CHECK LINK AND SPEED";
     drawText(42, 332, message, 2,
              clearJob.phase == ClearPhase::Complete ? GREEN : AMBER);
   }
@@ -963,22 +964,21 @@ static void drawFooter(uint32_t now) {
   bool speedFresh = lastSpeedMs && (now - lastSpeedMs <= STALE_MS);
   fillRect(20, 399, 760, 74, BG);
   if (sourceConflict) drawText(24, 403, "SOURCE F8 IN USE - PASSIVE ONLY", 2, AMBER);
-  else if (!canReady) drawText(24, 403, "CAN INIT FAILED", 2, AMBER);
+  else if (!canReady) drawText(24, 403, "DATA LINK FAILED", 2, AMBER);
   else if (canState == TWAI_STATE_BUS_OFF || canState == TWAI_STATE_RECOVERING)
-    drawText(24, 403, "CAN BUS RECOVERING", 2, AMBER);
-  else if (canState == TWAI_STATE_STOPPED) drawText(24, 403, "CAN RESTARTING", 2, AMBER);
-  else if (!ecmSeen || now - lastEcmMs > 3000) drawText(24, 403, "WAITING FOR ECM TRAFFIC", 2, AMBER);
-  else if (!fresh && activeRequests) drawText(24, 403, "REQUESTING FEF2 - WAITING FOR REPLY", 2, AMBER);
-  else if (!fresh) drawText(24, 403, "LISTENING FOR FEF2", 2, AMBER);
-  else if (!speedFresh) drawText(24, 403, "WAITING FOR VEHICLE SPEED FEF1", 2, AMBER);
-  else drawText(24, 403, activeRequests ? "LIVE - READ REQUESTS 5 HZ" : "LIVE - PASSIVE BROADCAST", 2, GREEN);
-  snprintf(buf, sizeof(buf), "FRAMES %lu", (unsigned long)frameCount);
-  drawText(24, 442, buf, 2, MUTED);
+    drawText(24, 403, "DATA LINK RECOVERING", 2, AMBER);
+  else if (canState == TWAI_STATE_STOPPED) drawText(24, 403, "DATA LINK RESTARTING", 2, AMBER);
+  else if (!ecmSeen || now - lastEcmMs > 3000) drawText(24, 403, "WAITING FOR ENGINE DATA", 2, AMBER);
+  else if (!fresh && activeRequests) drawText(24, 403, "WAITING FOR FUEL DATA", 2, AMBER);
+  else if (!fresh) drawText(24, 403, "WAITING FOR FUEL DATA", 2, AMBER);
+  else if (!speedFresh) drawText(24, 403, "WAITING FOR VEHICLE SPEED", 2, AMBER);
+  else drawText(24, 403, "LIVE DATA", 2, GREEN);
   snprintf(buf, sizeof(buf), "TRIP %.2f KM", trip.km);
-  drawText(200, 442, buf, 2, MUTED);
+  drawText(24, 442, buf, 2, MUTED);
   snprintf(buf, sizeof(buf), "FUEL %.2f L", trip.liters);
-  drawText(430, 442, buf, 2, MUTED);
-  drawText(645, 442, "CAN 250K", 2, MUTED);
+  drawText(270, 442, buf, 2, MUTED);
+  snprintf(buf, sizeof(buf), "DEF EST %.3f L", trip.defEstimatedLiters);
+  drawText(520, 442, buf, 2, MUTED);
 }
 
 static bool flushRows(int y, int height) {
@@ -1146,7 +1146,8 @@ static void decodeSelectedEngineFrame(uint32_t pgn, const twai_message_t &msg) {
 }
 
 static void decodeAftertreatmentFrame(uint32_t pgn, uint8_t sa, const twai_message_t &msg) {
-  if (currentPage != Page::Aftertreatment) return;
+  // The UDA estimate also feeds the persistent trip total, even on other pages.
+  if (currentPage != Page::Aftertreatment && !(pgn == FFC3 && sa == UDA_SA)) return;
   const uint8_t *data = msg.data;
   uint8_t length = msg.data_length_code;
   AftertreatmentReading *reading = nullptr;
@@ -1169,6 +1170,14 @@ static void decodeAftertreatmentFrame(uint32_t pgn, uint8_t sa, const twai_messa
     if (reading->valid) reading->value = raw / 6000.0f; // 0.01 mL/h -> mL/min.
   }
   reading->lastMs = millis();
+  if (reading == &defEstimated && reading->valid && reading->value > 0 &&
+      (!lastDefEstimateCountMs || reading->lastMs - lastDefEstimateCountMs >= 100)) {
+    // FFC3 reports the UDA's estimated average for the preceding 200 ms.
+    // One fresh frame contributes one 200 ms window; missing frames undercount.
+    trip.defEstimatedLiters += double(reading->value) / 300000.0;
+    tripDirty = true;
+    lastDefEstimateCountMs = reading->lastMs;
+  }
 }
 
 static uint32_t j1939Pgn(uint32_t id) {
@@ -1475,7 +1484,6 @@ static void receiveCan() {
   twai_message_t msg;
   int count = 0;
   while (count++ < 120 && twai_receive(&msg, 0) == ESP_OK) {
-    ++frameCount;
     if (!msg.extd) continue;
     uint8_t sa = msg.identifier & 0xFF;
     uint32_t pgn = j1939Pgn(msg.identifier);
@@ -1757,7 +1765,7 @@ static void pollEngineRequests(uint32_t now) {
 
 static void saveTrip() {
   if (!tripDirty) return;
-  trip.version = 1;
+  trip.version = 2;
   uint32_t started = millis();
   Serial.printf("Trip NVS save begin ms=%lu\n", (unsigned long)started);
   size_t saved = prefs.putBytes("state", &trip, sizeof(trip));
@@ -2242,6 +2250,7 @@ static void pollTouch(uint32_t now) {
     if (!resetLatched && now - resetHoldMs >= 1500) {
       trip.km = 0;
       trip.liters = 0;
+      trip.defEstimatedLiters = 0;
       tripDirty = true;
       saveTrip();
       resetLatched = true;
@@ -2293,12 +2302,28 @@ void setup() {
     ota::rollbackOnStartupFailure();
     return;
   }
-  if (prefs.begin("fueltrip", false) && prefs.getBytesLength("state") == sizeof(trip)) {
-    TripData saved = {};
-    prefs.getBytes("state", &saved, sizeof(saved));
-    if (saved.version == 1 && isfinite(saved.km) && isfinite(saved.liters) &&
-        saved.km >= 0 && saved.km < 10000000 && saved.liters >= 0 && saved.liters < 10000000) {
-      trip = saved;
+  if (prefs.begin("fueltrip", false)) {
+    size_t storedSize = prefs.getBytesLength("state");
+    if (storedSize == sizeof(trip)) {
+      TripData saved = {};
+      prefs.getBytes("state", &saved, sizeof(saved));
+      if (saved.version == 2 && isfinite(saved.km) && isfinite(saved.liters) &&
+          isfinite(saved.defEstimatedLiters) &&
+          saved.km >= 0 && saved.km < 10000000 &&
+          saved.liters >= 0 && saved.liters < 10000000 &&
+          saved.defEstimatedLiters >= 0 && saved.defEstimatedLiters < 10000000) {
+        trip = saved;
+      }
+    } else if (storedSize == sizeof(LegacyTripData)) {
+      LegacyTripData saved = {};
+      prefs.getBytes("state", &saved, sizeof(saved));
+      if (saved.version == 1 && isfinite(saved.km) && isfinite(saved.liters) &&
+          saved.km >= 0 && saved.km < 10000000 &&
+          saved.liters >= 0 && saved.liters < 10000000) {
+        trip.km = saved.km;
+        trip.liters = saved.liters;
+        tripDirty = true; // Preserve old trip totals in the version 2 record.
+      }
     }
   }
   enginePrefsReady = enginePrefs.begin("engineui", false);
@@ -2384,16 +2409,15 @@ void loop() {
   }
   if (now - lastSerialMs >= 1000) {
     lastSerialMs = now;
-    Serial.printf("CAN %s state=%u recoveries=%lu page=%s engine_requests=%lu frames=%lu ECM=%u FEF2_age=%lu FEF1_age=%lu rate=%.2f speed=%.2f trip_km=%.3f trip_L=%.3f trip_kmL=%.2f instant=%.2f ecm_average=%.2f\n",
+    Serial.printf("CAN %s state=%u recoveries=%lu page=%s engine_requests=%lu ECM=%u FEF2_age=%lu FEF1_age=%lu rate=%.2f speed=%.2f trip_km=%.3f trip_L=%.3f DEF_est_L=%.4f trip_kmL=%.2f instant=%.2f ecm_average=%.2f\n",
                   activeRequests ? "request" : "listen",
                   (unsigned)canState, (unsigned long)canRecoveryCount,
                   pageTitle(currentPage),
                   (unsigned long)engineRequestCount,
-                  (unsigned long)frameCount,
                   ecmSeen && now - lastEcmMs <= 3000 ? 1 : 0,
                   lastFuelMs ? (unsigned long)(now - lastFuelMs) : 999999UL,
                   lastSpeedMs ? (unsigned long)(now - lastSpeedMs) : 999999UL,
-                  fuelLph, speedKmH, trip.km, trip.liters,
+                  fuelLph, speedKmH, trip.km, trip.liters, trip.defEstimatedLiters,
                   trip.liters > 0.00001 ? trip.km / trip.liters : 0.0,
                   instantKmL, averageKmL);
     if (currentPage == Page::Aftertreatment) {

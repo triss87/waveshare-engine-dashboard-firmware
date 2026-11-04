@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.10.0 — 2026-11-04
+
+- Simplify the on-screen status and Home footer: remove CAN labels and the frame counter, put trip distance and fuel used on the left, and show estimated DEF used in litres on the right.
+- Decode the UDA `FFC3` rate on every page and add one 200 ms estimated-volume sample per fresh valid status frame. Save the DEF total with the existing trip totals and clear all three with the Trip & Economy reset hold. Migrate older saved trips without losing distance or fuel.
+- Retain the v0.9.1 Wi-Fi switching repair and the existing Aftertreatment, Engine, Diagnostics, and global DIM features. The DEF total is based on the UDA estimate, not a measured volume.
+
 ## 0.9.1 — 2026-11-04
 
 - Repair Change Wi-Fi when the saved network is unavailable. Stop the old association before scanning, retry transient scan failures, and always open the network picker with RESCAN and ENTER NETWORK available even if scanning fails.
