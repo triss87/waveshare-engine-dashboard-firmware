@@ -10,7 +10,7 @@ These fields are observed **broadcasts** on the 250 kbps engine-mounted CAN tap.
 
 `0xFFC3` is the UDA's **estimated average rate over the preceding 200 ms**, not a measured delivery volume. The two proprietary dosing PGNs have no established public SPN number. The five-minute normal-operation capture contains zero in both rate fields throughout; their nonzero scale is supported by ECM firmware arithmetic and calibration definitions, **not yet by a nonzero live sample**. Do not label the estimated rate “actual delivered quantity.” No cumulative delivered-volume field has been verified in these broadcasts. The calibration defines internal `P_UTD_vm_InjTotalAccumCmd` as total urea consumption based on injection rate, but no public CAN mapping for that parameter has been established.
 
-For the v0.10.0 trip display, a fresh valid UDA rate report contributes one 200 ms estimated-volume sample: `raw × 0.01 mL/h × (0.2/3600) h ÷ 1000 mL/L = raw / 1,800,000,000 L`. This runs on every dashboard page and skips missed or invalid reports; it does not fill gaps by holding the last rate. The total is labelled `DEF EST`, persists with trip distance and fuel, and resets with them. Nonzero-rate accumulation awaits a physical comparison.
+For the v0.10.0 trip display, a fresh valid UDA rate report contributes one 200 ms estimated-volume sample: `raw × 0.01 mL/h × (0.2/3600) h ÷ 1000 mL/L = raw / 1,800,000,000 L`. This runs on every dashboard page and skips missed or invalid reports; it does not fill gaps by holding the last rate. From v0.11.0 the total is labelled `DEF`, persists with trip distance and fuel, and has its own reset in the UDA card. Nonzero-rate accumulation awaits a physical comparison.
 
 ## Validity and freshness
 

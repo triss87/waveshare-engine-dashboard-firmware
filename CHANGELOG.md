@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.12.0 — 2026-11-05
+
+- Add selectable Boost Pressure (SPN 102), Battery Voltage (SPN 168), Intake Air Temperature (SPN 172), and Charge Air Temperature (SPN 105) to Engine. Keep existing saved parameter numbers and the six-window limit; show all twelve choices in a three-column picker.
+- Add Driver Command (SPN 512) and Actual Torque (SPN 513) as separate percentage cards in Trip & Economy. Keep fuel/economy values and their reset behavior.
+- Reduce the house and Zzz drawings in the shared header without changing the Home, Back, DIM, or touch-to-wake targets.
+- Use observed ECM broadcasts for the six added values. Leave Intake Air blank when its field is unavailable, as in the archived truck capture.
+
 ## 0.11.0 — 2026-11-05
 
 - Replace the shared header's HOME text with a pixel house icon, BACK text with a pixel back arrow on nested pages, and DIM text with a Zzz icon. Touch areas and global dim/touch-to-wake behavior remain the same.

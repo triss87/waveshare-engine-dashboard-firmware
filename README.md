@@ -2,9 +2,9 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.11.0**. The header uses pixel navigation and sleep icons, the NOx gauge and DEF footer labels are shorter, and the accumulated DEF estimate has its own reset inside the UDA card. Diagnostics scans remain manual. See `releases/v0.11.0/TEST_RECORD.md`, `BOOT_CRASH_INVESTIGATION.md`, `AFTERTREATMENT_SIGNALS.md`, `DTC_CLEAR_DESIGN.md`, and `SCAN_HISTORY.md`. The earlier top-left RGB display artifact remains under longer-term observation.
+Current firmware version: **v0.12.0**. Engine has four more selectable live parameters; Trip & Economy has driver-command and actual-torque cards. The house and Zzz symbols are smaller while retaining their touch areas. Diagnostics scans remain manual. See `releases/v0.12.0/TEST_RECORD.md`, `ENGINE_SIGNAL_EVIDENCE.md`, `BOOT_CRASH_INVESTIGATION.md`, `AFTERTREATMENT_SIGNALS.md`, `DTC_CLEAR_DESIGN.md`, and `SCAN_HISTORY.md`. The earlier top-left RGB display artifact remains under longer-term observation.
 
-The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Aftertreatment displays live outlet NOx and DEF dosing rates. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Wireless Update checks for later firmware releases over Wi-Fi. The house icon returns from a folder to Home; nested pages show a back arrow. The Zzz icon dims the backlight from every page, and the next touch wakes it. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
+The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains fuel, economy, and torque gauges; Engine has configurable live windows. Aftertreatment displays live outlet NOx and DEF dosing rates. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Wireless Update checks for later firmware releases over Wi-Fi. The house icon returns from a folder to Home; nested pages show a back arrow. The Zzz icon dims the backlight from every page, and the next touch wakes it. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
 
 ## Aftertreatment (v0.9.0)
 
@@ -42,9 +42,11 @@ Trip & Economy shows ECM source address `0x00`, PGN `0xFEF2`:
 | Instantaneous economy | SPN 184 | 3-4 | little-endian count ÷ 512 km/L |
 | Vehicle speed for trip economy | SPN 84, PGN FEF1 | 2-3 | little-endian count ÷ 256 km/h |
 
-The third tile now shows **resettable trip economy**. It integrates speed to obtain trip distance and fuel rate to obtain trip fuel, then displays `trip km ÷ trip L`. A 1.5-second hold on the on-screen reset button clears the trip distance, fuel, and estimated DEF totals. The totals are saved to nonvolatile storage about once per minute, and immediately on reset, so they survive an ordinary power cycle. This is a derived display value, not the ECM's SPN 185.
+The third tile shows **resettable trip economy**. It integrates speed to obtain trip distance and fuel rate to obtain trip fuel, then displays `trip km ÷ trip L`. A 1.5-second hold on the Trip & Economy reset button clears trip distance and fuel used; the UDA card has a separate DEF-estimate reset. The totals are saved to nonvolatile storage about once per minute, and immediately on reset, so they survive an ordinary power cycle. This is a derived display value, not the ECM's SPN 185.
 
-The top-right **DIM** button switches the LCD backlight off. The display and CAN monitor keep running. Release the DIM button, then touch anywhere on the screen to turn the backlight on again. The backlight is wired as an on/off output through the board's IO expander, so this unit does not offer intermediate brightness levels in the current hardware configuration.
+The second row shows **Driver Command** (SPN 512) and **Actual Torque** (SPN 513) from ECM PGN `F004` bytes 2 and 3. Each is `raw − 125` percent of the engine reference torque; they are not torque in N·m. Both go blank when the ECM stops sending fresh data. The two new cards do not affect the saved trip or DEF totals.
+
+The top-right **Zzz** button switches the LCD backlight off. The display and CAN monitor keep running. Release the button, then touch anywhere on the screen to turn the backlight on again. The backlight is wired as an on/off output through the board's IO expander, so this unit does not offer intermediate brightness levels in the current hardware configuration.
 
 ## Engine live windows
 
@@ -62,8 +64,12 @@ The Engine folder starts with two windows: engine speed and oil pressure. Use **
 | Fuel rail commanded | `FCFD` / 5313 | bytes 5–6, count × 10 ÷ 256 bar | Request if stale, at most 5 Hz |
 | Fuel rate | `FEF2` / 183 | bytes 1–2, count × 0.05 L/h | Uses the global trip stream |
 | Vehicle speed | `FEF1` / 84 | bytes 2–3, count ÷ 256 km/h | Uses the global trip stream |
+| Boost pressure | `FEF6` / 102 | byte 2 × 2 kPa | Passive ECM broadcast |
+| Battery voltage | `FEF7` / 168 | bytes 5–6, count × 0.05 V | Passive ECM broadcast |
+| Intake air temperature | `FEF5` / 172 | byte 6 − 40 °C | Passive ECM broadcast; `--` when ECM marks unavailable |
+| Charge air temperature | `FEF6` / 105 | byte 3 − 40 °C | Passive ECM broadcast |
 
-Engine-specific values are decoded and their extra read requests are sent only while the Engine folder itself is open; the parameter picker pauses them. Duplicate windows for one PGN share a single request schedule. FEF1/FEF2 continue globally for trip accumulation on all screens. Invalid or stale data displays `--` rather than a numeric value. The Engine parameter mappings come from `ENGINE_BACKBONE_MONITORING_2026-11-01.md`, `tools/live_fuel_pressure_com4.py`, and the recorded `fuel_oil_live_COM4_20261027T213913Z.csv` capture in `DOSER_RESEARCH`.
+Engine-specific values are decoded and their extra read requests are sent only while the Engine folder itself is open; the parameter picker pauses them. The four new fields use passive broadcasts observed in this truck's capture, so they add no request traffic. Duplicate windows for one PGN share a single request schedule. FEF1/FEF2 continue globally for trip accumulation on all screens. Invalid or stale data displays `--` rather than a numeric value. The archived truck capture reports SPN 172 as unavailable; Intake Air may therefore stay `--` on this ECM. Charge Air uses the distinct manifold temperature SPN 105, rather than substituting for Intake Air. The new mappings and capture evidence are in `ENGINE_SIGNAL_EVIDENCE.md`; earlier mappings come from `ENGINE_BACKBONE_MONITORING_2026-11-01.md`, `tools/live_fuel_pressure_com4.py`, and `fuel_oil_live_COM4_20261027T213913Z.csv` in `DOSER_RESEARCH`.
 
 The firmware starts in CAN listen-only mode. If it sees ECM traffic but no fresh `FEF2` or `FEF1` after three seconds, it switches to normal CAN mode and sends read-only J1939 Requests (`0x18EA00F8`, data `F2 FE 00` for fuel and `F1 FE 00` for speed). Fuel is requested up to 5 Hz and speed up to 2 Hz when needed. The existing COM4 monitor uses source address `F9`, so the dashboard uses `F8`. If `F8` is already present during the initial listen period, the dashboard stays passive. Live rate and instantaneous values go blank after 1.6 seconds without a valid `FEF2` frame; trip accumulation pauses if fuel or speed becomes stale. Version 0.7.0 retains DTC clear requests only after the dedicated confirmation hold; it does not send actuator or calibration commands.
 

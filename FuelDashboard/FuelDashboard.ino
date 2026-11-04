@@ -18,7 +18,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.11.0";
+static constexpr char APP_VERSION[] = "0.12.0";
 enum class Page : uint8_t {
   Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
   WifiScan, WifiKeyboard,
@@ -31,6 +31,9 @@ static constexpr uint8_t OUR_SA = 0xF8; // COM4 fuel monitor uses F9.
 static constexpr uint32_t FEF2 = 0xFEF2;
 static constexpr uint32_t FEF1 = 0xFEF1;
 static constexpr uint32_t F004 = 0xF004;
+static constexpr uint32_t FEF5 = 0xFEF5;
+static constexpr uint32_t FEF6 = 0xFEF6;
+static constexpr uint32_t FEF7 = 0xFEF7;
 static constexpr uint32_t FEEE = 0xFEEE;
 static constexpr uint32_t FEEF = 0xFEEF;
 static constexpr uint32_t FEDB = 0xFEDB;
@@ -148,9 +151,10 @@ static uint32_t lastClearRpmRequestMs = 0;
 
 enum class EngineParam : uint8_t {
   None, Rpm, CoolantTemp, OilTemp, OilPressure,
-  RailActual, RailCommanded, FuelRate, VehicleSpeed
+  RailActual, RailCommanded, FuelRate, VehicleSpeed,
+  BoostPressure, BatteryVoltage, IntakeAirTemp, ChargeAirTemp
 };
-static constexpr uint8_t ENGINE_PARAM_COUNT = 8;
+static constexpr uint8_t ENGINE_PARAM_COUNT = 12;
 struct ParamSpec { const char *label; const char *unit; uint8_t decimals; };
 static const ParamSpec PARAMS[ENGINE_PARAM_COUNT + 1] = {
   {"TAP TO SELECT", "", 0},
@@ -162,12 +166,18 @@ static const ParamSpec PARAMS[ENGINE_PARAM_COUNT + 1] = {
   {"RAIL COMMANDED", "BAR", 1},
   {"FUEL RATE", "L/H", 2},
   {"VEHICLE SPEED", "KM/H", 1},
+  {"BOOST PRESSURE", "KPA", 0},
+  {"BATTERY VOLTAGE", "V", 2},
+  {"INTAKE AIR TEMP", "C", 0},
+  {"CHARGE AIR TEMP", "C", 0},
 };
 struct EngineLayout { uint32_t version; uint8_t count; uint8_t params[MAX_ENGINE_WINDOWS]; };
 struct EngineReading { float value; uint32_t lastMs; };
 struct WindowRect { int x, y, w, h; };
 static EngineLayout engineLayout = {1, 2, {1, 4, 0, 0, 0, 0}};
 static EngineReading engineReadings[ENGINE_PARAM_COUNT + 1] = {};
+static EngineReading driverTorqueCommand = {};
+static EngineReading actualTorque = {};
 static uint8_t editingWindow = 0;
 
 static Board *board = nullptr;
@@ -282,14 +292,14 @@ static void drawText(int x, int y, const char *str, int scale, uint16_t color) {
 }
 
 static void drawHomeIcon() {
-  // Blocky roof and doorway match the dashboard's pixel font.
-  fillRect(544, 26, 10, 5, WHITE);
-  fillRect(537, 31, 24, 5, WHITE);
-  fillRect(530, 36, 38, 5, WHITE);
-  fillRect(523, 41, 52, 5, WHITE);
-  fillRect(529, 46, 40, 25, WHITE);
-  fillRect(536, 51, 26, 20, CARD);
-  fillRect(545, 58, 8, 13, WHITE);
+  // Small pixel house centered in the existing touch target.
+  fillRect(545, 34, 8, 4, WHITE);
+  fillRect(541, 38, 16, 4, WHITE);
+  fillRect(537, 42, 24, 4, WHITE);
+  fillRect(533, 46, 32, 4, WHITE);
+  fillRect(537, 50, 24, 18, WHITE);
+  fillRect(541, 53, 16, 15, CARD);
+  fillRect(546, 59, 6, 9, WHITE);
 }
 
 static void drawBackIcon() {
@@ -300,9 +310,9 @@ static void drawBackIcon() {
 }
 
 static void drawDimIcon() {
-  drawText(662, 27, "Z", 4, WHITE);
-  drawText(690, 38, "Z", 3, WHITE);
-  drawText(712, 46, "Z", 2, WHITE);
+  drawText(680, 34, "Z", 3, WHITE);
+  drawText(702, 43, "z", 2, WHITE);
+  drawText(718, 49, "z", 1, WHITE);
 }
 
 static const char *pageTitle(Page page) {
@@ -380,13 +390,22 @@ static void drawHomeStatic() {
 
 static void drawTripStatic() {
   const int xs[3] = {20, 280, 540};
-  for (int x : xs) fillRect(x, 101, 240, 270, CARD);
-  drawText(38, 124, "FUEL RATE", 2, CYAN);
-  drawText(298, 124, "INSTANT", 2, GREEN);
-  drawText(558, 124, "TRIP ECONOMY", 2, AMBER);
-  drawText(38, 285, "L/H", 3, MUTED);
-  drawText(298, 285, "KM/L", 3, MUTED);
-  drawText(558, 285, "KM/L", 3, MUTED);
+  for (int x : xs) {
+    fillRect(x, 101, 240, 128, CARD);
+    fillRect(x, 237, 240, 134, CARD);
+  }
+  drawText(36, 112, "FUEL RATE", 2, CYAN);
+  drawText(296, 112, "INSTANT", 2, GREEN);
+  drawText(556, 112, "TRIP ECONOMY", 2, AMBER);
+  drawText(36, 199, "L/H", 2, MUTED);
+  drawText(296, 199, "KM/L", 2, MUTED);
+  drawText(556, 199, "KM/L", 2, MUTED);
+  drawText(36, 248, "DRIVER COMMAND", 2, CYAN);
+  drawText(296, 248, "ACTUAL TORQUE", 2, GREEN);
+  drawText(556, 248, "TRIP RESET", 2, AMBER);
+  drawText(36, 338, "%", 2, MUTED);
+  drawText(296, 338, "%", 2, MUTED);
+  drawText(556, 280, "FUEL + DISTANCE", 2, MUTED);
 }
 
 static void drawAftertreatmentStatic() {
@@ -437,12 +456,12 @@ static void drawEngineStatic() {
 static void drawEnginePickerStatic() {
   for (uint8_t index = 0; index < ENGINE_PARAM_COUNT; ++index) {
     uint8_t param = index + 1;
-    int x = index % 2 ? 410 : 20;
-    int y = 104 + (index / 2) * 65;
-    fillRect(x, y, 370, 58, CARD);
+    int x = 20 + (index % 3) * 260;
+    int y = 104 + (index / 3) * 66;
+    fillRect(x, y, 240, 58, CARD);
     fillRect(x, y, 5, 58, index % 2 ? GREEN : CYAN);
-    drawText(x + 18, y + 13, PARAMS[param].label, 2, WHITE);
-    drawText(x + 282, y + 16, PARAMS[param].unit, 2, MUTED);
+    drawText(x + 16, y + 9, PARAMS[param].label, 2, WHITE);
+    drawText(x + 16, y + 36, PARAMS[param].unit, 2, MUTED);
   }
 }
 
@@ -883,25 +902,35 @@ static void drawPageStatic() {
 static void drawTripLive(uint32_t now) {
   char buf[32];
   bool fresh = lastFuelMs && (now - lastFuelMs <= STALE_MS);
-  fillRect(38, 195, 210, 58, CARD);
-  fillRect(298, 195, 210, 58, CARD);
-  fillRect(558, 195, 210, 58, CARD);
+  fillRect(36, 150, 212, 38, CARD);
+  fillRect(296, 150, 212, 38, CARD);
+  fillRect(556, 150, 212, 38, CARD);
   if (fresh) {
     snprintf(buf, sizeof(buf), "%.2f", fuelLph);
-    drawText(38, 198, buf, 5, WHITE);
+    drawText(36, 154, buf, 4, WHITE);
     if (instantValid) {
       snprintf(buf, sizeof(buf), "%.2f", instantKmL);
-      drawText(298, 198, buf, 5, WHITE);
-    } else drawText(298, 198, "--.--", 5, MUTED);
+      drawText(296, 154, buf, 4, WHITE);
+    } else drawText(296, 154, "--.--", 4, MUTED);
   } else {
-    drawText(38, 198, "--.--", 5, MUTED);
-    drawText(298, 198, "--.--", 5, MUTED);
+    drawText(36, 154, "--.--", 4, MUTED);
+    drawText(296, 154, "--.--", 4, MUTED);
   }
   if (trip.liters > 0.00001) {
     snprintf(buf, sizeof(buf), "%.2f", trip.km / trip.liters);
-    drawText(558, 198, buf, 5, WHITE);
-  } else drawText(558, 198, "--.--", 5, MUTED);
+    drawText(556, 154, buf, 4, WHITE);
+  } else drawText(556, 154, "--.--", 4, MUTED);
   // The trip value is independent of the instant fuel-economy SPN.
+  fillRect(36, 286, 212, 38, CARD);
+  fillRect(296, 286, 212, 38, CARD);
+  if (driverTorqueCommand.lastMs && now - driverTorqueCommand.lastMs <= STALE_MS) {
+    snprintf(buf, sizeof(buf), "%.0f", driverTorqueCommand.value);
+    drawText(36, 290, buf, 4, WHITE);
+  } else drawText(36, 290, "--", 4, MUTED);
+  if (actualTorque.lastMs && now - actualTorque.lastMs <= STALE_MS) {
+    snprintf(buf, sizeof(buf), "%.0f", actualTorque.value);
+    drawText(296, 290, buf, 4, WHITE);
+  } else drawText(296, 290, "--", 4, MUTED);
   fillRect(554, 318, 212, 45, resetHoldMs ? AMBER : rgb565(67, 81, 106));
   if (resetFeedbackMs && now - resetFeedbackMs < 2500) {
     drawText(582, 329, "TRIP RESET", 2, BG);
@@ -951,7 +980,9 @@ static bool currentEngineValue(EngineParam param, uint32_t now, float &value) {
   if (index == 0 || index > ENGINE_PARAM_COUNT) return false;
   const EngineReading &reading = engineReadings[index];
   uint32_t maxAge = (param == EngineParam::CoolantTemp || param == EngineParam::OilTemp ||
-                     param == EngineParam::OilPressure) ? 3000 : STALE_MS;
+                     param == EngineParam::OilPressure || param == EngineParam::BoostPressure ||
+                     param == EngineParam::BatteryVoltage || param == EngineParam::IntakeAirTemp ||
+                     param == EngineParam::ChargeAirTemp) ? 3000 : STALE_MS;
   if (!reading.lastMs || now - reading.lastMs > maxAge) return false;
   value = reading.value;
   return true;
@@ -1034,8 +1065,9 @@ static void drawLive() {
     return;
   }
   if (currentPage == Page::TripEconomy) {
-    flushRows(195, 58);    // Three numeric values.
-    flushRows(318, 45);    // Trip reset button.
+    flushRows(150, 38);    // Fuel, economy, and trip economy.
+    flushRows(286, 38);    // Driver command and actual torque.
+    flushRows(324, 39);    // Trip reset button.
   } else if (currentPage == Page::Aftertreatment) {
     flushRows(195, 55);    // Three gauge values.
     flushRows(299, 71);    // Freshness and DEF-only reset button.
@@ -1164,6 +1196,20 @@ static void decodeSelectedEngineFrame(uint32_t pgn, const twai_message_t &msg) {
   } else if (pgn == FCFD && engineParamSelected(EngineParam::RailCommanded) && length >= 6) {
     uint16_t raw = data[4] | (data[5] << 8);
     if (raw <= 0xFB00) setEngineReading(EngineParam::RailCommanded, raw * (10.0f / 256.0f));
+  } else if (pgn == FEF6 && length >= 3) {
+    // IC1: byte 2 is manifold/boost pressure; byte 3 is charge-air temperature.
+    if (engineParamSelected(EngineParam::BoostPressure) && data[1] <= 250)
+      setEngineReading(EngineParam::BoostPressure, data[1] * 2.0f);
+    if (engineParamSelected(EngineParam::ChargeAirTemp) && data[2] <= 250)
+      setEngineReading(EngineParam::ChargeAirTemp, static_cast<float>(data[2]) - 40.0f);
+  } else if (pgn == FEF7 && engineParamSelected(EngineParam::BatteryVoltage) && length >= 6) {
+    // VEP1: SPN 168 is a little-endian 16-bit value in bytes 5-6.
+    uint16_t raw = uint16_t(data[4]) | (uint16_t(data[5]) << 8);
+    if (raw < 0xFB00) setEngineReading(EngineParam::BatteryVoltage, raw * 0.05f);
+  } else if (pgn == FEF5 && engineParamSelected(EngineParam::IntakeAirTemp) && length >= 6) {
+    // AMB: SPN 172 is byte 6. The archived ECM capture sent FF (unavailable).
+    if (data[5] <= 250)
+      setEngineReading(EngineParam::IntakeAirTemp, static_cast<float>(data[5]) - 40.0f);
   }
 }
 
@@ -1519,6 +1565,17 @@ static void receiveCan() {
     if (pgn == F004) {
       ecmSeen = true;
       lastEcmMs = millis();
+      if (currentPage == Page::TripEconomy && msg.data_length_code >= 3) {
+        // EEC1 SPNs 512/513 are percent of reference torque, offset -125%.
+        if (msg.data[1] <= 250) {
+          driverTorqueCommand.value = static_cast<float>(msg.data[1]) - 125.0f;
+          driverTorqueCommand.lastMs = lastEcmMs;
+        }
+        if (msg.data[2] <= 250) {
+          actualTorque.value = static_cast<float>(msg.data[2]) - 125.0f;
+          actualTorque.lastMs = lastEcmMs;
+        }
+      }
       if (msg.data_length_code >= 5) {
         uint16_t rawRpm = msg.data[3] | (uint16_t(msg.data[4]) << 8);
         if (rawRpm < 0xFA00) {
@@ -2067,9 +2124,9 @@ static void pollTouch(uint32_t now) {
   if (currentPage == Page::EnginePicker) {
     if (!touched) return;
     for (uint8_t index = 0; index < ENGINE_PARAM_COUNT; ++index) {
-      int x = index % 2 ? 410 : 20;
-      int y = 104 + (index / 2) * 65;
-      if (inside(point, x, y, 370, 58)) {
+      int x = 20 + (index % 3) * 260;
+      int y = 104 + (index / 3) * 66;
+      if (inside(point, x, y, 240, 58)) {
         uint8_t param = index + 1;
         if (editingWindow < engineLayout.count) {
           engineLayout.params[editingWindow] = param;
