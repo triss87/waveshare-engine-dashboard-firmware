@@ -2,9 +2,9 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.10.2**. Diagnostics scans run only when requested with SCAN ALL or REFRESH. Engine and Aftertreatment text is updated, and the Home Update card is shorter. The v0.10.1 startup and OTA fixes, resettable estimated DEF total, selected-module clear controls, and saved scan History remain. See `releases/v0.10.2/TEST_RECORD.md`, `BOOT_CRASH_INVESTIGATION.md`, `AFTERTREATMENT_SIGNALS.md`, `DTC_CLEAR_DESIGN.md`, and `SCAN_HISTORY.md`. The earlier top-left RGB display artifact remains under longer-term observation.
+Current firmware version: **v0.11.0**. The header uses pixel navigation and sleep icons, the NOx gauge and DEF footer labels are shorter, and the accumulated DEF estimate has its own reset inside the UDA card. Diagnostics scans remain manual. See `releases/v0.11.0/TEST_RECORD.md`, `BOOT_CRASH_INVESTIGATION.md`, `AFTERTREATMENT_SIGNALS.md`, `DTC_CLEAR_DESIGN.md`, and `SCAN_HISTORY.md`. The earlier top-left RGB display artifact remains under longer-term observation.
 
-The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Aftertreatment displays live outlet NOx and DEF dosing rates. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Wireless Update checks for later firmware releases over Wi-Fi. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
+The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Aftertreatment displays live outlet NOx and DEF dosing rates. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Wireless Update checks for later firmware releases over Wi-Fi. The house icon returns from a folder to Home; nested pages show a back arrow. The Zzz icon dims the backlight from every page, and the next touch wakes it. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
 
 ## Aftertreatment (v0.9.0)
 
@@ -14,9 +14,9 @@ Values appear only for fresh, valid frames. An all-`FF` NOx field or out-of-rang
 
 ## Trip DEF estimate (v0.10.0)
 
-The footer places **TRIP** and **FUEL** on the left and **DEF EST** on the right. The DEF figure is the accumulated UDA estimate in litres, with three decimal places. The UDA sends PGN `FFC3` from source `3D` about every 200 ms. Its first four payload bytes form a little-endian rate at 0.01 mL/h per count. Each fresh, valid, positive report contributes `raw / 1,800,000,000` litres, representing the preceding 200 ms. Missing reports contribute nothing. It remains an estimate, not a measured delivered volume, and nonzero-rate accuracy has not yet been checked against a flow measurement.
+The footer places **TRIP** and **FUEL** on the left and **DEF** on the right. The DEF figure is the accumulated UDA estimate in litres, with three decimal places. The UDA sends PGN `FFC3` from source `3D` about every 200 ms. Its first four payload bytes form a little-endian rate at 0.01 mL/h per count. Each fresh, valid, positive report contributes `raw / 1,800,000,000` litres, representing the preceding 200 ms. Missing reports contribute nothing. It remains an estimate, not a measured delivered volume, and nonzero-rate accuracy has not yet been checked against a flow measurement.
 
-The existing Trip & Economy reset hold clears trip distance, fuel, and DEF estimate together. All three totals are stored in the trip record. The new record migrates existing distance and fuel totals from the prior format, starting the DEF estimate at zero. The footer no longer shows CAN labels or a frame count; the communication stack still operates as before.
+From v0.11.0, holding the reset button in Trip & Economy for 1.5 seconds clears only trip distance and fuel used. Holding **HOLD DEF RESET** in the UDA estimated-rate card for 1.5 seconds clears only the DEF estimate. Both actions save the shared record immediately; neither resets the other counter. UDA-based DEF accumulation continues on every page. The saved record still migrates existing distance and fuel totals from the earlier format. The footer no longer shows CAN labels or a frame count; the communication stack still operates as before.
 
 ## Wireless Update (v0.8.3)
 

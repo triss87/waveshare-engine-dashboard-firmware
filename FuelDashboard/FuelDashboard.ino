@@ -18,7 +18,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.10.2";
+static constexpr char APP_VERSION[] = "0.11.0";
 enum class Page : uint8_t {
   Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
   WifiScan, WifiKeyboard,
@@ -207,6 +207,10 @@ static uint32_t resetHoldMs = 0;
 static uint32_t lastTouchHitMs = 0;
 static uint32_t resetFeedbackMs = 0;
 static bool resetLatched = false;
+static uint32_t defResetHoldMs = 0;
+static uint32_t lastDefResetTouchMs = 0;
+static uint32_t defResetFeedbackMs = 0;
+static bool defResetLatched = false;
 static bool backlightOff = false;
 static bool wakeArmed = false;
 static bool ignoreTouchUntilRelease = false;
@@ -277,6 +281,30 @@ static void drawText(int x, int y, const char *str, int scale, uint16_t color) {
   }
 }
 
+static void drawHomeIcon() {
+  // Blocky roof and doorway match the dashboard's pixel font.
+  fillRect(544, 26, 10, 5, WHITE);
+  fillRect(537, 31, 24, 5, WHITE);
+  fillRect(530, 36, 38, 5, WHITE);
+  fillRect(523, 41, 52, 5, WHITE);
+  fillRect(529, 46, 40, 25, WHITE);
+  fillRect(536, 51, 26, 20, CARD);
+  fillRect(545, 58, 8, 13, WHITE);
+}
+
+static void drawBackIcon() {
+  fillRect(532, 45, 8, 8, WHITE);
+  fillRect(540, 37, 8, 8, WHITE);
+  fillRect(540, 53, 8, 8, WHITE);
+  fillRect(548, 45, 26, 8, WHITE);
+}
+
+static void drawDimIcon() {
+  drawText(662, 27, "Z", 4, WHITE);
+  drawText(690, 38, "Z", 3, WHITE);
+  drawText(712, 46, "Z", 2, WHITE);
+}
+
 static const char *pageTitle(Page page) {
   switch (page) {
     case Page::Home: return "ENGINE DASHBOARD";
@@ -322,12 +350,13 @@ static void drawHeader() {
                 currentPage == Page::DiagnosticsHistoryDetail ||
                 currentPage == Page::DiagnosticsClear ||
                 currentPage == Page::DiagnosticsConfirm;
-    drawText(513, 32, back ? "BACK" : "HOME", 3, WHITE);
+    if (back) drawBackIcon();
+    else drawHomeIcon();
   }
   // DIM is part of the shared header, so it appears on every page.
   fillRect(620, 15, 160, 70, CYAN);
   fillRect(623, 18, 154, 64, CARD);
-  drawText(673, 32, "DIM", 3, WHITE);
+  drawDimIcon();
   drawText(735, 90, "V", 1, MUTED);
   drawText(741, 90, APP_VERSION, 1, MUTED);
 }
@@ -363,7 +392,7 @@ static void drawTripStatic() {
 static void drawAftertreatmentStatic() {
   const int xs[3] = {20, 280, 540};
   for (int x : xs) fillRect(x, 103, 240, 268, CARD);
-  drawText(38, 127, "NOx OUTLET", 2, AMBER);
+  drawText(38, 127, "NOx", 2, AMBER);
   drawText(298, 127, "DEF REQUESTED", 2, CYAN);
   drawText(558, 127, "UDA ESTIMATED", 2, GREEN);
   drawText(38, 272, "PPM", 3, MUTED);
@@ -889,18 +918,22 @@ static void drawAftertreatmentLive(uint32_t now) {
     const AftertreatmentReading &reading = *readings[i];
     bool fresh = reading.lastMs && now - reading.lastMs <= (i == 0 ? NOX_FRESH_MS : DOSE_FRESH_MS);
     fillRect(xs[i], 195, 210, 55, CARD);
-    fillRect(xs[i], 316, 210, 30, CARD);
+    fillRect(xs[i], 299, 210, 24, CARD);
     if (fresh && reading.valid) {
       if (i == 0) snprintf(buf, sizeof(buf), "%.1f", reading.value);
       else snprintf(buf, sizeof(buf), "%.2f", reading.value);
       drawText(xs[i], 202, buf, 4, WHITE);
-      drawText(xs[i], 318, "LIVE", 2, GREEN);
+      drawText(xs[i], 304, "LIVE", 2, GREEN);
     } else {
       drawText(xs[i], 202, "--", 4, MUTED);
-      drawText(xs[i], 318, !reading.lastMs ? "WAITING" : fresh ? "UNAVAILABLE" : "STALE",
+      drawText(xs[i], 304, !reading.lastMs ? "WAITING" : fresh ? "UNAVAILABLE" : "STALE",
                2, AMBER);
     }
   }
+  fillRect(558, 330, 204, 34, defResetHoldMs ? AMBER : rgb565(67, 81, 106));
+  drawText(defResetFeedbackMs && now - defResetFeedbackMs < 2500 ? 606 : 576,
+           340, defResetFeedbackMs && now - defResetFeedbackMs < 2500 ?
+           "DEF RESET" : "HOLD DEF RESET", 2, BG);
 }
 
 static bool currentEngineValue(EngineParam param, uint32_t now, float &value) {
@@ -966,7 +999,7 @@ static void drawFooter(uint32_t now) {
   drawText(24, 442, buf, 2, MUTED);
   snprintf(buf, sizeof(buf), "FUEL %.2f L", trip.liters);
   drawText(270, 442, buf, 2, MUTED);
-  snprintf(buf, sizeof(buf), "DEF EST %.3f L", trip.defEstimatedLiters);
+  snprintf(buf, sizeof(buf), "DEF %.3f L", trip.defEstimatedLiters);
   drawText(520, 442, buf, 2, MUTED);
 }
 
@@ -1005,7 +1038,7 @@ static void drawLive() {
     flushRows(318, 45);    // Trip reset button.
   } else if (currentPage == Page::Aftertreatment) {
     flushRows(195, 55);    // Three gauge values.
-    flushRows(316, 54);    // Freshness and NOx source address.
+    flushRows(299, 71);    // Freshness and DEF-only reset button.
   } else if (currentPage == Page::Engine && engineLayout.count > 0) {
     if (engineLayout.count <= 2) {
       flushRows(245, 40);  // Large-card values.
@@ -1809,6 +1842,8 @@ static void openPage(Page page) {
   ignoreTouchUntilRelease = true;
   resetHoldMs = 0;
   resetLatched = false;
+  defResetHoldMs = 0;
+  defResetLatched = false;
   clearHoldMs = 0;
   clearHoldLatched = false;
   otaInstallHoldMs = 0;
@@ -1834,6 +1869,8 @@ static void pollTouch(uint32_t now) {
       ignoreTouchUntilRelease = true;
       resetHoldMs = 0;
       resetLatched = false;
+      defResetHoldMs = 0;
+      defResetLatched = false;
       Serial.printf("Backlight on by touch x=%d y=%d\n", point.x, point.y);
     }
     return;
@@ -1849,6 +1886,8 @@ static void pollTouch(uint32_t now) {
     wakeArmed = false;
     resetHoldMs = 0;
     resetLatched = false;
+    defResetHoldMs = 0;
+    defResetLatched = false;
     Serial.printf("Backlight off by DIM x=%d y=%d\n", point.x, point.y);
     return;
   }
@@ -2194,6 +2233,28 @@ static void pollTouch(uint32_t now) {
     }
     return;
   }
+  if (currentPage == Page::Aftertreatment) {
+    bool hit = touched && inside(point, 558, 330, 204, 34);
+    if (hit) {
+      lastDefResetTouchMs = now;
+      if (!defResetHoldMs) {
+        defResetHoldMs = now;
+        Serial.printf("DEF reset button touch x=%d y=%d\n", point.x, point.y);
+      }
+      if (!defResetLatched && now - defResetHoldMs >= 1500) {
+        trip.defEstimatedLiters = 0;
+        tripDirty = true;
+        saveTrip();
+        defResetLatched = true;
+        defResetFeedbackMs = now;
+        Serial.println("DEF estimate reset by touch");
+      }
+    } else if (now - lastDefResetTouchMs > 150) {
+      defResetHoldMs = 0;
+      defResetLatched = false;
+    }
+    return;
+  }
   if (currentPage != Page::TripEconomy) return;
   bool hit = touched && inside(point, 554, 318, 212, 45);
   if (hit) {
@@ -2205,7 +2266,6 @@ static void pollTouch(uint32_t now) {
     if (!resetLatched && now - resetHoldMs >= 1500) {
       trip.km = 0;
       trip.liters = 0;
-      trip.defEstimatedLiters = 0;
       tripDirty = true;
       saveTrip();
       resetLatched = true;

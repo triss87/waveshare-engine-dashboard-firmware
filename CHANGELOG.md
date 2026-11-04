@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.11.0 — 2026-11-05
+
+- Replace the shared header's HOME text with a pixel house icon, BACK text with a pixel back arrow on nested pages, and DIM text with a Zzz icon. Touch areas and global dim/touch-to-wake behavior remain the same.
+- Shorten the Aftertreatment gauge label to `NOx` and the footer's estimated DEF total label to `DEF`.
+- Add a 1.5-second hold-to-reset control inside the UDA estimated-rate card for the accumulated DEF estimate. The Trip & Economy reset now clears only trip distance and fuel used. Both reset actions persist their respective totals, and UDA estimate accumulation continues on every page.
+
 ## 0.10.2 — 2026-11-04
 
 - Make Diagnostics request scans only after the user taps SCAN ALL or REFRESH. Remove the AUTO toggle and ten-second sweep timer, plus scan requests on page entry, tab changes, and module changes. Preserve passive DTC reception and saved History from manually completed full scans.
