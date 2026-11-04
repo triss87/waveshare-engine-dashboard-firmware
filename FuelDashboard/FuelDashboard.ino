@@ -17,7 +17,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.8.3";
+static constexpr char APP_VERSION[] = "0.9.0";
 enum class Page : uint8_t {
   Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
   WifiScan, WifiKeyboard,
@@ -34,6 +34,13 @@ static constexpr uint32_t FEEE = 0xFEEE;
 static constexpr uint32_t FEEF = 0xFEEF;
 static constexpr uint32_t FEDB = 0xFEDB;
 static constexpr uint32_t FCFD = 0xFCFD;
+static constexpr uint32_t F00F = 0xF00F; // Aftertreatment 1 outlet NOx.
+static constexpr uint32_t FFC4 = 0xFFC4; // ECM requested DEF dosing rate.
+static constexpr uint32_t FFC3 = 0xFFC3; // UDA estimated DEF dosing rate.
+static constexpr uint8_t UDA_SA = 0x3D;
+static constexpr uint32_t MAX_DEF_RATE_RAW = 1800000UL; // 5 mL/s engineering range.
+static constexpr uint32_t NOX_FRESH_MS = 2000;
+static constexpr uint32_t DOSE_FRESH_MS = 1000;
 static constexpr uint32_t DM1 = 0xFECA;
 static constexpr uint32_t DM2 = 0xFECB;
 static constexpr uint32_t DM6 = 0xFECF;
@@ -226,6 +233,11 @@ static float instantKmL = 0;
 static float averageKmL = 0;
 static bool instantValid = false;
 static bool averageValid = false;
+struct AftertreatmentReading { float value; uint32_t lastMs; bool valid; };
+static AftertreatmentReading outletNox = {};
+static AftertreatmentReading defRequested = {};
+static AftertreatmentReading defEstimated = {};
+static uint8_t outletNoxSa = 0xFF;
 
 static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
   return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
@@ -289,6 +301,7 @@ static void drawHeader() {
   const char *subtitle = currentPage == Page::TripEconomy ?
                          "J1939 250 KBPS / PGN FEF2 / ECM 00" :
                          currentPage == Page::Engine ? "TAP A WINDOW TO CHOOSE ITS DATA" :
+                         currentPage == Page::Aftertreatment ? "LIVE NOX AND DEF DOSING / PASSIVE CAN" :
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
                           currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
                           currentPage == Page::WifiScan ? "CHOOSE A NETWORK OR ENTER A HIDDEN SSID" :
@@ -346,6 +359,20 @@ static void drawTripStatic() {
   drawText(38, 285, "L/H", 3, MUTED);
   drawText(298, 285, "KM/L", 3, MUTED);
   drawText(558, 285, "KM/L", 3, MUTED);
+}
+
+static void drawAftertreatmentStatic() {
+  const int xs[3] = {20, 280, 540};
+  for (int x : xs) fillRect(x, 103, 240, 268, CARD);
+  drawText(38, 127, "NOX OUTLET", 2, AMBER);
+  drawText(298, 127, "DEF REQUESTED", 2, CYAN);
+  drawText(558, 127, "UDA ESTIMATED", 2, GREEN);
+  drawText(38, 272, "PPM", 3, MUTED);
+  drawText(298, 272, "ML/MIN", 3, MUTED);
+  drawText(558, 272, "ML/MIN", 3, MUTED);
+  drawText(298, 346, "FFC4 / SA 00", 2, MUTED);
+  drawText(558, 346, "FFC3 / SA 3D", 2, MUTED);
+  drawText(20, 373, "UDA RATE IS AN ESTIMATE, NOT MEASURED FLOW", 2, MUTED);
 }
 
 static WindowRect engineWindowRect(uint8_t index) {
@@ -806,6 +833,7 @@ static void drawPageStatic() {
   drawHeader();
   if (currentPage == Page::Home) drawHomeStatic();
   else if (currentPage == Page::TripEconomy) drawTripStatic();
+  else if (currentPage == Page::Aftertreatment) drawAftertreatmentStatic();
   else if (currentPage == Page::Engine) drawEngineStatic();
   else if (currentPage == Page::EnginePicker) drawEnginePickerStatic();
   else if (currentPage == Page::Diagnostics) drawDiagStatic();
@@ -846,6 +874,32 @@ static void drawTripLive(uint32_t now) {
   } else {
     drawText(572, 329, "HOLD TO RESET", 2, BG);
   }
+}
+
+static void drawAftertreatmentLive(uint32_t now) {
+  const AftertreatmentReading *readings[3] = {&outletNox, &defRequested, &defEstimated};
+  const int xs[3] = {38, 298, 558};
+  char buf[24];
+  for (uint8_t i = 0; i < 3; ++i) {
+    const AftertreatmentReading &reading = *readings[i];
+    bool fresh = reading.lastMs && now - reading.lastMs <= (i == 0 ? NOX_FRESH_MS : DOSE_FRESH_MS);
+    fillRect(xs[i], 195, 210, 55, CARD);
+    fillRect(xs[i], 316, 210, 30, CARD);
+    if (fresh && reading.valid) {
+      if (i == 0) snprintf(buf, sizeof(buf), "%.1f", reading.value);
+      else snprintf(buf, sizeof(buf), "%.2f", reading.value);
+      drawText(xs[i], 202, buf, 4, WHITE);
+      drawText(xs[i], 318, "LIVE", 2, GREEN);
+    } else {
+      drawText(xs[i], 202, "--", 4, MUTED);
+      drawText(xs[i], 318, !reading.lastMs ? "WAITING" : fresh ? "UNAVAILABLE" : "STALE",
+               2, AMBER);
+    }
+  }
+  fillRect(38, 346, 210, 24, CARD);
+  if (outletNoxSa == 0xFF) snprintf(buf, sizeof(buf), "F00F / SA --");
+  else snprintf(buf, sizeof(buf), "F00F / SA %02X", outletNoxSa);
+  drawText(38, 346, buf, 2, MUTED);
 }
 
 static bool currentEngineValue(EngineParam param, uint32_t now, float &value) {
@@ -930,6 +984,7 @@ static void drawLive() {
   }
   uint32_t now = millis();
   if (currentPage == Page::TripEconomy) drawTripLive(now);
+  else if (currentPage == Page::Aftertreatment) drawAftertreatmentLive(now);
   else if (currentPage == Page::Engine) drawEngineLive(now);
   else if (currentPage == Page::Update) drawUpdateLive(now);
   else if (currentPage == Page::WifiScan) drawWifiScanLive();
@@ -948,6 +1003,9 @@ static void drawLive() {
   if (currentPage == Page::TripEconomy) {
     flushRows(195, 58);    // Three numeric values.
     flushRows(318, 45);    // Trip reset button.
+  } else if (currentPage == Page::Aftertreatment) {
+    flushRows(195, 55);    // Three gauge values.
+    flushRows(316, 54);    // Freshness and NOx source address.
   } else if (currentPage == Page::Engine && engineLayout.count > 0) {
     if (engineLayout.count <= 2) {
       flushRows(245, 40);  // Large-card values.
@@ -1074,6 +1132,32 @@ static void decodeSelectedEngineFrame(uint32_t pgn, const twai_message_t &msg) {
     uint16_t raw = data[4] | (data[5] << 8);
     if (raw <= 0xFB00) setEngineReading(EngineParam::RailCommanded, raw * (10.0f / 256.0f));
   }
+}
+
+static void decodeAftertreatmentFrame(uint32_t pgn, uint8_t sa, const twai_message_t &msg) {
+  if (currentPage != Page::Aftertreatment) return;
+  const uint8_t *data = msg.data;
+  uint8_t length = msg.data_length_code;
+  AftertreatmentReading *reading = nullptr;
+  if (pgn == F00F && sa != OUR_SA && sa != ECM_SA && length >= 2) {
+    reading = &outletNox;
+    outletNoxSa = sa;
+    uint16_t raw = uint16_t(data[0]) | (uint16_t(data[1]) << 8);
+    reading->valid = raw <= 0xFAFF;
+    if (reading->valid) reading->value = raw * 0.05f - 200.0f;
+  } else if (pgn == FFC4 && sa == ECM_SA && length >= 4) {
+    reading = &defRequested;
+  } else if (pgn == FFC3 && sa == UDA_SA && length >= 4) {
+    reading = &defEstimated;
+  }
+  if (!reading) return;
+  if (reading != &outletNox) {
+    uint32_t raw = uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
+                   (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
+    reading->valid = raw <= MAX_DEF_RATE_RAW;
+    if (reading->valid) reading->value = raw / 6000.0f; // 0.01 mL/h -> mL/min.
+  }
+  reading->lastMs = millis();
 }
 
 static uint32_t j1939Pgn(uint32_t id) {
@@ -1389,6 +1473,7 @@ static void receiveCan() {
     if (sa == OUR_SA && !activeRequests) sourceConflict = true;
     if (!handleClearFrame(pgn, sa, destination, msg))
       handleDiagFrame(pgn, sa, destination, msg);
+    decodeAftertreatmentFrame(pgn, sa, msg);
     if (sa != ECM_SA) continue;
     if (pgn == F004) {
       ecmSeen = true;
@@ -2279,6 +2364,7 @@ void loop() {
   if (tripDirty && !ota::installing() && now - lastSaveMs > 60000) saveTrip();
   const uint32_t drawIntervalMs =
       (currentPage == Page::TripEconomy || currentPage == Page::Engine ||
+       currentPage == Page::Aftertreatment ||
        currentPage == Page::Diagnostics) ? 200 : 1000;
   if (lcd && pixels && (pageNeedsRedraw || now - lastDrawMs >= drawIntervalMs)) {
     lastDrawMs = now;
@@ -2298,6 +2384,16 @@ void loop() {
                   fuelLph, speedKmH, trip.km, trip.liters,
                   trip.liters > 0.00001 ? trip.km / trip.liters : 0.0,
                   instantKmL, averageKmL);
+    if (currentPage == Page::Aftertreatment) {
+      Serial.printf("ATS NOX_SA=%02X NOX_age=%lu NOX_valid=%u NOX_ppm=%.1f DEF_req_age=%lu DEF_req_valid=%u DEF_req_ml_min=%.2f UDA_age=%lu UDA_valid=%u UDA_ml_min=%.2f\n",
+                    outletNoxSa,
+                    outletNox.lastMs ? (unsigned long)(now - outletNox.lastMs) : 999999UL,
+                    outletNox.valid ? 1 : 0, outletNox.value,
+                    defRequested.lastMs ? (unsigned long)(now - defRequested.lastMs) : 999999UL,
+                    defRequested.valid ? 1 : 0, defRequested.value,
+                    defEstimated.lastMs ? (unsigned long)(now - defEstimated.lastMs) : 999999UL,
+                    defEstimated.valid ? 1 : 0, defEstimated.value);
+    }
   }
   delay(2);
 }

@@ -2,9 +2,15 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
 
-Current installed version: **v0.8.3**. It was installed directly from the LCD over Wi-Fi from v0.8.2. COM5 logged the completed install, automatic restart, and successful boot confirmation. Saved Wi-Fi, trip totals, Engine layout, and diagnostic scan History remained. The prior v0.8.0 phone-setup image remains archived as a superseded test build. Diagnostics retains the v0.7.0 selected-module clear controls, toggleable scanning, and saved scan History. See `DTC_CLEAR_DESIGN.md`, `SCAN_HISTORY.md`, and `releases/v0.8.3/TEST_RECORD.md`. The earlier top-left RGB display artifact remains under longer-term observation.
+Current firmware version: **v0.9.0**. Its Aftertreatment gauges are documented below and in `AFTERTREATMENT_SIGNALS.md`; the OTA and live test results are recorded in `releases/v0.9.0/TEST_RECORD.md`. v0.8.3 was installed directly from the LCD over Wi-Fi, with successful boot confirmation and retained settings. The prior v0.8.0 phone-setup image remains archived as a superseded test build. Diagnostics retains the v0.7.0 selected-module clear controls, toggleable scanning, and saved scan History. See `DTC_CLEAR_DESIGN.md` and `SCAN_HISTORY.md`. The earlier top-left RGB display artifact remains under longer-term observation.
 
-The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Aftertreatment is a navigation space for later gauges. Wireless Update checks for later firmware releases over Wi-Fi. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
+The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Aftertreatment displays live outlet NOx and DEF dosing rates. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Wireless Update checks for later firmware releases over Wi-Fi. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
+
+## Aftertreatment (v0.9.0)
+
+The Aftertreatment screen shows three passive CAN readings. **NOx Outlet** uses PGN `F00F` / SPN 3226 in ppm, with the responding sensor address shown on screen. **DEF Requested** uses ECM `FFC4` source `00`; **UDA Estimated** uses dosing-unit `FFC3` source `3D`. Both rates are displayed in mL/min. The UDA value is an estimate over the preceding 200 ms, not a measured delivered-flow quantity. No dosing command is sent by this screen.
+
+Values appear only for fresh, valid frames. An all-`FF` NOx field or out-of-range DEF rate displays `--` and UNAVAILABLE; a missing or old frame displays WAITING or STALE. These aftertreatment broadcasts are decoded only while the folder is open, without adding CAN requests. The global trip fuel and speed requests continue on this screen.
 
 ## Wireless Update (v0.8.3)
 

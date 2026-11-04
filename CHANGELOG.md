@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.9.0 — 2026-11-03
+
+- Fill the Aftertreatment folder with live outlet NOx, ECM requested DEF dosing rate, and UDA estimated DEF dosing rate gauges. Show source/PGN, units, and waiting, unavailable, or stale states. The UDA estimate is explicitly distinguished from measured delivered flow.
+- Decode the NOx sensor and UDA broadcast frames before the ECM-only receive filter; listen for these values only while Aftertreatment is open. Keep Trip & Economy collection on all screens, Engine-only requests gated to Engine, and shared HOME, DIM, and touch-to-wake behavior.
+- See `AFTERTREATMENT_SIGNALS.md` and `releases/v0.9.0/TEST_RECORD.md` for source evidence and hardware verification.
+
 ## 0.8.3 — 2026-11-03
 
 - Show CHANGE WI-FI on the Update page once a network has been saved. This is the first release intended to be installed directly over Wi-Fi from v0.8.2, validating the complete download, SHA-256 check, inactive-slot install, restart, and settings retention path.
