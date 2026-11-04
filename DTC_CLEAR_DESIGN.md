@@ -33,8 +33,8 @@ DM3/DM11 expect PGN `0xE800` ACK from the same module and for the same requested
 
 - The user must touch the chosen action, review the target and hold the confirmation button for 1.5 seconds. Navigation and DIM remain available, but the confirmation screen cannot be left while a submitted command awaits its acknowledgement.
 - Before each send, the LCD requires its CAN controller to be in normal running mode, no detected `F8` source conflict, fresh ECM traffic, fresh vehicle speed below 0.5 km/h, and fresh engine RPM below 0.5. It may request PGN `F004` to refresh the RPM reading. If those conditions are unavailable within six seconds after the hold, nothing is sent and the LCD reports that.
-- Outstanding DTC read requests finish before a clear frame is transmitted. Automatic diagnostic sweeps stop when the clear menu opens. The global trip stream remains active.
-- After an ACK, displayed fault buckets are invalidated and reread when returning to Diagnostics. An ACK means the target reported completion; the subsequent DTC read is needed to verify what actually changed.
+- Outstanding DTC read requests finish before a clear frame is transmitted. Any in-progress manual diagnostic sweep stops when the clear menu opens. The global trip stream remains active.
+- After an ACK, displayed fault buckets are invalidated. The user must tap SCAN ALL or REFRESH to reread them. An ACK means the target reported completion; the subsequent manual DTC read is needed to verify what actually changed.
 - The firmware sends no repeat clear frames after a transmit failure, refusal, or timeout. It never clears on startup, page entry, source change, or a normal tap.
 
 ## Evidence and limits
