@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <esp_display_panel.hpp>
+#include <driver/gpio.h>
 #include <driver/twai.h>
 #include <esp_heap_caps.h>
 #include <Preferences.h>
@@ -17,7 +18,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.10.0";
+static constexpr char APP_VERSION[] = "0.10.1";
 enum class Page : uint8_t {
   Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
   WifiScan, WifiKeyboard,
@@ -213,7 +214,6 @@ static bool wakeArmed = false;
 static bool ignoreTouchUntilRelease = false;
 static uint32_t lastAnyTouchMs = 0;
 static uint32_t otaInstallHoldMs = 0;
-static uint32_t otaSafetyBlockedMs = 0;
 static uint8_t wifiScanPage = 0;
 static uint8_t wifiKeyboardMode = 0; // Letters, numbers/symbols, extra symbols.
 static bool wifiCaps = false;
@@ -371,8 +371,6 @@ static void drawAftertreatmentStatic() {
   drawText(38, 272, "PPM", 3, MUTED);
   drawText(298, 272, "ML/MIN", 3, MUTED);
   drawText(558, 272, "ML/MIN", 3, MUTED);
-  drawText(298, 346, "FFC4 / SA 00", 2, MUTED);
-  drawText(558, 346, "FFC3 / SA 3D", 2, MUTED);
   drawText(20, 373, "UDA RATE IS AN ESTIMATE, NOT MEASURED FLOW", 2, MUTED);
 }
 
@@ -733,15 +731,13 @@ static void drawUpdateLive(uint32_t now) {
   snprintf(buf, sizeof(buf), "LATEST: %s",
            state.availableVersion[0] ? state.availableVersion : "NOT CHECKED");
   drawText(42, 208, buf, 2, WHITE);
-  const char *status = otaSafetyBlockedMs && now - otaSafetyBlockedMs < 4000 ?
-                       "PARK VEHICLE AND STOP ENGINE" : state.status;
-  snprintf(buf, sizeof(buf), "STATUS: %.50s", status);
+  snprintf(buf, sizeof(buf), "STATUS: %.50s", state.status);
   drawText(42, 247, buf, 2, state.phase == ota::Phase::Failed ? AMBER : MUTED);
   if (state.phase == ota::Phase::Downloading && state.total) {
     fillRect(42, 284, 716, 12, rgb565(67, 81, 106));
     fillRect(42, 284, 716 * state.received / state.total, 12, GREEN);
   } else {
-    drawText(42, 284, "INSTALL ONLY WHEN PARKED / ENGINE OFF", 1, MUTED);
+    drawText(42, 284, "DISPLAY RESTARTS AFTER INSTALL", 1, MUTED);
   }
   fillRect(40, 318, 225, 50, ota::busy() ? MUTED : CYAN);
   drawText(state.configured ? 72 : 86, 333,
@@ -908,10 +904,6 @@ static void drawAftertreatmentLive(uint32_t now) {
                2, AMBER);
     }
   }
-  fillRect(38, 346, 210, 24, CARD);
-  if (outletNoxSa == 0xFF) snprintf(buf, sizeof(buf), "F00F / SA --");
-  else snprintf(buf, sizeof(buf), "F00F / SA %02X", outletNoxSa);
-  drawText(38, 346, buf, 2, MUTED);
 }
 
 static bool currentEngineValue(EngineParam param, uint32_t now, float &value) {
@@ -2034,13 +2026,6 @@ static void pollTouch(uint32_t now) {
     }
     if (inside(point, 530, 318, 230, 50) &&
         state.phase == ota::Phase::Available) {
-      bool freshMoving = lastSpeedMs && now - lastSpeedMs <= STALE_MS && speedKmH > 0.5f;
-      bool freshRunning = lastEngineRpmMs && now - lastEngineRpmMs <= STALE_MS && engineRpm > 50.0f;
-      if (freshMoving || freshRunning) {
-        otaSafetyBlockedMs = now;
-        otaInstallHoldMs = 0;
-        return;
-      }
       if (!otaInstallHoldMs) otaInstallHoldMs = now;
       if (now - otaInstallHoldMs >= 2000) {
         if (tripDirty) saveTrip();
@@ -2267,6 +2252,12 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.printf("FuelDashboard v%s starting\n", APP_VERSION);
+  // Touch registers a GPIO interrupt during board->begin(). Install its ISR
+  // service before panel interrupts can nest on the 1 KB Arduino IPC stack.
+  esp_err_t gpioIsrStatus = gpio_install_isr_service(0);
+  if (gpioIsrStatus != ESP_OK && gpioIsrStatus != ESP_ERR_INVALID_STATE) {
+    Serial.printf("GPIO ISR service install failed: %d\n", static_cast<int>(gpioIsrStatus));
+  }
   board = new Board();
   if (!board || !board->init()) {
     Serial.println("Board init failed");

@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.10.1 — 2026-11-04
+
+- Remove PGN and source-address captions beneath the three Aftertreatment gauges. Their values, units, freshness labels, and internal decoding remain available.
+- Remove speed and engine-state checks from Wireless Update installation. A two-second hold remains required; installation pauses the dashboard and restarts it after verification.
+- Install the GPIO ISR service before the panel starts to avoid an observed intermittent `ipc1` stack-canary crash while the touch interrupt is registered. This addresses a failure reproduced with the v0.10.0 image both after OTA and direct USB flash.
+- Keep the v0.10.0 trip, fuel, and estimated DEF counters and their saved-data migration.
+
 ## 0.10.0 — 2026-11-04
 
 - Simplify the on-screen status and Home footer: remove CAN labels and the frame counter, put trip distance and fuel used on the left, and show estimated DEF used in litres on the right.
