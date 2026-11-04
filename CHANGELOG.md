@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.10.2 — 2026-11-04
+
+- Make Diagnostics request scans only after the user taps SCAN ALL or REFRESH. Remove the AUTO toggle and ten-second sweep timer, plus scan requests on page entry, tab changes, and module changes. Preserve passive DTC reception and saved History from manually completed full scans.
+- Change the Engine guidance to `TAP WINDOW TO CHOOSE PARAMETER` and the visible Aftertreatment spelling from `NOX` to `NOx`.
+- Shorten the Home Update card to `WI-FI FIRMWARE`.
+- Retain the v0.10.1 startup and OTA fixes, trip counters, and global DIM behavior.
+
 ## 0.10.1 — 2026-11-04
 
 - Remove PGN and source-address captions beneath the three Aftertreatment gauges. Their values, units, freshness labels, and internal decoding remain available.

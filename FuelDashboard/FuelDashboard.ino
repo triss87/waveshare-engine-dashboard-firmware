@@ -18,7 +18,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.10.1";
+static constexpr char APP_VERSION[] = "0.10.2";
 enum class Page : uint8_t {
   Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
   WifiScan, WifiKeyboard,
@@ -66,7 +66,6 @@ static constexpr uint8_t NETWORK_DIAG_VIEWS = 5;
 static constexpr uint8_t MAX_SAVED_SCANS = 8;
 static constexpr uint8_t MAX_SAVED_CODES = 24;
 static constexpr uint8_t TP_CTS_WINDOW = 8;
-static constexpr uint32_t DIAG_SWEEP_INTERVAL_MS = 10000;
 static constexpr uint32_t DIAG_SWEEP_GAP_MS = 150;
 
 enum class DiagView : uint8_t {
@@ -112,10 +111,9 @@ static DiagPending diagPending = {};
 static uint8_t diagNodeCount = 1, selectedDiagNode = 0, diagPage = 0;
 static DiagView diagView = DiagView::Active;
 static uint32_t lastDiagDrawMs = 0;
-static uint32_t lastDiagSweepFinishedMs = 0, lastDiagSweepStepMs = 0;
+static uint32_t lastDiagSweepStepMs = 0;
 static uint8_t diagSweepNext = 0, diagSweepSa = ECM_SA;
 static bool diagSweepActive = false;
-static bool diagAutoScan = false; // Explicit opt-in; resets to OFF on reboot.
 static bool diagDirty = true;
 static SavedHistory savedHistory = {1, 1, 0, 0, 0, 0xFF, 0, {}};
 static Preferences historyPrefs;
@@ -301,8 +299,8 @@ static void drawHeader() {
   drawText(24, 19, pageTitle(currentPage), 3, WHITE);
   const char *subtitle = currentPage == Page::TripEconomy ?
                          "LIVE FUEL / DISTANCE / ECONOMY" :
-                         currentPage == Page::Engine ? "TAP A WINDOW TO CHOOSE ITS DATA" :
-                         currentPage == Page::Aftertreatment ? "LIVE NOX AND DEF DOSING" :
+                         currentPage == Page::Engine ? "TAP WINDOW TO CHOOSE PARAMETER" :
+                         currentPage == Page::Aftertreatment ? "LIVE NOx AND DEF DOSING" :
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
                           currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
                           currentPage == Page::WifiScan ? "CHOOSE A NETWORK OR ENTER ITS NAME" :
@@ -346,9 +344,9 @@ static void drawFolderCard(int x, int y, int width, const char *title, const cha
 static void drawHomeStatic() {
   drawFolderCard(20, 102, 370, "TRIP & ECONOMY", "FUEL / DIST / KM/L", CYAN);
   drawFolderCard(410, 102, 370, "ENGINE", "LIVE ENGINE DATA", GREEN);
-  drawFolderCard(20, 194, 370, "AFTERTREATMENT", "DEF / NOX DATA", AMBER);
+  drawFolderCard(20, 194, 370, "AFTERTREATMENT", "DEF / NOx DATA", AMBER);
   drawFolderCard(410, 194, 370, "DIAGNOSTICS", "FAULTS / SERVICE", WHITE);
-  drawFolderCard(20, 286, 760, "UPDATE", "WI-FI FIRMWARE / GITHUB RELEASES", CYAN);
+  drawFolderCard(20, 286, 760, "UPDATE", "WI-FI FIRMWARE", CYAN);
 }
 
 static void drawTripStatic() {
@@ -365,7 +363,7 @@ static void drawTripStatic() {
 static void drawAftertreatmentStatic() {
   const int xs[3] = {20, 280, 540};
   for (int x : xs) fillRect(x, 103, 240, 268, CARD);
-  drawText(38, 127, "NOX OUTLET", 2, AMBER);
+  drawText(38, 127, "NOx OUTLET", 2, AMBER);
   drawText(298, 127, "DEF REQUESTED", 2, CYAN);
   drawText(558, 127, "UDA ESTIMATED", 2, GREEN);
   drawText(38, 272, "PPM", 3, MUTED);
@@ -537,12 +535,9 @@ static bool drawDiagLive(uint32_t now, bool force) {
   drawText(307, 171, "<", 2, WHITE);
   fillRect(340, 158, 43, 44, CARD);
   drawText(357, 171, ">", 2, WHITE);
-  fillRect(390, 158, 122, 44, GREEN);
+  fillRect(390, 158, 255, 44, GREEN);
   bool scanAll = diagView == DiagView::Active || historyView;
-  drawText(scanAll ? 402 : 408, 171, scanAll ? "SCAN ALL" : "REFRESH", 2, BG);
-  fillRect(520, 158, 125, 44, diagAutoScan ? CYAN : CARD);
-  drawText(534, 171, diagAutoScan ? "AUTO ON" : "AUTO OFF", 2,
-           diagAutoScan ? BG : WHITE);
+  drawText(scanAll ? 469 : 475, 171, scanAll ? "SCAN ALL" : "REFRESH", 2, BG);
   fillRect(653, 158, 127, 44, AMBER);
   drawText(685, 171, "CLEAR", 2, BG);
 
@@ -569,9 +564,11 @@ static bool drawDiagLive(uint32_t now, bool force) {
   }
   if (!bucket.known || bucket.count == 0) {
     const char *message = bucket.waiting ? "READING FAULTS..." :
-                          bucket.timeout ? "NO RESPONSE - TAP REFRESH" :
+                          bucket.timeout ? (scanAll ? "NO RESPONSE - TAP SCAN ALL" :
+                                                      "NO RESPONSE - TAP REFRESH") :
                           bucket.known ? "NO DTC ENTRIES REPORTED" :
-                          "TAP REFRESH TO READ FAULTS";
+                          scanAll ? "TAP SCAN ALL TO READ FAULTS" :
+                                    "TAP REFRESH TO READ FAULTS";
     drawText(55, 267, message, 2, bucket.timeout ? AMBER : MUTED);
     return true;
   }
@@ -1694,16 +1691,11 @@ static void serviceDiagSweep(uint32_t now) {
     diagSweepActive = false;
     return;
   }
-  if (!diagSweepActive) {
-    if (!diagAutoScan) return;
-    if (now - lastDiagSweepFinishedMs < DIAG_SWEEP_INTERVAL_MS) return;
-    beginDiagSweep(diagNodes[selectedDiagNode].sa);
-  }
+  if (!diagSweepActive) return;
   if (diagQuery.active || diagPending.queued ||
       now - lastDiagSweepStepMs < DIAG_SWEEP_GAP_MS) return;
   if (diagSweepNext == NETWORK_DIAG_VIEWS) {
     diagSweepActive = false;
-    lastDiagSweepFinishedMs = now;
     storeSavedScan(diagSweepSa);
     diagDirty = true;
     Serial.printf("DTC five-category sweep complete source=%02X\n", diagSweepSa);
@@ -1808,7 +1800,7 @@ static void appendWifiCharacter(char key) {
 static void openPage(Page page) {
   if (page == currentPage) return;
   Page previousPage = currentPage;
-  if (page == Page::DiagnosticsClear) {
+  if (previousPage == Page::Diagnostics && page != Page::Diagnostics) {
     diagSweepActive = false;
     diagPending.queued = false;
   }
@@ -1823,12 +1815,6 @@ static void openPage(Page page) {
   wifiKeyHeld = false;
   if (page == Page::Diagnostics) {
     if (previousPage != Page::DiagnosticsHistoryDetail) diagPage = 0;
-    DiagBucket &bucket = diagNodes[selectedDiagNode].buckets[diagViewIndex(diagView)];
-    if (previousPage != Page::DiagnosticsHistoryDetail &&
-        (diagAutoScan || diagView == DiagView::Active))
-      beginDiagSweep(diagNodes[selectedDiagNode].sa);
-    else if (diagView != DiagView::SavedHistory && !bucket.known)
-      queueDiagRequest(diagNodes[selectedDiagNode].sa, diagViewPgn(diagView));
     diagDirty = true;
   }
   Serial.printf("Open page: %s\n", pageTitle(page));
@@ -2153,11 +2139,6 @@ static void pollTouch(uint32_t now) {
         diagPage = 0;
         pageNeedsRedraw = true;
         ignoreTouchUntilRelease = true;
-        DiagNode &node = diagNodes[selectedDiagNode];
-        if (diagView == DiagView::Active && !diagSweepActive) beginDiagSweep(node.sa);
-        else if (diagView != DiagView::SavedHistory &&
-                 !node.buckets[diagViewIndex(diagView)].known)
-          queueDiagRequest(node.sa, diagViewPgn(diagView));
         return;
       }
     }
@@ -2166,11 +2147,8 @@ static void pollTouch(uint32_t now) {
       diagPage = 0;
       diagDirty = true;
       ignoreTouchUntilRelease = true;
-      DiagNode &node = diagNodes[selectedDiagNode];
-      if (diagAutoScan || diagView == DiagView::Active) beginDiagSweep(node.sa);
-      else if (diagView != DiagView::SavedHistory &&
-               !node.buckets[diagViewIndex(diagView)].known)
-        queueDiagRequest(node.sa, diagViewPgn(diagView));
+      diagSweepActive = false;
+      diagPending.queued = false;
     } else if (inside(point, 290, 158, 43, 44)) {
       if (diagPage) --diagPage;
       diagDirty = true;
@@ -2181,21 +2159,13 @@ static void pollTouch(uint32_t now) {
       if ((diagPage + 1) * DIAG_ROWS_PER_PAGE < count) ++diagPage;
       diagDirty = true;
       ignoreTouchUntilRelease = true;
-    } else if (inside(point, 390, 158, 122, 44)) {
+    } else if (inside(point, 390, 158, 255, 44)) {
       diagPage = 0;
       if (diagView == DiagView::Active || diagView == DiagView::SavedHistory)
         beginDiagSweep(diagNodes[selectedDiagNode].sa);
       else
         queueDiagRequest(diagNodes[selectedDiagNode].sa, diagViewPgn(diagView));
       ignoreTouchUntilRelease = true;
-    } else if (inside(point, 520, 158, 125, 44)) {
-      diagAutoScan = !diagAutoScan;
-      if (diagAutoScan && !diagSweepActive)
-        beginDiagSweep(diagNodes[selectedDiagNode].sa);
-      else if (!diagAutoScan) diagSweepActive = false;
-      diagDirty = true;
-      ignoreTouchUntilRelease = true;
-      Serial.printf("DTC automatic sweep %s\n", diagAutoScan ? "ON" : "OFF");
     } else if (inside(point, 653, 158, 127, 44)) {
       clearSelection = {};
       openPage(Page::DiagnosticsClear);
@@ -2412,7 +2382,7 @@ void loop() {
                   trip.liters > 0.00001 ? trip.km / trip.liters : 0.0,
                   instantKmL, averageKmL);
     if (currentPage == Page::Aftertreatment) {
-      Serial.printf("ATS NOX_SA=%02X NOX_age=%lu NOX_valid=%u NOX_ppm=%.1f DEF_req_age=%lu DEF_req_valid=%u DEF_req_ml_min=%.2f UDA_age=%lu UDA_valid=%u UDA_ml_min=%.2f\n",
+      Serial.printf("ATS NOx_SA=%02X NOx_age=%lu NOx_valid=%u NOx_ppm=%.1f DEF_req_age=%lu DEF_req_valid=%u DEF_req_ml_min=%.2f UDA_age=%lu UDA_valid=%u UDA_ml_min=%.2f\n",
                     outletNoxSa,
                     outletNox.lastMs ? (unsigned long)(now - outletNox.lastMs) : 999999UL,
                     outletNox.valid ? 1 : 0, outletNox.value,
