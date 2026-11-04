@@ -1,6 +1,6 @@
 # v0.12.0 engine and torque signals
 
-The mappings below use the ECM's source address `0x00` on this truck. Byte numbers are one-based and refer to the eight-byte J1939 payload. The live values on the new cards have not yet been checked on the LCD; the archived backbone capture confirms the payload positions and availability.
+The mappings below use the ECM's source address `0x00` on this truck. Byte numbers are one-based and refer to the eight-byte J1939 payload. The archived backbone capture confirms the payload positions and availability. On v0.12.0 the user confirmed that all four new Engine choices showed `--`, while older Engine gauges and the live-data footer worked. The separate Trip & Economy torque gauges and smaller header icons worked. The current LCD backbone therefore needs live PGN discovery and, when a selected PGN is absent, a directed request; v0.12.1 adds that request fallback.
 
 | Display | PGN / SPN | Bytes | Conversion | Archived ECM example |
 | --- | --- | --- | --- | --- |

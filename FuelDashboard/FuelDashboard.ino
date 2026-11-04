@@ -18,7 +18,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.12.0";
+static constexpr char APP_VERSION[] = "0.12.1";
 enum class Page : uint8_t {
   Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
   WifiScan, WifiKeyboard,
@@ -209,6 +209,12 @@ static uint32_t lastEngineTempRequestMs = 0;
 static uint32_t lastOilPressureRequestMs = 0;
 static uint32_t lastRailActualRequestMs = 0;
 static uint32_t lastRailCommandedRequestMs = 0;
+static uint32_t lastAmbientRequestMs = 0;
+static uint32_t lastIntakeConditionsRequestMs = 0;
+static uint32_t lastElectricalRequestMs = 0;
+static uint32_t lastAmbientRxMs = 0;
+static uint32_t lastIntakeConditionsRxMs = 0;
+static uint32_t lastElectricalRxMs = 0;
 static uint32_t engineRequestCount = 0;
 static uint32_t lastIntegrationMs = 0;
 static uint32_t lastSaveMs = 0;
@@ -1562,6 +1568,9 @@ static void receiveCan() {
       handleDiagFrame(pgn, sa, destination, msg);
     decodeAftertreatmentFrame(pgn, sa, msg);
     if (sa != ECM_SA) continue;
+    if (pgn == FEF5 && msg.data_length_code >= 6) lastAmbientRxMs = millis();
+    else if (pgn == FEF6 && msg.data_length_code >= 3) lastIntakeConditionsRxMs = millis();
+    else if (pgn == FEF7 && msg.data_length_code >= 6) lastElectricalRxMs = millis();
     if (pgn == F004) {
       ecmSeen = true;
       lastEcmMs = millis();
@@ -1806,7 +1815,14 @@ static bool engineNeedsRequests(uint32_t now) {
          (engineParamSelected(EngineParam::OilTemp) && engineReadingOld(EngineParam::OilTemp, now, 1500)) ||
          (engineParamSelected(EngineParam::OilPressure) && engineReadingOld(EngineParam::OilPressure, now, 800)) ||
          (engineParamSelected(EngineParam::RailActual) && engineReadingOld(EngineParam::RailActual, now, 150)) ||
-         (engineParamSelected(EngineParam::RailCommanded) && engineReadingOld(EngineParam::RailCommanded, now, 150));
+         (engineParamSelected(EngineParam::RailCommanded) && engineReadingOld(EngineParam::RailCommanded, now, 150)) ||
+         (engineParamSelected(EngineParam::IntakeAirTemp) &&
+          (!lastAmbientRxMs || now - lastAmbientRxMs > 2500)) ||
+         ((engineParamSelected(EngineParam::BoostPressure) ||
+           engineParamSelected(EngineParam::ChargeAirTemp)) &&
+          (!lastIntakeConditionsRxMs || now - lastIntakeConditionsRxMs > 2500)) ||
+         (engineParamSelected(EngineParam::BatteryVoltage) &&
+          (!lastElectricalRxMs || now - lastElectricalRxMs > 2500));
 }
 
 static void pollEngineRequests(uint32_t now) {
@@ -1834,6 +1850,29 @@ static void pollEngineRequests(uint32_t now) {
       now - lastRailCommandedRequestMs >= ENGINE_FAST_REQUEST_MS) {
     lastRailCommandedRequestMs = now;
     if (requestPgn(FCFD)) ++engineRequestCount;
+  }
+  // The truck's current backbone may carry EEC1 without broadcasting these
+  // slower PGNs. Request only the PGNs used by open Engine windows, at 1 Hz
+  // when no frame has arrived for 2.5 seconds. An FF field still counts as a
+  // received frame, so an unavailable sensor does not trigger repeat requests.
+  if (engineParamSelected(EngineParam::IntakeAirTemp) &&
+      (!lastAmbientRxMs || now - lastAmbientRxMs > 2500) &&
+      now - lastAmbientRequestMs >= ENGINE_SLOW_REQUEST_MS) {
+    lastAmbientRequestMs = now;
+    if (requestPgn(FEF5)) ++engineRequestCount;
+  }
+  if ((engineParamSelected(EngineParam::BoostPressure) ||
+       engineParamSelected(EngineParam::ChargeAirTemp)) &&
+      (!lastIntakeConditionsRxMs || now - lastIntakeConditionsRxMs > 2500) &&
+      now - lastIntakeConditionsRequestMs >= ENGINE_SLOW_REQUEST_MS) {
+    lastIntakeConditionsRequestMs = now;
+    if (requestPgn(FEF6)) ++engineRequestCount;
+  }
+  if (engineParamSelected(EngineParam::BatteryVoltage) &&
+      (!lastElectricalRxMs || now - lastElectricalRxMs > 2500) &&
+      now - lastElectricalRequestMs >= ENGINE_SLOW_REQUEST_MS) {
+    lastElectricalRequestMs = now;
+    if (requestPgn(FEF7)) ++engineRequestCount;
   }
 }
 
@@ -2498,6 +2537,15 @@ void loop() {
                   fuelLph, speedKmH, trip.km, trip.liters, trip.defEstimatedLiters,
                   trip.liters > 0.00001 ? trip.km / trip.liters : 0.0,
                   instantKmL, averageKmL);
+    if (currentPage == Page::Engine) {
+      Serial.printf("ENGINE FEF5_rx_age=%lu FEF6_rx_age=%lu FEF7_rx_age=%lu FEF5_req_age=%lu FEF6_req_age=%lu FEF7_req_age=%lu\n",
+                    lastAmbientRxMs ? (unsigned long)(now - lastAmbientRxMs) : 999999UL,
+                    lastIntakeConditionsRxMs ? (unsigned long)(now - lastIntakeConditionsRxMs) : 999999UL,
+                    lastElectricalRxMs ? (unsigned long)(now - lastElectricalRxMs) : 999999UL,
+                    lastAmbientRequestMs ? (unsigned long)(now - lastAmbientRequestMs) : 999999UL,
+                    lastIntakeConditionsRequestMs ? (unsigned long)(now - lastIntakeConditionsRequestMs) : 999999UL,
+                    lastElectricalRequestMs ? (unsigned long)(now - lastElectricalRequestMs) : 999999UL);
+    }
     if (currentPage == Page::Aftertreatment) {
       Serial.printf("ATS NOx_SA=%02X NOx_age=%lu NOx_valid=%u NOx_ppm=%.1f DEF_req_age=%lu DEF_req_valid=%u DEF_req_ml_min=%.2f UDA_age=%lu UDA_valid=%u UDA_ml_min=%.2f\n",
                     outletNoxSa,

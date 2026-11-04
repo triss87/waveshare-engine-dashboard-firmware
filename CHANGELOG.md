@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.12.1 — 2026-11-05
+
+- Correct the four new Engine readings on backbones that carry live EEC1 and older gauges but do not broadcast `FEF5`, `FEF6`, or `FEF7`. When a selected PGN has not arrived for 2.5 seconds, request it from ECM source `00` at most once per second. A received frame, including one with an unavailable field, stops repeat requests while fresh.
+- Allow a missing selected new PGN to switch the controller from initial listen-only mode to its existing request mode after the normal three-second observation period. Log receive and request ages on the Engine page for live troubleshooting.
+- Preserve the Trip & Economy torque cards and smaller house/Zzz icons, both confirmed working on v0.12.0; no change to Diagnostics, OTA, saved trip data, or DEF accumulation.
+
 ## 0.12.0 — 2026-11-05
 
 - Add selectable Boost Pressure (SPN 102), Battery Voltage (SPN 168), Intake Air Temperature (SPN 172), and Charge Air Temperature (SPN 105) to Engine. Keep existing saved parameter numbers and the six-window limit; show all twelve choices in a three-column picker.
