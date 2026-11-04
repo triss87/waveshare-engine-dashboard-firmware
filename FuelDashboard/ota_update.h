@@ -40,6 +40,7 @@ void begin(const char *currentVersion);
 void service();
 bool startWifiScan();
 void cancelWifiScan();
+void resumeSavedWifi();
 bool saveWifiCredentials(const char *ssid, const char *password);
 void check();
 bool install();

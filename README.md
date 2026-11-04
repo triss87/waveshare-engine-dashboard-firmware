@@ -2,7 +2,7 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.9.0**. Its Aftertreatment gauges are documented below and in `AFTERTREATMENT_SIGNALS.md`; the OTA and live test results are recorded in `releases/v0.9.0/TEST_RECORD.md`. v0.8.3 was installed directly from the LCD over Wi-Fi, with successful boot confirmation and retained settings. The prior v0.8.0 phone-setup image remains archived as a superseded test build. Diagnostics retains the v0.7.0 selected-module clear controls, toggleable scanning, and saved scan History. See `DTC_CLEAR_DESIGN.md` and `SCAN_HISTORY.md`. The earlier top-left RGB display artifact remains under longer-term observation.
+Current firmware version: **v0.9.1**. It repairs Wi-Fi setup when a saved network is unavailable and retains the v0.9.0 Aftertreatment gauges. See `releases/v0.9.1/TEST_RECORD.md` for the hardware result and `AFTERTREATMENT_SIGNALS.md` for the CAN evidence. The prior v0.8.0 phone-setup image remains archived as a superseded test build. Diagnostics retains the v0.7.0 selected-module clear controls, toggleable scanning, and saved scan History. See `DTC_CLEAR_DESIGN.md` and `SCAN_HISTORY.md`. The earlier top-left RGB display artifact remains under longer-term observation.
 
 The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains the fuel gauges; Engine has configurable live windows. Aftertreatment displays live outlet NOx and DEF dosing rates. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Wireless Update checks for later firmware releases over Wi-Fi. The HOME button returns from any folder to the Home screen. DIM appears in the same top-right position on Home and in every folder. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
 
@@ -14,9 +14,11 @@ Values appear only for fresh, valid frames. An all-`FF` NOx field or out-of-rang
 
 ## Wireless Update (v0.8.3)
 
-The first installation of v0.8.1 used the physical COM5 programming cable. v0.8.3 was installed from the LCD over Wi-Fi, without USB programming. On **Wireless Update**, tap **SET WI-FI**, select the Starlink or another 2.4 GHz network shown on the LCD, and type its password using the LCD keyboard. Hidden networks can be entered manually. Once a network is saved, that button reads **CHANGE WI-FI**. The LCD connects and retains the network; **CHECK** reads the latest release. If it finds a newer compatible version, hold **INSTALL** to download and verify it before restart. The LCD does not install updates automatically.
+The first installation of v0.8.1 used the physical COM5 programming cable. v0.8.3 was installed from the LCD over Wi-Fi, without USB programming. On **Wireless Update**, tap **SET WI-FI** or **CHANGE WI-FI**, select a nearby 2.4 GHz network, and enter its password using the LCD keyboard. **ENTER NETWORK** lets you type an SSID manually even when scanning fails or the network is hidden. The network picker remains available when the old saved network is offline; it stops the old connection attempt and can retry a busy radio. The LCD stores replacement credentials only after a successful connection, so a wrong password leaves the previous saved settings intact. The Update screen shows connected, connecting, and offline state. **CHECK** reads the latest release. If it finds a newer compatible version, hold **INSTALL** to download and verify it before restart. The LCD does not install updates automatically.
 
 The release feed is pinned to `https://github.com/triss87/waveshare-engine-dashboard-firmware/releases/latest/download/manifest.json`. Release creation and the validated manifest format are documented in `ota/README.md`. The updater uses the inactive 0x330000-byte app partition, verifies a SHA-256 digest before activation, and retains the separate NVS trip/Engine/History settings. Wi-Fi connection, HTTPS manifest retrieval, and a complete wireless install with successful boot confirmation have been verified. Automatic rollback has not been fault-injected.
+
+For the on-screen network-change steps and recovery behavior, see `WIFI_SETUP.md`.
 
 ## Diagnostics (v0.4.0 onward)
 

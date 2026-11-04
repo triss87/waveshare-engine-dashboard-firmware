@@ -34,6 +34,10 @@ constexpr char kBoard[] = "waveshare-esp32-s3-touch-lcd-7";
 constexpr uint32_t kAppSlotSize = 0x330000;
 constexpr size_t kMaxManifest = 4096;
 constexpr uint32_t kConnectTimeoutMs = 20000;
+constexpr uint32_t kScanRetryDelayMs = 600;
+constexpr uint32_t kScanTimeoutMs = 15000;
+constexpr uint8_t kMaxScanAttempts = 3;
+constexpr uint32_t kWifiSettingsMagic = 0x31494657;
 constexpr uint32_t kTimeTimeoutMs = 20000;
 constexpr int kHttpTimeoutMs = 15000;
 
@@ -42,6 +46,12 @@ struct Manifest {
   char firmware[256];
   char sha256[65];
   uint32_t size;
+};
+
+struct StoredWifi {
+  uint32_t magic;
+  char ssid[33];
+  char password[65];
 };
 
 struct HttpResponse {
@@ -56,12 +66,19 @@ Manifest g_available = {};
 char g_currentVersion[16] = {};
 char g_ssid[33] = {};
 char g_password[65] = {};
+char g_candidateSsid[33] = {};
+char g_candidatePassword[65] = {};
 bool g_started = false;
 bool g_workerActive = false;
 bool g_installWorkerActive = false;
 bool g_hasAvailable = false;
 bool g_wifiConnecting = false;
+bool g_testingCandidate = false;
 uint32_t g_wifiConnectStartMs = 0;
+bool g_scanStartPending = false;
+uint8_t g_scanAttempts = 0;
+uint32_t g_scanNextAttemptMs = 0;
+uint32_t g_scanStartedMs = 0;
 
 template <size_t N>
 void copyText(char (&target)[N], const char *source) {
@@ -80,6 +97,25 @@ void setPhase(Phase phase, const char *message) {
 void setFailed(const char *message) {
   Serial.printf("OTA: %s\n", message);
   setPhase(Phase::Failed, message);
+}
+
+bool persistWifiCredentials(const char *ssid, const char *password) {
+  Preferences prefs;
+  if (!prefs.begin("dash_ota", false)) return false;
+  StoredWifi record = {};
+  record.magic = kWifiSettingsMagic;
+  copyText(record.ssid, ssid);
+  copyText(record.password, password);
+  bool saved = prefs.putBytes("wifi", &record, sizeof(record)) == sizeof(record);
+  StoredWifi check = {};
+  saved = saved && prefs.getBytes("wifi", &check, sizeof(check)) == sizeof(check) &&
+          memcmp(&record, &check, sizeof(record)) == 0;
+  if (saved) {
+    prefs.remove("ssid");
+    prefs.remove("password");
+  }
+  prefs.end();
+  return saved;
 }
 
 bool validHost(const String &url) {
@@ -545,8 +581,15 @@ void begin(const char *currentVersion) {
   copyText(g_state.status, "Set up Wi-Fi to check for updates");
   Preferences prefs;
   if (prefs.begin("dash_ota", true)) {
-    String ssid = prefs.getString("ssid", "");
-    String password = prefs.getString("password", "");
+    StoredWifi record = {};
+    bool newer = prefs.getBytesLength("wifi") == sizeof(record) &&
+                 prefs.getBytes("wifi", &record, sizeof(record)) == sizeof(record) &&
+                 record.magic == kWifiSettingsMagic &&
+                 memchr(record.ssid, 0, sizeof(record.ssid)) &&
+                 memchr(record.password, 0, sizeof(record.password)) &&
+                 record.ssid[0] && strlen(record.password) <= 63;
+    String ssid = newer ? String(record.ssid) : prefs.getString("ssid", "");
+    String password = newer ? String(record.password) : prefs.getString("password", "");
     prefs.end();
     if (!ssid.isEmpty() && ssid.length() <= 32 && password.length() <= 63) {
       copyText(g_ssid, ssid.c_str());
@@ -557,8 +600,10 @@ void begin(const char *currentVersion) {
     }
   }
   Serial.printf("OTA: initialized for v%s\n", g_currentVersion);
+  WiFi.persistent(false); // The checked dash_ota record owns saved credentials.
   if (g_state.configured) {
     WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
     WiFi.begin(g_ssid, g_password);
     g_wifiConnecting = true;
     g_wifiConnectStartMs = millis();
@@ -573,35 +618,105 @@ void service() {
   scanning = g_state.scanBusy;
   portEXIT_CRITICAL(&g_mux);
   if (scanning) {
-    int16_t result = WiFi.scanComplete();
-    if (result >= 0) collectScanResults(result);
-    else if (result == WIFI_SCAN_FAILED) {
+    uint32_t now = millis();
+    int16_t result = WIFI_SCAN_RUNNING;
+    bool failed = false;
+    if (g_scanStartPending && now - g_scanNextAttemptMs < 0x80000000UL) {
+      WiFi.mode(WIFI_STA);
       WiFi.scanDelete();
-      portENTER_CRITICAL(&g_mux);
-      g_state.scanBusy = false;
-      portEXIT_CRITICAL(&g_mux);
-      setFailed("Wi-Fi scan failed; tap Rescan");
+      ++g_scanAttempts;
+      result = WiFi.scanNetworks(true);
+      if (result == WIFI_SCAN_FAILED) failed = true;
+      else {
+        g_scanStartPending = false;
+        g_scanStartedMs = now;
+        if (result == WIFI_SCAN_RUNNING)
+          setPhase(Phase::Setup, "Scanning nearby Wi-Fi networks");
+      }
+    } else if (!g_scanStartPending) {
+      result = WiFi.scanComplete();
+      failed = result == WIFI_SCAN_FAILED || now - g_scanStartedMs > kScanTimeoutMs;
+    }
+    if (failed) {
+      esp_wifi_scan_stop();
+      WiFi.scanDelete();
+      if (g_scanAttempts < kMaxScanAttempts) {
+        WiFi.mode(WIFI_OFF);
+        g_scanStartPending = true;
+        g_scanNextAttemptMs = millis() + kScanRetryDelayMs;
+        setPhase(Phase::Setup, "Wi-Fi radio busy; retrying scan");
+      } else {
+        g_scanStartPending = false;
+        portENTER_CRITICAL(&g_mux);
+        g_state.scanBusy = false;
+        portEXIT_CRITICAL(&g_mux);
+        setFailed("Scan failed. Rescan or enter network name");
+      }
+    } else if (result >= 0) {
+      collectScanResults(result);
     }
   }
   bool connected = WiFi.status() == WL_CONNECTED;
   bool connecting;
+  bool testingCandidate;
+  bool wasConnected;
+  bool savedUnavailable;
   uint32_t connectStart;
+  char expectedSsid[33];
   portENTER_CRITICAL(&g_mux);
-  g_state.connected = connected;
   connecting = g_wifiConnecting;
+  testingCandidate = g_testingCandidate;
+  wasConnected = g_state.connected;
+  savedUnavailable = strcmp(g_state.status, "Saved Wi-Fi unavailable. Change Wi-Fi") == 0;
   connectStart = g_wifiConnectStartMs;
+  copyText(expectedSsid, testingCandidate ? g_candidateSsid : g_ssid);
   portEXIT_CRITICAL(&g_mux);
-  if (connecting && connected && WiFi.SSID() == g_ssid) {
+  bool connectedToExpected = connected && expectedSsid[0] && WiFi.SSID() == expectedSsid;
+  portENTER_CRITICAL(&g_mux);
+  g_state.connected = connectedToExpected;
+  portEXIT_CRITICAL(&g_mux);
+  if (connecting && connectedToExpected) {
+    if (testingCandidate && !persistWifiCredentials(g_candidateSsid, g_candidatePassword)) {
+      WiFi.mode(WIFI_OFF);
+      portENTER_CRITICAL(&g_mux);
+      g_wifiConnecting = false;
+      g_testingCandidate = false;
+      g_state.connected = false;
+      copyText(g_state.wifi, g_ssid);
+      memset(g_candidatePassword, 0, sizeof(g_candidatePassword));
+      portEXIT_CRITICAL(&g_mux);
+      setFailed("Connected, but Wi-Fi could not be saved");
+      return;
+    }
     portENTER_CRITICAL(&g_mux);
+    if (testingCandidate) {
+      copyText(g_ssid, g_candidateSsid);
+      copyText(g_password, g_candidatePassword);
+      g_state.configured = true;
+      copyText(g_state.wifi, g_ssid);
+      memset(g_candidatePassword, 0, sizeof(g_candidatePassword));
+      g_testingCandidate = false;
+    }
     g_wifiConnecting = false;
     portEXIT_CRITICAL(&g_mux);
+    WiFi.setAutoReconnect(true);
     setPhase(Phase::Idle, "Wi-Fi connected. Tap Check for updates");
-    Serial.printf("OTA: Wi-Fi connected to %s\n", g_ssid);
+    Serial.printf("OTA: Wi-Fi connected to %s\n", expectedSsid);
   } else if (connecting && millis() - connectStart >= kConnectTimeoutMs) {
+    if (testingCandidate) WiFi.mode(WIFI_OFF);
     portENTER_CRITICAL(&g_mux);
     g_wifiConnecting = false;
+    if (testingCandidate) {
+      g_testingCandidate = false;
+      copyText(g_state.wifi, g_ssid);
+      memset(g_candidatePassword, 0, sizeof(g_candidatePassword));
+    }
+    g_state.connected = false;
     portEXIT_CRITICAL(&g_mux);
-    setFailed("Wi-Fi connection failed; check password");
+    setFailed(testingCandidate ? "New Wi-Fi failed. Check password or signal" :
+                                 "Saved Wi-Fi unavailable. Change Wi-Fi");
+  } else if (!connecting && connectedToExpected && !wasConnected && savedUnavailable && !busy()) {
+    setPhase(Phase::Idle, "Wi-Fi connected. Tap Check for updates");
   }
 }
 
@@ -613,20 +728,22 @@ bool startWifiScan() {
   if (scanning) return false;
   portENTER_CRITICAL(&g_mux);
   g_wifiConnecting = false;
-  portEXIT_CRITICAL(&g_mux);
-  WiFi.scanDelete();
-  int16_t result = WiFi.scanNetworks(true);
-  if (result == WIFI_SCAN_FAILED) {
-    setFailed("Wi-Fi scan could not start");
-    return false;
-  }
-  portENTER_CRITICAL(&g_mux);
-  g_state.scanBusy = result == WIFI_SCAN_RUNNING;
+  g_testingCandidate = false;
+  memset(g_candidatePassword, 0, sizeof(g_candidatePassword));
+  g_state.connected = false;
+  g_state.scanBusy = true;
   g_state.networkCount = 0;
   memset(g_state.networks, 0, sizeof(g_state.networks));
   portEXIT_CRITICAL(&g_mux);
-  if (result >= 0) collectScanResults(result);
-  else setPhase(Phase::Setup, "Scanning nearby Wi-Fi networks");
+  // Stop the old association attempt before scanning for a replacement network.
+  WiFi.setAutoReconnect(false);
+  esp_wifi_scan_stop();
+  WiFi.scanDelete();
+  WiFi.mode(WIFI_OFF);
+  g_scanStartPending = true;
+  g_scanAttempts = 0;
+  g_scanNextAttemptMs = millis() + 300;
+  setPhase(Phase::Setup, "Preparing nearby Wi-Fi scan");
   return true;
 }
 
@@ -638,9 +755,30 @@ void cancelWifiScan() {
   g_state.networkCount = 0;
   memset(g_state.networks, 0, sizeof(g_state.networks));
   portEXIT_CRITICAL(&g_mux);
+  g_scanStartPending = false;
   if (scanning) esp_wifi_scan_stop();
   WiFi.scanDelete();
   if (!busy()) setPhase(Phase::Idle, "Wi-Fi scan canceled");
+}
+
+void resumeSavedWifi() {
+  if (!g_started || busy()) return;
+  cancelWifiScan();
+  if (!g_ssid[0]) {
+    setPhase(Phase::Idle, "Set up Wi-Fi to check for updates");
+    return;
+  }
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(g_ssid, g_password);
+  portENTER_CRITICAL(&g_mux);
+  g_wifiConnecting = true;
+  g_testingCandidate = false;
+  g_wifiConnectStartMs = millis();
+  copyText(g_state.wifi, g_ssid);
+  g_state.connected = false;
+  portEXIT_CRITICAL(&g_mux);
+  setPhase(Phase::Connecting, "Connecting to saved Wi-Fi");
 }
 
 bool saveWifiCredentials(const char *ssid, const char *password) {
@@ -652,30 +790,18 @@ bool saveWifiCredentials(const char *ssid, const char *password) {
     setFailed("Invalid Wi-Fi name or password length");
     return false;
   }
-  Preferences prefs;
-  if (!prefs.begin("dash_ota", false)) {
-    setFailed("Could not open Wi-Fi settings storage");
-    return false;
-  }
-  bool saved = prefs.putString("ssid", ssid) == ssidLength &&
-               prefs.putString("password", password) == passwordLength &&
-               prefs.getString("ssid", "") == ssid &&
-               prefs.getString("password", "") == password;
-  prefs.end();
-  if (!saved) {
-    setFailed("Could not save Wi-Fi settings");
-    return false;
-  }
+  if (snapshot().scanBusy) cancelWifiScan();
   portENTER_CRITICAL(&g_mux);
-  copyText(g_ssid, ssid);
-  copyText(g_password, password);
+  copyText(g_candidateSsid, ssid);
+  copyText(g_candidatePassword, password);
   copyText(g_state.wifi, ssid);
-  g_state.configured = true;
   g_state.connected = false;
   g_wifiConnecting = true;
+  g_testingCandidate = true;
   g_wifiConnectStartMs = millis();
   portEXIT_CRITICAL(&g_mux);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
   WiFi.begin(ssid, password);
   setPhase(Phase::Connecting, "Connecting to selected Wi-Fi");
   return true;

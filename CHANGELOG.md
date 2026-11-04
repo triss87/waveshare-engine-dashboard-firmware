@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.9.1 — 2026-11-04
+
+- Repair Change Wi-Fi when the saved network is unavailable. Stop the old association before scanning, retry transient scan failures, and always open the network picker with RESCAN and ENTER NETWORK available even if scanning fails.
+- Show connected, connecting, and offline states. Keep the previous stored Wi-Fi credentials until a replacement network joins successfully; a failed password no longer overwrites the working settings. Store new credentials as one checked record and read legacy v0.8.x/v0.9.0 settings for migration.
+- Make CHECK inactive during a connection attempt, retain the global DIM/touch-to-wake behavior, and include the v0.9.0 Aftertreatment gauges.
+
 ## 0.9.0 — 2026-11-03
 
 - Fill the Aftertreatment folder with live outlet NOx, ECM requested DEF dosing rate, and UDA estimated DEF dosing rate gauges. Show source/PGN, units, and waiting, unavailable, or stale states. The UDA estimate is explicitly distinguished from measured delivered flow.

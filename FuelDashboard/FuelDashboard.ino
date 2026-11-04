@@ -17,7 +17,7 @@ using namespace esp_panel::drivers;
 
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.9.0";
+static constexpr char APP_VERSION[] = "0.9.1";
 enum class Page : uint8_t {
   Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
   WifiScan, WifiKeyboard,
@@ -304,7 +304,7 @@ static void drawHeader() {
                          currentPage == Page::Aftertreatment ? "LIVE NOX AND DEF DOSING / PASSIVE CAN" :
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
                           currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
-                          currentPage == Page::WifiScan ? "CHOOSE A NETWORK OR ENTER A HIDDEN SSID" :
+                          currentPage == Page::WifiScan ? "CHOOSE A NETWORK OR ENTER ITS NAME" :
                           currentPage == Page::WifiKeyboard ? "TYPE ON THE LCD / THEN TAP NEXT OR CONNECT" :
                          currentPage == Page::Diagnostics ?
                            (diagView == DiagView::SavedHistory ?
@@ -725,7 +725,9 @@ static void drawUpdateLive(uint32_t now) {
   fillRect(20, 110, 760, 265, CARD);
   snprintf(buf, sizeof(buf), "INSTALLED V%s", APP_VERSION);
   drawText(42, 124, buf, 3, CYAN);
-  snprintf(buf, sizeof(buf), "WI-FI: %s", state.configured ? state.wifi : "NOT SET");
+  snprintf(buf, sizeof(buf), "WI-FI: %.32s / %s", state.wifi[0] ? state.wifi : "NOT SET",
+           state.connected ? "CONNECTED" : state.phase == ota::Phase::Connecting ?
+           "CONNECTING" : "OFFLINE");
   drawText(42, 170, buf, 2, state.connected ? GREEN : MUTED);
   snprintf(buf, sizeof(buf), "LATEST: %s",
            state.availableVersion[0] ? state.availableVersion : "NOT CHECKED");
@@ -740,10 +742,11 @@ static void drawUpdateLive(uint32_t now) {
   } else {
     drawText(42, 284, "INSTALL ONLY WHEN PARKED / ENGINE OFF", 1, MUTED);
   }
-  fillRect(40, 318, 225, 50, CYAN);
+  fillRect(40, 318, 225, 50, ota::busy() ? MUTED : CYAN);
   drawText(state.configured ? 72 : 86, 333,
            state.configured ? "CHANGE WI-FI" : "SET WI-FI", 2, BG);
-  fillRect(285, 318, 225, 50, state.configured && !ota::busy() ? GREEN : MUTED);
+  fillRect(285, 318, 225, 50,
+           state.configured && !ota::busy() && state.phase != ota::Phase::Connecting ? GREEN : MUTED);
   drawText(359, 333, "CHECK", 2, BG);
   fillRect(530, 318, 230, 50,
            state.phase == ota::Phase::Available ? AMBER : MUTED);
@@ -771,8 +774,13 @@ static void drawWifiScanLive() {
   snprintf(buf, sizeof(buf), "%s / %u NETWORKS",
            state.scanBusy ? "SCANNING" : "NEARBY WI-FI", state.networkCount);
   drawText(42, 122, buf, 2, CYAN);
-  if (!state.scanBusy && state.networkCount == 0)
-    drawText(62, 225, "NO NETWORKS FOUND - TAP RESCAN", 2, AMBER);
+  if (state.networkCount == 0) {
+    drawText(62, 211, state.scanBusy ? "SEARCHING 2.4 GHZ NETWORKS" :
+             state.phase == ota::Phase::Failed ? "SCAN FAILED - RESCAN OR ENTER NAME" :
+             "NO NETWORKS FOUND - TAP RESCAN", 2, AMBER);
+    drawText(62, 251, state.scanBusy ? "WAIT A MOMENT OR TAP RESCAN" :
+             "ENTER NETWORK WORKS WITHOUT A SCAN", 1, MUTED);
+  }
   for (uint8_t row = 0; row < 4; ++row) {
     uint8_t index = wifiScanPage * 4 + row;
     if (index >= state.networkCount) break;
@@ -788,16 +796,19 @@ static void drawWifiScanLive() {
   drawWifiButton(230, 338, 126, 38, "< PREV", wifiScanPage ? GREEN : MUTED);
   drawWifiButton(366, 338, 126, 38, "NEXT >",
                  (wifiScanPage + 1) * 4 < state.networkCount ? GREEN : MUTED);
-  drawWifiButton(502, 338, 256, 38, "HIDDEN SSID", AMBER);
+  drawWifiButton(502, 338, 256, 38, "ENTER NETWORK", AMBER);
 }
 
 static void drawWifiKeyboardLive() {
   fillRect(20, 110, 760, 265, CARD);
   char buf[96];
-  snprintf(buf, sizeof(buf), wifiEnteringSsid ? "HIDDEN NETWORK NAME" : "PASSWORD FOR %.30s",
+  snprintf(buf, sizeof(buf), wifiEnteringSsid ? "NETWORK NAME" : "PASSWORD FOR %.30s",
            wifiSelectedSsid);
   drawText(42, 120, buf, 2, CYAN);
   if (wifiInputError[0]) drawText(42, 143, wifiInputError, 1, AMBER);
+  else drawText(42, 143, wifiEnteringSsid ? "ENTER THE EXACT 2.4 GHZ NETWORK NAME" :
+                wifiSelectedSecured ? "ENTER THE NETWORK PASSWORD" :
+                "LEAVE PASSWORD BLANK FOR AN OPEN NETWORK", 1, MUTED);
   fillRect(42, 160, 716, 43, rgb565(39, 57, 82));
   const char *input = wifiEnteringSsid ? wifiSelectedSsid : wifiPassword;
   size_t length = strlen(input);
@@ -1864,12 +1875,10 @@ static void pollTouch(uint32_t now) {
     } else if (currentPage == Page::DiagnosticsClear ||
                currentPage == Page::DiagnosticsHistoryDetail) openPage(Page::Diagnostics);
     else if (currentPage == Page::WifiScan) {
-      if (ota::snapshot().scanBusy) ota::cancelWifiScan();
+      ota::resumeSavedWifi();
       openPage(Page::Update);
     } else if (currentPage == Page::WifiKeyboard) {
       openPage(Page::WifiScan);
-      if (ota::snapshot().networkCount == 0 && !ota::snapshot().scanBusy)
-        ota::startWifiScan();
     } else openPage(currentPage == Page::EnginePicker ? Page::Engine : Page::Home);
     return;
   }
@@ -1887,6 +1896,7 @@ static void pollTouch(uint32_t now) {
     ota::Snapshot state = ota::snapshot();
     if (inside(point, 42, 338, 178, 38)) {
       wifiScanPage = 0;
+      if (state.scanBusy) ota::cancelWifiScan();
       ota::startWifiScan();
       pageNeedsRedraw = true;
       ignoreTouchUntilRelease = true;
@@ -2003,10 +2013,12 @@ static void pollTouch(uint32_t now) {
     if (inside(point, 40, 318, 225, 50) && !ota::busy()) {
       wifiScanPage = 0;
       wifiInputError[0] = '\0';
-      if (ota::startWifiScan()) openPage(Page::WifiScan);
+      ota::startWifiScan();
+      openPage(Page::WifiScan);
       return;
     }
-    if (inside(point, 285, 318, 225, 50) && state.configured && !ota::busy()) {
+    if (inside(point, 285, 318, 225, 50) && state.configured &&
+        state.phase != ota::Phase::Connecting && !ota::busy()) {
       ota::check();
       ignoreTouchUntilRelease = true;
       pageNeedsRedraw = true;
