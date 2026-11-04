@@ -10,7 +10,8 @@
 
 ## Device checks
 
-- Pending OTA installation and on-screen verification on the LCD.
+- The user installed v0.11.0 through the LCD's Wi-Fi update screen and reported that everything was working after restart.
+- The icon and reset changes have not been individually itemized in that report; the independent reset paths were checked in source and remain available for a targeted on-device check.
 
 ## Limits
 
