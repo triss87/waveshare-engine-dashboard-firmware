@@ -11,7 +11,7 @@ The mappings below use the ECM's source address `0x00` on this truck. Byte numbe
 | Driver command | `F004` / 512 | 2 | raw − 125 percent | `50 7D 81 BE 12 00 04 81` → 0% |
 | Actual torque | `F004` / 513 | 3 | raw − 125 percent | same payload → 4% |
 
-The sample comes from [`waveshare_COM4_2000000_20260929T121825Z.j1939.csv`](../../live_capture/waveshare_COM4_2000000_20260929T121825Z.j1939.csv). That capture has 2,250 `F004`, 90 `FEF6`, 45 `FEF7`, and 45 `FEF5` ECM frames. Every sampled `FEF5` intake-air byte is `FF`, the J1939 unavailable marker. The LCD therefore shows `--` for Intake Air until this ECM sends a valid SPN 172 value. It does not substitute ambient or manifold temperature.
+The sample comes from [`waveshare_COM4_2000000_20260929T121825Z.j1939.csv`](../../live_capture/waveshare_COM4_2000000_20260929T121825Z.j1939.csv). That capture has 2,250 `F004`, 90 `FEF6`, 45 `FEF7`, and 45 `FEF5` ECM frames. Every sampled `FEF5` intake-air byte is `FF`, the J1939 unavailable marker. A later v0.12.1 on-device check showed a plausible Intake Air value, so the live ECM response differs from that archived sample. The LCD does not substitute ambient or manifold temperature for this field.
 
 The ECM definitions describe `Charge_Tmptr` as intake manifold temperature and relate it to `Intake_Manifold_Temperature`, supporting SPN 105 as the charge-air gauge. SPN 52 is **intercooler liquid** temperature, so it is not used for charge air. The torque numbers are percentages of engine reference torque, not N·m. Driver command is the EEC1 driver's-demand torque value, which can include cruise or road-speed governor demand; it is not a direct accelerator-pedal percentage.
 

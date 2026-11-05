@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.12.2 — 2026-11-05
+
+- Request the shared `FEF6` boost-pressure PGN every 200 ms while a Boost Pressure Engine window is selected, allowing up to 5 Hz updates on the existing 5 Hz Engine display. Enter request mode for selected Boost even when `FEF6` broadcasts slowly; retain the 1 Hz missing-frame fallback when only Charge Air is selected.
+- Add cumulative `FEF6` request and receive counts to the Engine serial log so the actual ECM response rate can be measured. The ECM may answer more slowly than 5 Hz.
+- Record the user's v0.12.1 OTA confirmation: all four new Engine choices displayed plausible values. The v0.12.0 torque gauges and smaller icons were also confirmed working.
+
 ## 0.12.1 — 2026-11-05
 
 - Correct the four new Engine readings on backbones that carry live EEC1 and older gauges but do not broadcast `FEF5`, `FEF6`, or `FEF7`. When a selected PGN has not arrived for 2.5 seconds, request it from ECM source `00` at most once per second. A received frame, including one with an unavailable field, stops repeat requests while fresh.
