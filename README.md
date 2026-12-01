@@ -1,8 +1,10 @@
 # Waveshare 7-inch engine dashboard
 
-Target: Waveshare ESP32-S3-Touch-LCD-7 on COM5, CAN connected to the 250 kbps engine backbone.
+Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.12.2**. Engine has four more selectable live parameters and requests their PGNs when needed; selected Boost Pressure now requests at up to 5 Hz. Trip & Economy has driver-command and actual-torque cards. The house and Zzz symbols are smaller while retaining their touch areas. Diagnostics scans remain manual. See `releases/v0.12.2/TEST_RECORD.md`, `ENGINE_SIGNAL_EVIDENCE.md`, `BOOT_CRASH_INVESTIGATION.md`, `AFTERTREATMENT_SIGNALS.md`, `DTC_CLEAR_DESIGN.md`, and `SCAN_HISTORY.md`. The earlier top-left RGB display artifact remains under longer-term observation.
+Current firmware version: **v0.40.0**. This build ports the complete 7B v0.40.0 feature set to the original 800×480 LCD. It retains the original board's display configuration, CAN selector, SPI SD-card wiring, 8 MB partition layout, and separate Wi-Fi update feed. See `releases/v0.40.0/TEST_RECORD.md` for build and on-device verification.
+
+The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.40.0 release record take precedence for the present interface.
 
 The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains fuel, economy, and torque gauges; Engine has configurable live windows. Aftertreatment displays live outlet NOx and DEF dosing rates. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Wireless Update checks for later firmware releases over Wi-Fi. The house icon returns from a folder to Home; nested pages show a back arrow. The Zzz icon dims the backlight from every page, and the next touch wakes it. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
 

@@ -2,11 +2,33 @@
 #include <esp_display_panel.hpp>
 #include <driver/gpio.h>
 #include <driver/twai.h>
+#include <esp_io_expander.hpp>
 #include <esp_heap_caps.h>
+#include <esp_random.h>
 #include <Preferences.h>
+#include <SD.h>
+#include <SPI.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <mbedtls/sha256.h>
 #include <ctype.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
 #include "font5x7.h"
 #include "ota_update.h"
+#include "storage_log.h"
+#include "tyre_state.h"
+#include "fuel_calibration.h"
+#include "drive_diff_photo.h"
+#include "drive_diff_unit_photo_v2.h"
+#include "engine_eaton_unit_photo.h"
+#include "drive_shaft_front_photo.h"
+#include "steer_axle_overview_photo.h"
+#include "steer_axle_unit_photo.h"
+#include "hendrickson_aat_overview_62x61.h"
+#include "hendrickson_aat_unit_43x42.h"
 
 // Waveshare ESP32-S3-Touch-LCD-7. CAN is connected to the truck's 250 kbps
 // engine backbone. This firmware transmits PGN EA00 read requests for
@@ -16,20 +38,58 @@
 using namespace esp_panel::board;
 using namespace esp_panel::drivers;
 
+// Render directly to the original LCD's 800x480 panel.
 static constexpr int W = 800;
 static constexpr int H = 480;
-static constexpr char APP_VERSION[] = "0.12.2";
+static constexpr int LCD_W = 800;
+static constexpr int LCD_H = 480;
+static constexpr int SCALE_ROWS = 20;
+static constexpr char APP_VERSION[] = "0.40.0";
 enum class Page : uint8_t {
-  Home, TripEconomy, Engine, EnginePicker, Aftertreatment, Update,
+  Home, TripEconomy, TripDetail, TripLocationKeyboard,
+  Engine, EnginePicker, Aftertreatment, UdaDetail,
+  TyreManagement, TyreUnit, TyreDetail, TyreConfirm,
+  Update, Storage,
+  Settings, FuelCorrection, RefuelPrompt, TyreSettings, ScreenLock, NumberEntry,
   WifiScan, WifiKeyboard,
   Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm
 };
 static Page currentPage = Page::Home;
+static uint8_t homePage = 0; // Two pages of four equal Home slots.
+static uint8_t selectedTyre = 1; // Stable number used by each tyre's own folder.
+static uint8_t selectedTyreUnit = 0; // Prime mover, trailer 1, dolly, trailer 2.
+static uint8_t tyreOverviewPage = 0; // 0: steer through trailer 1; 1: dolly and trailer 2.
+static Page tyreDetailReturnPage = Page::TyreManagement;
+enum class TyrePickMode : uint8_t { None, Selecting, MoveDestination, SwapDestination };
+enum class TyreChange : uint8_t { None, New, Move, Swap, Delete };
+static TyrePickMode tyrePickMode = TyrePickMode::None;
+static TyreChange tyreConfirmChange = TyreChange::None;
+static Page tyreConfirmReturnPage = Page::TyreManagement;
+static uint64_t tyreSelectionMask = 0;
+static uint64_t tyreConfirmMask = 0;
+static uint8_t tyreConfirmSource = 0;
+static uint8_t tyreConfirmDestination = 0;
+static uint32_t tyreConfirmHoldMs = 0;
+static char tyreNotice[64] = {};
+static char tyreSettingsNotice[40] = {};
+static bool tyreSettingsSaveOk = false;
+static double lastTyreDrawKm = -1.0;
+static bool tyreShowPercent = false;
+static int8_t lastTyreTrustDraw = -1;
 static bool pageNeedsRedraw = true;
 static constexpr uint8_t ECM_SA = 0x00;
+static constexpr uint8_t BRAKE_SA = 0x0B;
 static constexpr uint8_t OUR_SA = 0xF8; // COM4 fuel monitor uses F9.
 static constexpr uint32_t FEF2 = 0xFEF2;
 static constexpr uint32_t FEF1 = 0xFEF1;
+static constexpr uint32_t FE6E = 0xFE6E; // HRW: four direct wheel-end speeds.
+static constexpr uint32_t FEBF = 0xFEBF; // EBC2: reference plus six relative speeds.
+static constexpr uint32_t FEC1 = 0xFEC1; // High-resolution vehicle distance, SPN 917.
+static constexpr uint32_t FD09 = 0xFD09; // High-resolution engine total fuel, SPN 5054.
+// Millionths preserve the five-decimal setting exactly across NVS saves.
+static constexpr uint32_t DEFAULT_TRIP_FUEL_FACTOR_PPM = 1051520;
+static constexpr uint32_t MIN_TRIP_FUEL_FACTOR_PPM = 900000;
+static constexpr uint32_t MAX_TRIP_FUEL_FACTOR_PPM = 1200000;
 static constexpr uint32_t F004 = 0xF004;
 static constexpr uint32_t FEF5 = 0xFEF5;
 static constexpr uint32_t FEF6 = 0xFEF6;
@@ -54,12 +114,23 @@ static constexpr uint32_t DM3 = 0xFECC;
 static constexpr uint32_t DM11 = 0xFED3;
 static constexpr uint32_t DM22 = 0xC300;
 static constexpr uint32_t REQUEST_MS = 200;
+static constexpr uint32_t FUEL_VISIBLE_REQUEST_MS = 100;
+static constexpr uint32_t FUEL_VISIBLE_REQUEST_AGE_MS = 95;
 static constexpr uint32_t SPEED_REQUEST_MS = 500;
+static constexpr uint32_t CUMULATIVE_REQUEST_MS = 5000;
+static constexpr uint32_t CUMULATIVE_FRESH_MS = 5000;
+// The ECM currently answers cumulative requests about every five seconds.
+// Allow one missed response before the Lifespan page marks a reading stale.
+static constexpr uint32_t LIFESPAN_DISPLAY_FRESH_MS = 10000;
 static constexpr uint32_t CAN_STATUS_MS = 250;
+static constexpr uint32_t CAN_SELECTOR_CHECK_MS = 1000;
+static constexpr uint32_t CAN_SELECTOR_RETRY_MS = 3000;
+static constexpr uint32_t CAN_RESET_COOLDOWN_MS = 10000;
 static constexpr uint32_t ENGINE_FAST_REQUEST_MS = 200;
 static constexpr uint32_t ENGINE_SLOW_REQUEST_MS = 1000;
 static constexpr uint32_t STALE_MS = 1600;
 static constexpr uint8_t MAX_ENGINE_WINDOWS = 6;
+static constexpr uint8_t ENGINE_PICKER_PAGE_SIZE = 12;
 static constexpr uint8_t MAX_DIAG_NODES = 12;
 static constexpr uint8_t MAX_DIAG_DTC = 32;
 static constexpr uint8_t MAX_DIAG_TP = 4;
@@ -152,9 +223,14 @@ static uint32_t lastClearRpmRequestMs = 0;
 enum class EngineParam : uint8_t {
   None, Rpm, CoolantTemp, OilTemp, OilPressure,
   RailActual, RailCommanded, FuelRate, VehicleSpeed,
-  BoostPressure, BatteryVoltage, IntakeAirTemp, ChargeAirTemp
+  BoostPressure, BatteryVoltage, IntakeAirTemp, ChargeAirTemp,
+  HrwFrontLeft, HrwFrontRight, HrwRearLeft, HrwRearRight,
+  EbcFrontLeft, EbcFrontRight, EbcRear1Left, EbcRear1Right,
+  EbcRear2Left, EbcRear2Right
 };
-static constexpr uint8_t ENGINE_PARAM_COUNT = 12;
+static constexpr uint8_t ENGINE_PARAM_COUNT = 22;
+static constexpr uint8_t ENGINE_PICKER_PAGE_COUNT =
+    (ENGINE_PARAM_COUNT + ENGINE_PICKER_PAGE_SIZE - 1) / ENGINE_PICKER_PAGE_SIZE;
 struct ParamSpec { const char *label; const char *unit; uint8_t decimals; };
 static const ParamSpec PARAMS[ENGINE_PARAM_COUNT + 1] = {
   {"TAP TO SELECT", "", 0},
@@ -170,37 +246,196 @@ static const ParamSpec PARAMS[ENGINE_PARAM_COUNT + 1] = {
   {"BATTERY VOLTAGE", "V", 2},
   {"INTAKE AIR TEMP", "C", 0},
   {"CHARGE AIR TEMP", "C", 0},
+  {"HRW FRONT LEFT", "KM/H", 2},
+  {"HRW FRONT RIGHT", "KM/H", 2},
+  {"HRW REAR LEFT", "KM/H", 2},
+  {"HRW REAR RIGHT", "KM/H", 2},
+  {"EBC2 FRONT LEFT", "KM/H", 2},
+  {"EBC2 FRONT RIGHT", "KM/H", 2},
+  {"EBC2 REAR1 LEFT", "KM/H", 2},
+  {"EBC2 REAR1 RIGHT", "KM/H", 2},
+  {"EBC2 REAR2 LEFT", "KM/H", 2},
+  {"EBC2 REAR2 RIGHT", "KM/H", 2},
 };
 struct EngineLayout { uint32_t version; uint8_t count; uint8_t params[MAX_ENGINE_WINDOWS]; };
 struct EngineReading { float value; uint32_t lastMs; };
+struct WheelFrameTrace {
+  uint32_t count, lastMs, brakeCount, lastBrakeMs;
+  uint8_t lastSa, data[8], brakeData[8];
+};
 struct WindowRect { int x, y, w, h; };
 static EngineLayout engineLayout = {1, 2, {1, 4, 0, 0, 0, 0}};
 static EngineReading engineReadings[ENGINE_PARAM_COUNT + 1] = {};
-static EngineReading driverTorqueCommand = {};
-static EngineReading actualTorque = {};
+static WheelFrameTrace hrwTrace = {};
+static WheelFrameTrace ebc2Trace = {};
 static uint8_t editingWindow = 0;
+static uint8_t enginePickerPage = 0;
 
 static Board *board = nullptr;
 static LCD *lcd = nullptr;
 static Touch *touch = nullptr;
 static Backlight *backlight = nullptr;
 static uint16_t *pixels = nullptr;
+static uint16_t *scaledRows = nullptr;
+static uint16_t sourceX[LCD_W];
 static Preferences prefs;
+static Preferences pinPrefs;
+static bool pinPrefsReady = false;
+struct PinRecord {
+  uint32_t version;
+  uint8_t salt[16];
+  uint8_t digest[32];
+};
+enum class PinUiState : uint8_t {
+  SetupFirst, SetupConfirm, Unlock, Unlocked, StorageError
+};
+enum class PinNotice : uint8_t { None, NeedSix, Mismatch, Wrong, Wait };
+enum class LockSettingsFlow : uint8_t { None, VerifyDisable, SetupFirst, SetupConfirm };
+static PinRecord pinRecord = {};
+static PinRecord pendingPinRecord = {};
+static PinUiState pinUiState = PinUiState::StorageError; // Fail closed until NVS loads.
+static PinNotice pinNotice = PinNotice::None;
+static LockSettingsFlow lockSettingsFlow = LockSettingsFlow::None;
+static bool pinLockEnabled = true; // Legacy records remain enabled unless explicitly switched off.
+static char lockSettingsMessage[40] = {};
+static char pinInput[7] = {};
+static uint8_t pinLength = 0;
+static bool pinKeyHeld = false;
+static uint8_t pinWrongAttempts = 0;
+static uint32_t pinRetryUntilMs = 0;
+static bool tripPrefsReady = false;
+static uint32_t tripFuelFactorPpm = DEFAULT_TRIP_FUEL_FACTOR_PPM;
+static uint32_t tripFuelFactorDraftPpm = DEFAULT_TRIP_FUEL_FACTOR_PPM;
+static bool autoFuelCorrectionEnabled = false;
+static uint32_t fuelAutoAppliedCount = 0;
+static bool fuelAutoMarkerReady = false;
+static bool fuelAutoRecoveryPending = false;
+enum class SettingsNotice : uint8_t { None, Saved, StorageError, TripSaveError };
+static SettingsNotice settingsNotice = SettingsNotice::None;
+enum class NumberTarget : uint8_t { None, TyreLife, FuelFactor, PumpLitres };
+static NumberTarget numberTarget = NumberTarget::None;
+static Page numberReturnPage = Page::Settings;
+static uint8_t numberTyreGroup = 0;
+static char numberInput[16] = {};
+static char numberNotice[56] = {};
+static bool numberReplaceOnDigit = false;
+static bool numberKeyHeld = false;
+static fuel_calibration::Proposal fuelProposal = {};
+static bool fuelProposalReady = false;
+enum class RefuelProgress : uint8_t { None, FactorSave, ResetSave };
+static RefuelProgress refuelProgress = RefuelProgress::None;
+static const char *refuelResetSuccess = "TRIP RESET";
+static uint32_t refuelEndRaw = 0;
+static bool refuelRawReady = false;
+static char refuelNotice[64] = {};
+static char refuelFeedback[48] = {};
 static Preferences enginePrefs;
 static bool enginePrefsReady = false;
 struct LegacyTripData { uint32_t version; double km; double liters; };
 struct TripData { uint32_t version; double km; double liters; double defEstimatedLiters; };
 static TripData trip = {2, 0, 0, 0};
 static bool tripDirty = false;
+// Keep the v2 main trip record unchanged so an OTA rollback can still read it.
+struct TripCounter { double km; double liters; };
+struct TripExtras {
+  uint32_t version;
+  TripCounter pointToPoint[2];
+  TripCounter longTerm;
+  char from[2][25];
+  char to[2][25];
+};
+static TripExtras tripExtras = {1};
+static bool tripExtrasDirty = false;
+// Saved separately so older firmware can still read TripExtras and cumtrip.
+struct TripNames { uint32_t version; char name[3][25]; };
+static TripNames tripNames = {1};
+// One NVS value contains every trip total and its matching ECM raw anchors.
+// Saving the totals and anchors together prevents a reboot from counting the
+// same cumulative increment a second time. The two legacy keys are mirrored
+// after this record so v0.14.0 remains usable as a rollback image.
+struct CumulativeAnchors {
+  uint32_t distanceRaw;
+  uint32_t fuelRaw;
+  uint8_t validMask; // Bit 0: FEC1; bit 1: FD09.
+  uint8_t skipDistanceMask; // One bit per trip, set by an independent reset.
+  uint8_t skipFuelMask;
+  uint8_t reserved;
+};
+struct CumulativeTripSnapshot {
+  uint32_t version;
+  uint32_t sequence;
+  TripData main;
+  TripExtras extras;
+  CumulativeAnchors anchors;
+};
+static constexpr uint32_t CUMULATIVE_SNAPSHOT_VERSION = 1;
+static CumulativeAnchors cumulativeAnchors = {};
+static uint32_t cumulativeSaveSequence = 0;
+static bool anchorsDirty = false;
+static bool loadedCumulativeSnapshot = false;
+static bool distanceSeenThisBoot = false;
+static bool fuelSeenThisBoot = false;
+static bool distanceBootCandidate = false;
+static bool fuelBootCandidate = false;
+static bool distanceCandidateRebaseline = false;
+static bool fuelCandidateRebaseline = false;
+static bool distanceCandidateOffline = false;
+static bool fuelCandidateOffline = false;
+static uint32_t distanceCandidateRaw = 0;
+static uint32_t fuelCandidateRaw = 0;
+static uint32_t lastDistanceFrameMs = 0;
+static uint32_t lastFuelCounterFrameMs = 0;
+static uint32_t lastDistanceValidMs = 0;
+static uint32_t lastFuelCounterValidMs = 0;
+static uint32_t lastFuelCounterAcceptedMs = 0;
+static uint32_t lastDistanceChangeMs = 0;
+static uint32_t lastFuelCounterChangeMs = 0;
+static uint32_t lastDistanceRequestMs = 0;
+static uint32_t lastFuelCounterRequestMs = 0;
+static uint32_t distanceRxCount = 0;
+static uint32_t fuelCounterRxCount = 0;
+static uint32_t distanceAcceptedCount = 0;
+static uint32_t fuelCounterAcceptedCount = 0;
+static uint32_t distanceRejectedCount = 0;
+static uint32_t fuelCounterRejectedCount = 0;
+static uint32_t distanceRebaselineCount = 0;
+static uint32_t fuelCounterRebaselineCount = 0;
+static uint32_t distanceRequestCount = 0;
+static uint32_t fuelCounterRequestCount = 0;
 static bool canReady = false;
+static bool canSelectOk = false;
+static int canSelectorInput = -1;
+static uint32_t canSelectorForceCount = 0;
+static uint32_t canSelectorVerifiedCount = 0;
+static uint32_t canSelectorLastForceMs = 0;
+static uint32_t canSelectorLastCheckMs = 0;
+static uint32_t canRxCount = 0;
+static uint32_t canLastRxMs = 0;
+static uint32_t canLastId = 0;
+static WebServer diagnosticServer(80);
+static bool diagnosticServerStarted = false;
+static bool sdSelectOk = false;
+static bool sdMounted = false;
+static bool sdPathsReady = false;
+static uint64_t sdCapacityBytes = 0;
+static uint64_t sdFilesystemBytes = 0;
+static uint64_t sdUsedBytesCached = 0;
+static bool sdRecheckBusy = false;
+static uint32_t lastStorageSampleMs = 0;
 static bool activeRequests = false;
 static twai_state_t canState = TWAI_STATE_STOPPED;
 static uint32_t lastCanStatusMs = 0;
 static uint32_t canRecoveryCount = 0;
+static uint32_t canResetAttempts = 0;
+static uint32_t canResetSuccesses = 0;
+static uint32_t canLastResetMs = 0;
+static bool canLastResetOk = false;
 static bool sourceConflict = false;
 static bool ecmSeen = false;
 static uint32_t firstCanMs = 0;
 static uint32_t lastFuelMs = 0;
+static uint32_t fuelRequestCount = 0;
+static uint32_t fuelRxCount = 0;
 static uint32_t lastSpeedMs = 0;
 static uint32_t lastEcmMs = 0;
 static uint32_t lastFuelRequestMs = 0;
@@ -218,13 +453,19 @@ static uint32_t lastElectricalRxMs = 0;
 static uint32_t intakeConditionsRequestCount = 0;
 static uint32_t intakeConditionsRxCount = 0;
 static uint32_t engineRequestCount = 0;
-static uint32_t lastIntegrationMs = 0;
 static uint32_t lastSaveMs = 0;
 static uint32_t lastTouchPollMs = 0;
 static uint32_t resetHoldMs = 0;
-static uint32_t lastTouchHitMs = 0;
 static uint32_t resetFeedbackMs = 0;
 static bool resetLatched = false;
+static uint8_t selectedTrip = 0; // Main, point-to-point 1/2, ECM Lifespan.
+static bool tripNameEditing = false;
+static bool tripLocationFrom = true;
+static char tripLocationDraft[25] = {};
+static uint8_t tripLocationKeyboardMode = 0;
+static bool tripLocationCaps = false;
+static bool tripLocationKeyHeld = false;
+static bool tripLocationTooLong = false;
 static uint32_t defResetHoldMs = 0;
 static uint32_t lastDefResetTouchMs = 0;
 static uint32_t defResetFeedbackMs = 0;
@@ -241,10 +482,44 @@ static bool wifiShowPassword = false;
 static bool wifiEnteringSsid = false;
 static bool wifiSelectedSecured = true;
 static bool wifiKeyHeld = false;
+enum class KeyFlashKind : uint8_t { None, Pin, Trip, Wifi, Number };
+static KeyFlashKind keyFlashKind = KeyFlashKind::None;
+static uint8_t keyFlashPhase = 0; // 1: bright press, 2: fading outline.
+static int keyFlashX = 0, keyFlashY = 0, keyFlashW = 0, keyFlashH = 0;
+static uint32_t keyFlashStartedMs = 0;
+static bool keyFlashDirty = false;
+static void startKeyFlash(KeyFlashKind kind, int x, int y, int w, int h,
+                          uint32_t now) {
+  keyFlashKind = kind;
+  keyFlashPhase = 1;
+  keyFlashX = x;
+  keyFlashY = y;
+  keyFlashW = w;
+  keyFlashH = h;
+  keyFlashStartedMs = now;
+  keyFlashDirty = false; // The tap already requests its normal page redraw.
+}
+static void advanceKeyFlash(uint32_t now) {
+  if (keyFlashKind == KeyFlashKind::None) return;
+  const uint32_t age = now - keyFlashStartedMs;
+  if (age >= 210 && keyFlashPhase != 0) {
+    keyFlashPhase = 0;
+    keyFlashDirty = true;
+  } else if (age >= 90 && keyFlashPhase == 1) {
+    keyFlashPhase = 2;
+    keyFlashDirty = true;
+  }
+}
+static bool keyFlashMatches(KeyFlashKind kind, int x, int y, int w, int h) {
+  return keyFlashPhase && keyFlashKind == kind &&
+         keyFlashX == x && keyFlashY == y &&
+         keyFlashW == w && keyFlashH == h;
+}
 static char wifiSelectedSsid[33] = {};
 static char wifiPassword[64] = {};
 static char wifiInputError[48] = {};
 static uint32_t lastDrawMs = 0;
+static uint32_t lastTripCardsDrawMs = 0;
 static uint32_t lastFooterDrawMs = 0;
 static uint32_t lastSerialMs = 0;
 static float fuelLph = 0;
@@ -257,6 +532,12 @@ struct AftertreatmentReading { float value; uint32_t lastMs; bool valid; };
 static AftertreatmentReading outletNox = {};
 static AftertreatmentReading defRequested = {};
 static AftertreatmentReading defEstimated = {};
+struct UdaStatusReading {
+  uint8_t raw[4]; // FFC3 payload bytes 5-8, not physical actuator feedback.
+  uint32_t lastMs;
+  bool valid;
+};
+static UdaStatusReading udaStatus = {};
 static uint32_t lastDefEstimateCountMs = 0;
 static uint8_t outletNoxSa = 0xFF;
 
@@ -270,6 +551,14 @@ static const uint16_t MUTED = rgb565(158, 176, 199);
 static const uint16_t CYAN = rgb565(51, 209, 223);
 static const uint16_t GREEN = rgb565(99, 221, 153);
 static const uint16_t AMBER = rgb565(255, 188, 72);
+static const uint16_t TYRE_MATING_EDGE = rgb565(85, 110, 127);
+static const uint16_t TYRE_MATING_METAL = rgb565(158, 178, 191);
+static const uint16_t TYRE_MATING_LIGHT = rgb565(217, 229, 232);
+static const uint16_t TYRE_SLOT_BLACK = rgb565(0, 0, 0);
+static const uint16_t TYRE_CAVITY = rgb565(11, 11, 11);
+static const uint16_t TYRE_RIM_SHADOW = rgb565(38, 38, 38);
+static const uint16_t TYRE_RIM_GREY = rgb565(107, 107, 107);
+static const uint16_t TYRE_RIM_HIGHLIGHT = rgb565(154, 154, 154);
 
 static void fillRect(int x, int y, int w, int h, uint16_t color) {
   if (!pixels) return;
@@ -278,6 +567,21 @@ static void fillRect(int x, int y, int w, int h, uint16_t color) {
   for (int yy = y0; yy < y1; ++yy) {
     uint16_t *row = pixels + yy * W;
     for (int xx = x0; xx < x1; ++xx) row[xx] = color;
+  }
+}
+
+static void fillRoundRect(int x, int y, int w, int h, int radius, uint16_t color) {
+  radius = min(radius, min(w, h) / 2);
+  fillRect(x, y + radius, w, h - 2 * radius, color);
+  for (int row = 0; row < radius; ++row) {
+    const int fromCenter = radius - row - 1;
+    int inset = 0;
+    while (inset < radius &&
+           (radius - inset) * (radius - inset) + fromCenter * fromCenter >
+               radius * radius)
+      ++inset;
+    fillRect(x + inset, y + row, w - 2 * inset, 1, color);
+    fillRect(x + inset, y + h - row - 1, w - 2 * inset, 1, color);
   }
 }
 
@@ -296,6 +600,150 @@ static void drawText(int x, int y, const char *str, int scale, uint16_t color) {
   while (*str) {
     drawChar(x, y, *str++, scale, color);
     x += 6 * scale;
+  }
+}
+
+static constexpr uint8_t TYRE_AXLES = 11;
+static constexpr uint8_t TYRE_COUNT = 42;
+static constexpr int TYRE_ACTION_X = 20;
+static constexpr int TYRE_ACTION_Y = 15;
+static constexpr int TYRE_ACTION_W = 135;
+static constexpr int TYRE_ACTION_H = 70;
+static constexpr int TYRE_ACTION_GAP = 12;
+static constexpr int TYRE_SELECT_X = 620;
+static constexpr int TYRE_SELECT_W = 160;
+static constexpr int TYRE_PERCENT_X = 390;
+static constexpr int TYRE_PERCENT_Y = 15;
+static constexpr int TYRE_PERCENT_W = 88;
+static constexpr int TYRE_PERCENT_H = 34;
+static constexpr const char *TYRE_ACTION_LABELS[5] =
+    {"SELECT", "NEW", "MOVE", "SWAP", "DELETE"};
+static constexpr const char *TYRE_LIFE_GROUP_NAMES[5] =
+    {"STEER", "DRIVE", "TRAILER 1", "DOLLY", "TRAILER 2"};
+static constexpr int TYRE_LIFE_ROW_Y = 113;
+static constexpr int TYRE_LIFE_ROW_STEP = 52;
+static_assert(2 + (TYRE_AXLES - 1) * 4 == TYRE_COUNT, "Tyre map count mismatch");
+static uint8_t tyreLifeGroup(uint8_t axle) {
+  if (axle == 0) return 0;
+  if (axle <= 2) return 1;
+  if (axle <= 5) return 2;
+  if (axle <= 7) return 3;
+  return 4;
+}
+static uint64_t tyreSlotBit(uint8_t slot) {
+  return slot >= 1 && slot <= TYRE_COUNT ? uint64_t{1} << (slot - 1) : 0;
+}
+static uint8_t tyreSelectedCount() {
+  uint8_t count = 0;
+  for (uint8_t slot = 1; slot <= TYRE_COUNT; ++slot)
+    if (tyreSelectionMask & tyreSlotBit(slot)) ++count;
+  return count;
+}
+static uint8_t tyreFirstSelected() {
+  for (uint8_t slot = 1; slot <= TYRE_COUNT; ++slot)
+    if (tyreSelectionMask & tyreSlotBit(slot)) return slot;
+  return 0;
+}
+static constexpr int TYRE_OVERVIEW_PAGE1_X[6] = {100, 250, 317, 480, 555, 630};
+static constexpr int TYRE_OVERVIEW_PAGE2_X[5] = {185, 260, 465, 540, 615};
+static constexpr int TYRE_OVERVIEW_PRIME_SHIFT = 35;
+static constexpr int TYRE_PAGE_NAV_Y = 390;
+static constexpr int TYRE_PAGE_NAV_H = 66;
+static int tyreOverviewCenter(uint8_t axle) {
+  return axle < 6 ? TYRE_OVERVIEW_PAGE1_X[axle] :
+                    TYRE_OVERVIEW_PAGE2_X[axle - 6];
+}
+static bool tyreOverviewVisible(uint8_t axle) {
+  return tyreOverviewPage == (axle >= 6 ? 1 : 0);
+}
+static constexpr int TYRE_ROW_Y[4] = {143, 179, 265, 301};
+static constexpr int TYRE_W = 52;
+static constexpr int TYRE_H = 27;
+static constexpr int TYRE_STEER_W = TYRE_W;
+static constexpr int TYRE_STEER_H = 41; // Super-single tread is 50% wider across the axle.
+static constexpr int TYRE_HIT_W = 64;
+static constexpr int TYRE_HIT_H = 32;
+static constexpr uint8_t TYRE_UNIT_FIRST_AXLE[4] = {0, 3, 6, 8};
+static constexpr uint8_t TYRE_UNIT_LAST_AXLE[4] = {2, 5, 7, 10};
+// The larger unit view uses the former lower instruction strip for tyre space.
+static constexpr int TYRE_UNIT_ROW_Y[4] = {139, 190, 272, 323};
+static constexpr int TYRE_UNIT_PRIME_ROW_Y[4] = {125, 177, 366, 418};
+static constexpr int TYRE_UNIT_PRIME_CENTER_X[3] = {145, 496, 660};
+static constexpr int TYRE_UNIT_W = 112;
+static constexpr int TYRE_UNIT_H = 42;
+static constexpr int TYRE_UNIT_STEER_W = TYRE_UNIT_W;
+static constexpr int TYRE_UNIT_STEER_H = 63;
+
+// The steer super-singles grow inward, keeping their outside edges level with
+// the other outer tyres on the map.
+static int tyreOverviewCardY(uint8_t axle, uint8_t row) {
+  if (axle != 0) return TYRE_ROW_Y[row];
+  return row == 0 ? TYRE_ROW_Y[0] :
+         TYRE_ROW_Y[3] + TYRE_H - TYRE_STEER_H;
+}
+
+static int tyreUnitRowY(uint8_t row) {
+  return selectedTyreUnit == 0 ? TYRE_UNIT_PRIME_ROW_Y[row] :
+                                TYRE_UNIT_ROW_Y[row];
+}
+
+static int tyreUnitCardY(uint8_t axle, uint8_t row) {
+  if (axle != 0) return tyreUnitRowY(row);
+  return row == 0 ? tyreUnitRowY(0) :
+         tyreUnitRowY(3) + TYRE_UNIT_H - TYRE_UNIT_STEER_H;
+}
+
+static const char *tyreUnitName(uint8_t unit) {
+  static constexpr const char *names[] = {
+      "PRIME MOVER", "TRAILER 1", "DOLLY", "TRAILER 2"};
+  return names[unit < 4 ? unit : 0];
+}
+
+static int tyreUnitColumnX(uint8_t column, uint8_t count) {
+  if (selectedTyreUnit == 0 && count == 3)
+    return TYRE_UNIT_PRIME_CENTER_X[column];
+  return count == 2 ? (column == 0 ? 285 : 515) :
+         (column == 0 ? 166 : column == 1 ? 400 : 634);
+}
+
+// Stable internal slot numbers follow the map from front to rear. Visible tyre
+// IDs use the axle number and A-D, from upper right to lower left.
+static uint8_t tyreNumber(uint8_t axle, uint8_t row) {
+  if (axle == 0) return row == 0 ? 1 : row == 3 ? 2 : 0;
+  return static_cast<uint8_t>(3 + (axle - 1) * 4 + row);
+}
+
+static uint8_t tyreAxle(uint8_t number) {
+  return number <= 2 ? 0 : static_cast<uint8_t>(1 + (number - 3) / 4);
+}
+
+static uint8_t tyreRow(uint8_t number) {
+  return number <= 2 ? (number == 1 ? 0 : 3) :
+         static_cast<uint8_t>((number - 3) % 4);
+}
+
+static void formatTyreId(uint8_t number, char *out, size_t capacity) {
+  const uint8_t axle = tyreAxle(number);
+  const char letter = static_cast<char>('A' + tyreRow(number));
+  snprintf(out, capacity, "%u%c", static_cast<unsigned>(axle + 1), letter);
+}
+
+static const char *tyreGroup(uint8_t axle) {
+  if (axle == 0) return "STEER";
+  if (axle <= 2) return "DRIVE";
+  if (axle <= 5) return "TRAILER 1";
+  if (axle <= 7) return "DOLLY";
+  return "TRAILER 2";
+}
+
+static const char *tyrePosition(uint8_t number) {
+  if (number == 1) return "RIGHT SINGLE";
+  if (number == 2) return "LEFT SINGLE";
+  switch (tyreRow(number)) {
+    case 0: return "RIGHT OUTER";
+    case 1: return "RIGHT INNER";
+    case 2: return "LEFT INNER";
+    default: return "LEFT OUTER";
   }
 }
 
@@ -323,14 +771,155 @@ static void drawDimIcon() {
   drawText(718, 49, "z", 1, WHITE);
 }
 
+static void clearPinInput() {
+  volatile char *entry = pinInput;
+  for (size_t i = 0; i < sizeof(pinInput); ++i) entry[i] = 0;
+  pinLength = 0;
+}
+
+static bool pinDigestFor(const uint8_t salt[16], const char digits[7],
+                         uint8_t digest[32]) {
+  uint8_t material[22];
+  memcpy(material, salt, 16);
+  memcpy(material + 16, digits, 6);
+  const bool okay = mbedtls_sha256(material, sizeof(material), digest, 0) == 0;
+  volatile uint8_t *secret = material;
+  for (size_t i = 0; i < sizeof(material); ++i) secret[i] = 0;
+  return okay;
+}
+
+static bool samePinDigest(const uint8_t a[32], const uint8_t b[32]) {
+  uint8_t difference = 0;
+  for (size_t i = 0; i < 32; ++i) difference |= a[i] ^ b[i];
+  return difference == 0;
+}
+
+static void loadPinRecord() {
+  clearPinInput();
+  pinPrefsReady = pinPrefs.begin("dashlock", false);
+  if (!pinPrefsReady) {
+    pinUiState = PinUiState::StorageError;
+    return;
+  }
+  if (!pinPrefs.isKey("record")) {
+    pinUiState = PinUiState::SetupFirst;
+    return;
+  }
+  if (pinPrefs.getBytesLength("record") != sizeof(pinRecord) ||
+      pinPrefs.getBytes("record", &pinRecord, sizeof(pinRecord)) != sizeof(pinRecord) ||
+      pinRecord.version != 1) {
+    pinUiState = PinUiState::StorageError;
+    return;
+  }
+  if (pinPrefs.isKey("enabled")) {
+    if (pinPrefs.getType("enabled") != PT_U8) {
+      pinUiState = PinUiState::StorageError;
+      return;
+    }
+    const uint8_t enabled = pinPrefs.getUChar("enabled", 0xFF);
+    if (enabled > 1) {
+      pinUiState = PinUiState::StorageError;
+      return;
+    }
+    pinLockEnabled = enabled == 1;
+  } else pinLockEnabled = true;
+  pinUiState = pinLockEnabled ? PinUiState::Unlock : PinUiState::Unlocked;
+}
+
+static void drawPinEntry(const char *prompt) {
+  drawText(211, 117, prompt, 2, WHITE);
+  for (uint8_t i = 0; i < 6; ++i)
+    drawText(275 + i * 44, 155, i < pinLength ? "*" : "_", 3,
+             i < pinLength ? CYAN : MUTED);
+  const char *notice = pinNotice == PinNotice::NeedSix ? "ENTER SIX DIGITS" :
+                       pinNotice == PinNotice::Mismatch ? "PINS DID NOT MATCH" :
+                       pinNotice == PinNotice::Wrong ? "INCORRECT PIN" :
+                       pinNotice == PinNotice::Wait ? "WAIT 30 SECONDS" : "";
+  if (*notice) drawText(239, 194, notice, 2, AMBER);
+  static constexpr char keys[4][3] = {{'1','2','3'}, {'4','5','6'},
+                                       {'7','8','9'}, {'<','0','>'}};
+  for (int row = 0; row < 4; ++row) {
+    for (int column = 0; column < 3; ++column) {
+      int x = 240 + column * 108;
+      int y = 224 + row * 52;
+      const uint16_t base = rgb565(39, 57, 82);
+      const bool flashing = keyFlashMatches(KeyFlashKind::Pin, x, y, 96, 43);
+      fillRoundRect(x, y, 96, 43, 5,
+                    flashing && keyFlashPhase == 1 ? CYAN : base);
+      if (flashing && keyFlashPhase == 2) {
+        fillRoundRect(x + 1, y + 1, 94, 41, 4, CYAN);
+        fillRoundRect(x + 3, y + 3, 90, 37, 3, base);
+      }
+      const char *label = keys[row][column] == '<' ? "DEL" :
+                          keys[row][column] == '>' ? "OK" : nullptr;
+      char digit[2] = {keys[row][column], '\0'};
+      drawText(x + (label ? 26 : 40), y + 11, label ? label : digit, 2,
+               flashing && keyFlashPhase == 1 ? BG :
+               keys[row][column] == '>' ? GREEN : WHITE);
+    }
+  }
+}
+
+static void drawPinScreen() {
+  fillRect(0, 0, W, H, BG);
+  drawText(32, 36, "SCREEN LOCK", 3, WHITE);
+  fillRect(620, 15, 160, 70, CYAN);
+  fillRect(623, 18, 154, 64, CARD);
+  drawDimIcon();
+  fillRoundRect(160, 101, 480, 350, 9, CARD);
+  if (pinUiState == PinUiState::StorageError) {
+    drawText(203, 155, "PIN STORAGE ERROR", 3, AMBER);
+    drawText(204, 209, "ACCESS LOCKED", 2, WHITE);
+    drawText(204, 243, "RESTART OR SERVICE DEVICE", 2, MUTED);
+    return;
+  }
+  drawPinEntry(pinUiState == PinUiState::SetupFirst ? "SET A 6-DIGIT PIN" :
+               pinUiState == PinUiState::SetupConfirm ? "CONFIRM YOUR PIN" :
+               "ENTER PIN");
+}
+
+static const char *tripDisplayName(uint8_t index) {
+  if (index < 3 && tripNames.name[index][0]) return tripNames.name[index];
+  switch (index) {
+    case 0: return "TRIP ECONOMY";
+    case 1: return "POINT TO POINT 1";
+    case 2: return "POINT TO POINT 2";
+    default: return "LIFESPAN";
+  }
+}
+
 static const char *pageTitle(Page page) {
   switch (page) {
     case Page::Home: return "ENGINE DASHBOARD";
     case Page::TripEconomy: return "TRIP & ECONOMY";
+    case Page::TripDetail: return tripDisplayName(selectedTrip);
+    case Page::TripLocationKeyboard:
+      return tripNameEditing ? "ENTER TRIP NAME" :
+             tripLocationFrom ? "ENTER FROM LOCATION" : "ENTER TO LOCATION";
     case Page::Engine: return "ENGINE";
     case Page::EnginePicker: return "SELECT PARAMETER";
     case Page::Aftertreatment: return "AFTERTREATMENT";
+    case Page::UdaDetail: return "UDA STATUS";
+    case Page::TyreManagement: return "TYRE MANAGEMENT";
+    case Page::TyreUnit: return tyreUnitName(selectedTyreUnit);
+    case Page::TyreDetail: {
+      static char title[20];
+      char id[5];
+      formatTyreId(selectedTyre, id, sizeof(id));
+      snprintf(title, sizeof(title), "TYRE %s", id);
+      return title;
+    }
+    case Page::TyreConfirm: return "CONFIRM TYRE CHANGE";
     case Page::Update: return "WIRELESS UPDATE";
+    case Page::Storage: return "STORAGE";
+    case Page::Settings: return "SETTINGS";
+    case Page::FuelCorrection: return "FUEL CORRECTION";
+    case Page::RefuelPrompt: return "REFUELLING TRIP RESET";
+    case Page::TyreSettings: return "TYRE LIFE SETTINGS";
+    case Page::ScreenLock: return "SCREEN LOCK";
+    case Page::NumberEntry: return numberTarget == NumberTarget::TyreLife ?
+        "ENTER TYRE LIFE KM" : numberTarget == NumberTarget::FuelFactor ?
+        "ENTER FUEL FACTOR" : "ENTER PUMP LITRES";
     case Page::WifiScan: return "SELECT WI-FI";
     case Page::WifiKeyboard: return wifiEnteringSsid ? "ENTER NETWORK NAME" : "ENTER WI-FI PASSWORD";
     case Page::Diagnostics: return "DIAGNOSTICS";
@@ -341,14 +930,50 @@ static const char *pageTitle(Page page) {
   return "DASHBOARD";
 }
 
+static bool tyreToolbarPage() {
+  return currentPage == Page::TyreManagement || currentPage == Page::TyreUnit ||
+         currentPage == Page::TyreDetail;
+}
+
 static void drawHeader() {
-  drawText(24, 19, pageTitle(currentPage), 3, WHITE);
-  const char *subtitle = currentPage == Page::TripEconomy ?
-                         "LIVE FUEL / DISTANCE / ECONOMY" :
+  const bool selectingTyres = tyreToolbarPage() && tyrePickMode != TyrePickMode::None;
+  if (!selectingTyres) drawText(24, 19, pageTitle(currentPage), 3, WHITE);
+  const char *subtitle = currentPage == Page::Home ?
+                         (homePage == 0 ? "SELECT AN AREA / PAGE 1 OF 2" :
+                          "MORE AREAS / PAGE 2 OF 2") :
+                         currentPage == Page::TripEconomy ?
+                         "TAP A CARD TO VIEW DETAILS" :
+                         currentPage == Page::TripDetail ?
+                         (selectedTrip == 3 ? "ECM TOTALS / ODOMETER / KM PER LITRE" :
+                          "DISTANCE / FUEL / ECONOMY") :
+                         currentPage == Page::TripLocationKeyboard ?
+                         (tripNameEditing ? "TYPE NAME / TAP SAVE" :
+                          "TYPE LOCATION / TAP SAVE") :
                          currentPage == Page::Engine ? "TAP WINDOW TO CHOOSE PARAMETER" :
-                         currentPage == Page::Aftertreatment ? "LIVE NOx AND DEF DOSING" :
+                         currentPage == Page::Aftertreatment ? "LIVE NOx / DEF / UDA STATUS" :
+                         currentPage == Page::UdaDetail ? "UDA REPORTED MODE / CIRCUIT STATUS" :
+                         currentPage == Page::TyreManagement ?
+                         (tyreOverviewPage == 0 ?
+                          "PAGE 1/2 / STEER, DRIVE, TRAILER 1" :
+                          "PAGE 2/2 / DOLLY, TRAILER 2") :
+                         currentPage == Page::TyreUnit ?
+                         "Crayon and Helmet mode" :
+                         currentPage == Page::TyreDetail ?
+                         "INDIVIDUAL TYRE FOLDER" :
+                         currentPage == Page::TyreConfirm ?
+                         "REVIEW AND HOLD TO CONFIRM" :
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
                           currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
+                          currentPage == Page::Storage ? "SD CARD SPACE / FILE CATEGORIES" :
+                          currentPage == Page::Settings ? "CHOOSE A SETTINGS FOLDER" :
+                          currentPage == Page::FuelCorrection ? "ADJUST TRIP FUEL CORRECTION" :
+                          currentPage == Page::RefuelPrompt ? "ENTER PUMP LITRES OR SKIP THIS FILL" :
+                          currentPage == Page::TyreSettings ? "SET TYRE LIFE KM FOR EACH UNIT" :
+                          currentPage == Page::ScreenLock ? "LOCK ON RESTART / PIN SETTINGS" :
+                          currentPage == Page::NumberEntry ?
+                          (numberTarget == NumberTarget::PumpLitres ?
+                           "TYPE PUMP LITRES THEN REVIEW" :
+                           "TYPE A VALUE AND TAP SAVE") :
                           currentPage == Page::WifiScan ? "CHOOSE A NETWORK OR ENTER ITS NAME" :
                           currentPage == Page::WifiKeyboard ? "TYPE ON THE LCD / THEN TAP NEXT OR CONNECT" :
                          currentPage == Page::Diagnostics ?
@@ -359,73 +984,586 @@ static void drawHeader() {
                          currentPage == Page::DiagnosticsClear ? "SELECT A CLEAR ACTION FOR ONE MODULE" :
                          currentPage == Page::DiagnosticsConfirm ? "REVIEW TARGET AND HOLD TO CONFIRM" :
                          "SELECT AN AREA";
-  drawText(24, 57, subtitle, 2, MUTED);
-  if (currentPage != Page::Home) {
+  if (!selectingTyres) drawText(24, 57, subtitle, 2, MUTED);
+  if (currentPage != Page::Home && !selectingTyres) {
     fillRect(490, 15, 118, 70, GREEN);
     fillRect(493, 18, 112, 64, CARD);
     bool back = currentPage == Page::EnginePicker ||
+                currentPage == Page::UdaDetail ||
+                currentPage == Page::FuelCorrection ||
+                currentPage == Page::RefuelPrompt ||
+                currentPage == Page::TyreSettings ||
+                currentPage == Page::ScreenLock ||
+                currentPage == Page::NumberEntry ||
+                currentPage == Page::TyreConfirm ||
+                currentPage == Page::TripDetail ||
+                currentPage == Page::TripLocationKeyboard ||
                 currentPage == Page::WifiScan || currentPage == Page::WifiKeyboard ||
+                currentPage == Page::TyreUnit ||
+                currentPage == Page::TyreDetail ||
                 currentPage == Page::DiagnosticsHistoryDetail ||
                 currentPage == Page::DiagnosticsClear ||
                 currentPage == Page::DiagnosticsConfirm;
     if (back) drawBackIcon();
     else drawHomeIcon();
   }
-  // DIM is part of the shared header, so it appears on every page.
-  fillRect(620, 15, 160, 70, CYAN);
-  fillRect(623, 18, 154, 64, CARD);
-  drawDimIcon();
+  // Tyre selection occupies the former DIM position on tyre maps/folders.
+  if (!tyreToolbarPage()) {
+    fillRect(620, 15, 160, 70, CYAN);
+    fillRect(623, 18, 154, 64, CARD);
+    drawDimIcon();
+  }
   drawText(735, 90, "V", 1, MUTED);
   drawText(741, 90, APP_VERSION, 1, MUTED);
 }
 
-static void drawFolderCard(int x, int y, int width, const char *title, const char *description,
+static constexpr int HOME_TILE_X[2] = {20, 410};
+static constexpr int HOME_TILE_Y[2] = {102, 235};
+static constexpr int HOME_TILE_W = 370;
+static constexpr int HOME_TILE_H = 120;
+static constexpr int HOME_NAV_Y = 360;
+static constexpr int HOME_NAV_H = 34;
+static constexpr int STORAGE_RECHECK_X = 560;
+static constexpr int STORAGE_RECHECK_Y = 339;
+static constexpr int STORAGE_RECHECK_W = 200;
+static constexpr int STORAGE_RECHECK_H = 38;
+
+static void drawFolderCard(int x, int y, const char *title, const char *description,
                            uint16_t accent) {
   fillRect(x + 18, y, 102, 8, accent);
-  fillRect(x, y + 8, width, 74, CARD);
-  drawText(x + 20, y + 19, title, 3, accent);
-  drawText(x + 20, y + 52, description, 2, MUTED);
-  drawText(x + width - 38, y + 42, ">", 3, accent);
+  fillRect(x, y + 8, HOME_TILE_W, HOME_TILE_H - 8, CARD);
+  drawText(x + 20, y + 25, title, 3, accent);
+  drawText(x + 20, y + 76, description, 2, MUTED);
+  drawText(x + HOME_TILE_W - 38, y + 58, ">", 3, accent);
 }
 
 static void drawHomeStatic() {
-  drawFolderCard(20, 102, 370, "TRIP & ECONOMY", "FUEL / DIST / KM/L", CYAN);
-  drawFolderCard(410, 102, 370, "ENGINE", "LIVE ENGINE DATA", GREEN);
-  drawFolderCard(20, 194, 370, "AFTERTREATMENT", "DEF / NOx DATA", AMBER);
-  drawFolderCard(410, 194, 370, "DIAGNOSTICS", "FAULTS / SERVICE", WHITE);
-  drawFolderCard(20, 286, 760, "UPDATE", "WI-FI FIRMWARE", CYAN);
+  if (homePage == 0) {
+    drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[0], "TRIP & ECONOMY", "FUEL / DIST / KM/L", CYAN);
+    drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[0], "ENGINE", "LIVE ENGINE DATA", GREEN);
+    drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1], "AFTERTREATMENT", "DEF / NOx DATA", AMBER);
+    drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1], "DIAGNOSTICS", "FAULTS / SERVICE", WHITE);
+  } else {
+    drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[0], "UPDATE", "WI-FI FIRMWARE", CYAN);
+    drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[0], "TYRE MANAGEMENT", "TYRE LIFE / POSITIONS", GREEN);
+    drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1], "STORAGE", "SD / FILES / LOGS", AMBER);
+    drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1], "SETTINGS", "FUEL / TYRE OPTIONS", WHITE);
+  }
+  fillRect(20, HOME_NAV_Y, 160, HOME_NAV_H, homePage == 0 ? CARD : CYAN);
+  fillRect(620, HOME_NAV_Y, 160, HOME_NAV_H, homePage == 1 ? CARD : CYAN);
+  drawText(36, HOME_NAV_Y + 8, "< PREV", 2, homePage == 0 ? MUTED : BG);
+  drawText(655, HOME_NAV_Y + 8, "NEXT >", 2, homePage == 1 ? MUTED : BG);
+  drawText(340, HOME_NAV_Y + 8, homePage == 0 ? "PAGE 1 / 2" : "PAGE 2 / 2", 2, WHITE);
+}
+
+static void formatTripFuelFactor(uint32_t ppm, char *out, size_t size) {
+  snprintf(out, size, "%lu.%05lu",
+           static_cast<unsigned long>(ppm / 1000000),
+           static_cast<unsigned long>((ppm % 1000000) / 10));
+}
+
+static void drawSettingsButton(int x, int y, int w, int h,
+                               const char *label, uint16_t accent) {
+  fillRect(x, y, w, h, accent);
+  fillRect(x + 3, y + 3, w - 6, h - 6, BG);
+  drawText(x + (w - static_cast<int>(strlen(label)) * 12) / 2,
+           y + (h - 14) / 2, label, 2, accent);
+}
+
+static void drawSettingsHubStatic() {
+  drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[0],
+                 "FUEL CORRECTION", "TRIP FUEL FACTOR", CYAN);
+  drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[0],
+                 "TYRE MANAGEMENT", "LIFE LIMITS", GREEN);
+  drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1],
+                 "SCREEN LOCK", "ON / OFF + PIN", AMBER);
+}
+
+static void drawScreenLockStatic() {
+  fillRoundRect(160, 101, 480, 350, 9, CARD);
+  if (lockSettingsFlow == LockSettingsFlow::None) {
+    drawText(211, 137, pinLockEnabled ? "SCREEN LOCK ON" : "SCREEN LOCK OFF", 3,
+             pinLockEnabled ? GREEN : AMBER);
+    drawText(211, 193, pinLockEnabled ? "PIN NEEDED AFTER RESTART" :
+             "NO PIN NEEDED AFTER RESTART", 2, WHITE);
+    drawSettingsButton(211, 268, 378, 65,
+                       pinLockEnabled ? "TURN OFF" : "TURN ON", CYAN);
+    if (lockSettingsMessage[0])
+      drawText(211, 360, lockSettingsMessage, 1,
+               strstr(lockSettingsMessage, "FAILED") ? AMBER : GREEN);
+    return;
+  }
+  drawPinEntry(lockSettingsFlow == LockSettingsFlow::VerifyDisable ?
+               "ENTER CURRENT PIN" :
+               lockSettingsFlow == LockSettingsFlow::SetupFirst ?
+               "SET A NEW 6-DIGIT PIN" : "CONFIRM NEW PIN");
+}
+
+static void drawTyreSettingsStatic() {
+  fillRect(20, 108, 760, 270, CARD);
+  if (!tyre_state::ready()) {
+    drawText(42, 142, "TYRE STORAGE UNAVAILABLE", 2, AMBER);
+    drawText(42, 176, "NO TYRE DATA CAN BE CHANGED", 2, MUTED);
+    return;
+  }
+  for (uint8_t group = 0; group < tyre_state::kGroups; ++group) {
+    const int y = TYRE_LIFE_ROW_Y + group * TYRE_LIFE_ROW_STEP;
+    fillRect(30, y, 740, 47, rgb565(31, 45, 66));
+    drawText(42, y + 14, TYRE_LIFE_GROUP_NAMES[group], 2, WHITE);
+    char value[20];
+    snprintf(value, sizeof(value), "%lu KM",
+             static_cast<unsigned long>(tyre_state::lifeKm(group)));
+    drawText(267, y + 14, value, 2, CYAN);
+    drawText(619, y + 14, "EDIT >", 2, GREEN);
+  }
+  drawText(24, 403, "TAP A UNIT TO ENTER ITS LIFE LIMIT", 2, MUTED);
+  if (tyreSettingsNotice[0])
+    drawText(24, 441, tyreSettingsNotice, 2,
+             tyreSettingsSaveOk ? GREEN : AMBER);
+}
+
+static void drawFuelCorrectionStatic() {
+  fillRect(20, 108, 760, 270, CARD);
+  char active[16];
+  formatTripFuelFactor(tripFuelFactorPpm, active, sizeof(active));
+  drawText(42, 128, "ACTIVE TRIP FUEL FACTOR", 2, MUTED);
+  drawText(42, 159, active, 4, WHITE);
+  const char *status = fuelAutoRecoveryPending ? "AUTO FACTOR PENDING" :
+      settingsNotice == SettingsNotice::Saved ? "SAVED" :
+      settingsNotice == SettingsNotice::StorageError ? "SAVE FAILED" :
+      settingsNotice == SettingsNotice::TripSaveError ? "TRIP SAVE FAILED" :
+      "RANGE 0.90000-1.20000";
+  drawText(448, 177, status, 1,
+           fuelAutoRecoveryPending ||
+           settingsNotice == SettingsNotice::StorageError ||
+           settingsNotice == SettingsNotice::TripSaveError ? AMBER : MUTED);
+  drawSettingsButton(42, 223, 340, 65, "ENTER FACTOR", CYAN);
+  drawSettingsButton(410, 223, 348, 65,
+                     autoFuelCorrectionEnabled ? "AUTO CORRECTION ON" :
+                     "AUTO CORRECTION OFF", autoFuelCorrectionEnabled ? GREEN : MUTED);
+  drawText(42, 315, "FACTOR APPLIES TO ALL TRIP FUEL TOTALS", 2, MUTED);
+  drawText(42, 342, "AUTO PROMPTS WHEN REFUELLING TRIP RESETS", 1, MUTED);
+}
+
+static bool freshCalibrationFuel(uint32_t now) {
+  return (cumulativeAnchors.validMask & 2) && fuelSeenThisBoot &&
+         !fuelBootCandidate && lastFuelCounterAcceptedMs &&
+         now - lastFuelCounterAcceptedMs <= CUMULATIVE_FRESH_MS;
+}
+
+static const char *fuelCalibrationResultText(fuel_calibration::Result result) {
+  using fuel_calibration::Result;
+  switch (result) {
+    case Result::Ok: return "SAVED";
+    case Result::StorageUnavailable: return "CALIBRATION STORAGE UNAVAILABLE";
+    case Result::Corrupt: return "CALIBRATION RECORD DAMAGED";
+    case Result::SaveFailed: return "CALIBRATION SAVE FAILED";
+    case Result::InvalidRaw: return "ECM TOTAL INVALID";
+    case Result::InvalidActual: return "ENTER 100-2500 LITRES";
+    case Result::NoInterval: return "START AT A FULL REFILL FIRST";
+    case Result::NoNewFuel: return "NO NEW ECM FUEL SINCE LAST FILL";
+    case Result::CounterRolledBack: return "ECM TOTAL RESET - START AGAIN";
+    case Result::RawAmountOutOfRange: return "ECM FUEL OUTSIDE 100-2500 L";
+    case Result::FactorOutOfRange: return "FACTOR OUTSIDE 0.90000-1.20000";
+    case Result::HistoryFull: return "REFILL HISTORY FULL";
+    case Result::StaleProposal: return "PROPOSAL CHANGED - REENTER FILL";
+  }
+  return "CALIBRATION ERROR";
+}
+
+static void drawRefuelPromptStatic() {
+  fillRect(20, 108, 760, 270, CARD);
+  char line[64];
+  char factor[16];
+  formatTripFuelFactor(tripFuelFactorPpm, factor, sizeof(factor));
+  snprintf(line, sizeof(line), "CURRENT FACTOR %s", factor);
+  drawText(42, 123, line, 2, WHITE);
+  if (refuelProgress != RefuelProgress::None) {
+    drawText(42, 159, refuelProgress == RefuelProgress::FactorSave ?
+             "REFILL SAVED / FACTOR PENDING" : "REFILL SAVED / TRIP RESET PENDING",
+             2, AMBER);
+    drawText(42, 190, "RETRY THE SAVE TO FINISH THIS REFILL", 2, MUTED);
+    drawSettingsButton(42, 264, 340, 55,
+                       refuelProgress == RefuelProgress::FactorSave ?
+                       "RETRY FACTOR" : "RETRY RESET", CYAN);
+  } else if (!refuelRawReady) {
+    drawText(42, 159, "NO FRESH ECM FUEL TOTAL", 2, AMBER);
+    drawText(42, 190, "RESET WITHOUT A NEW AUTO SAMPLE?", 2, MUTED);
+    drawSettingsButton(42, 264, 340, 55, "RESET WITHOUT AUTO", AMBER);
+    drawSettingsButton(410, 264, 348, 55, "CANCEL RESET", MUTED);
+    drawSettingsButton(42, 327, 340, 43, "RETRY ECM", CYAN);
+  } else if (fuelProposalReady) {
+    snprintf(line, sizeof(line), "ECM %.3f L    PUMP %.3f L",
+             fuelProposal.rawMl / 1000.0, fuelProposal.actualMl / 1000.0);
+    drawText(42, 157, line, 2, CYAN);
+    formatTripFuelFactor(fuelProposal.suggestedPpm, factor, sizeof(factor));
+    snprintf(line, sizeof(line), "PROPOSED FACTOR %s", factor);
+    drawText(42, 189, line, 2, GREEN);
+    drawSettingsButton(42, 264, 340, 55, "APPLY & RESET", GREEN);
+    drawSettingsButton(410, 264, 348, 55, "EDIT LITRES", CYAN);
+    drawSettingsButton(42, 327, 340, 43, "SKIP & RESET", AMBER);
+    drawSettingsButton(410, 327, 348, 43, "CANCEL RESET", MUTED);
+  } else {
+    const fuel_calibration::Snapshot record = fuel_calibration::snapshot();
+    const double rawLitres = refuelEndRaw >= record.baselineRaw ?
+        (refuelEndRaw - record.baselineRaw) / 1000.0 : 0.0;
+    snprintf(line, sizeof(line), "ECM USED SINCE LAST FULL FILL %.3f L", rawLitres);
+    drawText(42, 157, line, 2, CYAN);
+    drawText(42, 189, "PUMP LITRES CAN BE ENTERED OR SKIPPED", 2, MUTED);
+    drawSettingsButton(42, 264, 340, 55, "ENTER PUMP LITRES", CYAN);
+    drawSettingsButton(410, 264, 348, 55, "SKIP & RESET", AMBER);
+    drawSettingsButton(410, 327, 348, 43, "CANCEL RESET", MUTED);
+  }
+  if (refuelNotice[0]) drawText(42, 231, refuelNotice, 1, AMBER);
+  else drawText(42, 231, "SAME-LEVEL FULL REFILLS ONLY", 1, MUTED);
+}
+
+static void drawNumberKey(int x, int y, int w, int h,
+                          const char *label, uint16_t base) {
+  const bool flashing = keyFlashMatches(KeyFlashKind::Number, x, y, w, h);
+  fillRoundRect(x, y, w, h, 5,
+                flashing && keyFlashPhase == 1 ? WHITE : base);
+  if (flashing && keyFlashPhase == 2) {
+    fillRoundRect(x + 1, y + 1, w - 2, h - 2, 4, WHITE);
+    fillRoundRect(x + 3, y + 3, w - 6, h - 6, 3, base);
+  }
+  drawText(x + (w - static_cast<int>(strlen(label)) * 12) / 2,
+           y + (h - 14) / 2, label, 2,
+           flashing && keyFlashPhase == 1 ? BG : WHITE);
+}
+
+static void drawNumberEntryStatic() {
+  fillRect(20, 110, 760, 268, CARD);
+  const char *range = numberTarget == NumberTarget::TyreLife ?
+      "10-1,000,000 KM" : numberTarget == NumberTarget::FuelFactor ?
+      "0.90000-1.20000 / FIVE DECIMALS" :
+      "100.000-2500.000 L / FULL REFILL ONLY";
+  drawText(42, 122, range, 2, CYAN);
+  fillRoundRect(42, 150, 716, 43, 5, rgb565(39, 57, 82));
+  drawText(54, 159, numberInput[0] ? numberInput : "_", 3, WHITE);
+  if (numberNotice[0]) drawText(42, 196, numberNotice, 1, AMBER);
+  else drawText(42, 196, numberReplaceOnDigit ?
+                "FIRST DIGIT REPLACES CURRENT VALUE" :
+                "DEL TO EDIT / CLEAR TO START AGAIN", 1, MUTED);
+  static constexpr char digits[4][3] = {{'1','2','3'}, {'4','5','6'},
+                                         {'7','8','9'}, {'.','0','<'}};
+  for (uint8_t row = 0; row < 4; ++row) {
+    for (uint8_t column = 0; column < 3; ++column) {
+      const int x = 42 + column * 154;
+      const int y = 211 + row * 40;
+      const char key = digits[row][column];
+      const char *label = key == '<' ? "DEL" : nullptr;
+      char single[2] = {key, '\0'};
+      drawNumberKey(x, y, 140, 36, label ? label : single,
+                    key == '.' && numberTarget == NumberTarget::TyreLife ?
+                    MUTED : rgb565(48, 70, 97));
+    }
+  }
+  drawNumberKey(516, 211, 242, 45, "CLEAR", AMBER);
+  drawNumberKey(516, 266, 242, 45, "CANCEL", MUTED);
+  drawNumberKey(516, 321, 242, 48,
+                numberTarget == NumberTarget::PumpLitres ? "REVIEW" : "SAVE", GREEN);
+}
+
+static void drawStorageStatic() {
+  fillRect(20, 108, 760, 270, CARD);
+  drawText(40, 122, "SD CARD", 2, MUTED);
+  drawText(40, 150, sdMounted ? "MOUNTED" : "NO CARD", 3,
+           sdMounted ? GREEN : AMBER);
+
+  char line[48];
+  if (sdMounted) {
+    const uint64_t total = sdFilesystemBytes ? sdFilesystemBytes : sdCapacityBytes;
+    const uint64_t freeBytes = total > sdUsedBytesCached ?
+                               total - sdUsedBytesCached : 0;
+    snprintf(line, sizeof(line), "TOTAL %.1f GB", total / 1000000000.0);
+    drawText(40, 199, line, 2, WHITE);
+    snprintf(line, sizeof(line), "FREE %.1f GB", freeBytes / 1000000000.0);
+    drawText(410, 199, line, 2, WHITE);
+    drawText(40, 237, sdRecheckBusy ? "WRITER BUSY - TRY AGAIN" :
+             (sdPathsReady ? "FOLDERS PRESENT" : "FOLDER SETUP INCOMPLETE"),
+             2, sdPathsReady && !sdRecheckBusy ? GREEN : AMBER);
+  } else {
+    drawText(40, 199, "INSERT FAT32 / MBR CARD", 2, WHITE);
+    drawText(40, 237, sdSelectOk ? "TAP RECHECK AFTER INSERTING" :
+             "SD INTERFACE UNAVAILABLE", 2, AMBER);
+  }
+
+  static const char *const names[4] = {"LOGS", "IMAGES", "VIDEOS", "SYNC"};
+  static const char *const paths[4] = {"/logs", "/images", "/videos", "/sync"};
+  for (int i = 0; i < 4; ++i) {
+    const int x = 40 + i * 180;
+    fillRect(x, 275, 160, 54, BG);
+    drawText(x + 12, 285, names[i], 2, sdMounted ? CYAN : MUTED);
+    drawText(x + 12, 312, paths[i], 1, MUTED);
+  }
+  const storage_log::Stats logStats = storage_log::stats();
+  snprintf(line, sizeof(line), "SPACE AT LAST CHECK / LOG %s / DROPPED %lu",
+           logStats.running ? "ON" : "OFF",
+           static_cast<unsigned long>(logStats.dropped));
+  drawText(40, 352, line, 1, MUTED);
+  fillRect(STORAGE_RECHECK_X, STORAGE_RECHECK_Y,
+           STORAGE_RECHECK_W, STORAGE_RECHECK_H, CYAN);
+  drawText(STORAGE_RECHECK_X + 57, STORAGE_RECHECK_Y + 10,
+           "RECHECK", 2, BG);
 }
 
 static void drawTripStatic() {
-  const int xs[3] = {20, 280, 540};
-  for (int x : xs) {
-    fillRect(x, 101, 240, 128, CARD);
-    fillRect(x, 237, 240, 134, CARD);
+  const uint16_t accents[4] = {CYAN, GREEN, AMBER, WHITE};
+  for (uint8_t i = 0; i < 4; ++i) {
+    const int x = i % 2 ? 410 : 20;
+    const int y = i < 2 ? 101 : 237;
+    fillRect(x + 16, y, 88, 7, accents[i]);
+    fillRect(x, y + 7, 370, 125, CARD);
+    drawText(x + 18, y + 18, tripDisplayName(i), 2, accents[i]);
+    drawText(x + 338, y + 18, ">", 2, accents[i]);
+    drawText(x + 18, y + 50, i == 3 ? "ODOMETER" : "DISTANCE", 1, MUTED);
+    drawText(x + 200, y + 50, i == 3 ? "TOTAL FUEL" : "FUEL", 1, MUTED);
   }
-  drawText(36, 112, "FUEL RATE", 2, CYAN);
-  drawText(296, 112, "INSTANT", 2, GREEN);
-  drawText(556, 112, "TRIP ECONOMY", 2, AMBER);
-  drawText(36, 199, "L/H", 2, MUTED);
-  drawText(296, 199, "KM/L", 2, MUTED);
-  drawText(556, 199, "KM/L", 2, MUTED);
-  drawText(36, 248, "DRIVER COMMAND", 2, CYAN);
-  drawText(296, 248, "ACTUAL TORQUE", 2, GREEN);
-  drawText(556, 248, "TRIP RESET", 2, AMBER);
-  drawText(36, 338, "%", 2, MUTED);
-  drawText(296, 338, "%", 2, MUTED);
-  drawText(556, 280, "FUEL + DISTANCE", 2, MUTED);
+}
+
+static void tripValues(uint8_t index, double &km, double &liters) {
+  if (index == 0) {
+    km = trip.km;
+    liters = trip.liters;
+    return;
+  }
+  if (index > 2) { km = 0; liters = 0; return; }
+  const TripCounter &counter = tripExtras.pointToPoint[index - 1];
+  km = counter.km;
+  liters = counter.liters;
+}
+
+static bool lifespanDistanceFresh(uint32_t now) {
+  return (cumulativeAnchors.validMask & 1) && lastDistanceValidMs &&
+         now - lastDistanceValidMs <= LIFESPAN_DISPLAY_FRESH_MS &&
+         !distanceBootCandidate;
+}
+
+static bool lifespanFuelFresh(uint32_t now) {
+  return (cumulativeAnchors.validMask & 2) && lastFuelCounterValidMs &&
+         now - lastFuelCounterValidMs <= LIFESPAN_DISPLAY_FRESH_MS &&
+         !fuelBootCandidate;
+}
+
+static void drawTripDetailStatic() {
+  static const char *tripLabels[3] = {"DISTANCE", "FUEL USED", "ECONOMY"};
+  static const char *lifespanLabels[3] = {"ODOMETER", "TOTAL FUEL", "TOTAL KM/L"};
+  const char *const *labels = selectedTrip == 3 ? lifespanLabels : tripLabels;
+  const int xs[3] = {20, 280, 540};
+  for (uint8_t i = 0; i < 3; ++i) {
+    fillRect(xs[i], 110, 240, 105, CARD);
+    drawText(xs[i] + 16, 122, labels[i], 2, i == 0 ? CYAN : i == 1 ? GREEN : AMBER);
+  }
+  if (selectedTrip < 3) {
+    fillRect(20, 222, 760, 42, CARD);
+    drawText(36, 228, "NAME", 1, CYAN);
+    drawText(754, 236, ">", 2, CYAN);
+    if (selectedTrip == 1 || selectedTrip == 2) {
+      fillRect(20, 270, 370, 47, CARD);
+      fillRect(410, 270, 370, 47, CARD);
+      drawText(36, 273, "FROM", 1, CYAN);
+      drawText(426, 273, "TO", 1, GREEN);
+      drawText(364, 291, ">", 2, CYAN);
+      drawText(754, 291, ">", 2, GREEN);
+    } else {
+      fillRect(20, 270, 760, 47, CARD);
+      drawText(36, 286, "THIS TRIP FEEDS THE FOOTER TRIP + FUEL", 2, MUTED);
+    }
+  } else {
+    drawText(36, 257, "LIFETIME READINGS FROM ENGINE MODULE", 2, MUTED);
+  }
+}
+
+static void drawWifiButton(int x, int y, int w, int h, const char *label,
+                           uint16_t color);
+static const char *wifiKeyRow(uint8_t mode, uint8_t row);
+
+static void drawTripLocationKeyboardLive() {
+  fillRect(20, 110, 760, 265, CARD);
+  drawText(42, 120, tripNameEditing ? "TRIP NAME" :
+           tripLocationFrom ? "FROM LOCATION" : "TO LOCATION", 2, CYAN);
+  drawText(42, 143, tripLocationTooLong ? "MAXIMUM 24 CHARACTERS" :
+           tripNameEditing ? "CLEAR TO USE THE DEFAULT NAME" :
+           "ENTER A PLACE OR LEAVE BLANK", 1, tripLocationTooLong ? AMBER : MUTED);
+  fillRect(42, 160, 716, 43, rgb565(39, 57, 82));
+  drawText(53, 172, tripLocationDraft, 2, WHITE);
+  for (uint8_t row = 0; row < 3; ++row) {
+    const char *keys = wifiKeyRow(tripLocationKeyboardMode, row);
+    int x0 = row == 0 ? 42 : row == 1 ? 78 : 114;
+    for (size_t index = 0; keys[index]; ++index) {
+      int x = x0 + static_cast<int>(index) * 72;
+      char label[2] = {keys[index], 0};
+      if (tripLocationKeyboardMode == 0 && tripLocationCaps)
+        label[0] = static_cast<char>(toupper(static_cast<unsigned char>(label[0])));
+      drawWifiButton(x, 211 + row * 42, 68, 38, label, rgb565(67, 81, 106));
+    }
+  }
+  drawWifiButton(42, 295, 68, 38, tripLocationCaps ? "CAP" : "SHIFT", GREEN);
+  drawWifiButton(618, 295, 68, 38, "DEL", AMBER);
+  drawWifiButton(690, 295, 68, 38, "CLEAR", CYAN);
+  drawWifiButton(42, 338, 125, 38, "ABC", tripLocationKeyboardMode == 0 ? GREEN : MUTED);
+  drawWifiButton(174, 338, 125, 38, "123", tripLocationKeyboardMode == 1 ? GREEN : MUTED);
+  drawWifiButton(306, 338, 125, 38, "SYMS", tripLocationKeyboardMode == 2 ? GREEN : MUTED);
+  drawWifiButton(438, 338, 144, 38, "SPACE", rgb565(67, 81, 106));
+  drawWifiButton(590, 338, 168, 38, "SAVE", CYAN);
+}
+
+struct UdaFieldSpec {
+  const char *name;
+  uint8_t rawByte, shift;
+  const char *values[4];
+  const char *issues[4];
+};
+
+// FFC3 bit positions and meanings are documented in J1939_PROTOCOL.md from
+// the CM2250 status receive path and ECFG. These are reported circuit/status
+// fields, not a measurement of the air solenoid's physical ON/OFF state.
+static const UdaFieldSpec UDA_FIELDS[] = {
+    {"SOLENOID CIRCUIT", 0, 4,
+     {"NO PROBLEM", "SHORTED HIGH", "SHORTED LOW", "OPEN CIRCUIT"},
+     {nullptr, "SOL SHORT HIGH", "SOL SHORT LOW", "SOL OPEN"}},
+    {"RETURN LINE", 0, 6,
+     {"NO PROBLEM", "BLOCKED", "ERROR", "NOT AVAILABLE"},
+     {nullptr, "RETURN BLOCKED", "RETURN ERROR", nullptr}},
+    {"HEATER CIRCUIT", 1, 6,
+     {"NO PROBLEM", "CIRCUIT FAILURE", "ERROR", "NOT AVAILABLE"},
+     {nullptr, "HEATER FAIL", "HEATER ERROR", nullptr}},
+    {"AIR FLOW", 2, 0,
+     {"NORMAL", "LOW FLOW", "ERROR", "NOT AVAILABLE"},
+     {nullptr, "AIR FLOW LOW", "AIR FLOW ERROR", nullptr}},
+    {"MOTOR", 2, 2,
+     {"NO PROBLEM", "MOTOR FAILURE", "ERROR", "NOT AVAILABLE"},
+     {nullptr, "MOTOR FAIL", "MOTOR ERROR", nullptr}},
+    {"CONTROLLER", 2, 4,
+     {"NO PROBLEM", "INTERNAL PROBLEM", "ERROR", "NOT AVAILABLE"},
+     {nullptr, "ECU INTERNAL", "ECU ERROR", nullptr}},
+    {"PURGE REQUEST", 2, 6,
+     {"NOT REQUESTED", "REQUESTED", "ERROR", "NOT AVAILABLE"},
+     {nullptr, nullptr, "PURGE REQ ERROR", nullptr}},
+    {"PUMP / HEATER", 3, 0,
+     {"NO DOSE / HEATER OFF", "NO DOSE / HEATER ON",
+      "DOSING / HEATER OFF", "DOSING / HEATER ON"},
+     {nullptr, nullptr, nullptr, nullptr}},
+    {"INCOMPLETE PURGE", 3, 2,
+     {"COMPLETE", "INCOMPLETE", "NOT DETERMINED", "NOT AVAILABLE"},
+     {nullptr, "PURGE INCOMPLETE", nullptr, nullptr}},
+};
+static constexpr uint8_t UDA_FIELD_COUNT =
+    sizeof(UDA_FIELDS) / sizeof(UDA_FIELDS[0]);
+
+static bool udaFrameFresh(uint32_t now) {
+  return udaStatus.lastMs && now - udaStatus.lastMs <= DOSE_FRESH_MS;
+}
+
+static bool udaStatusFresh(uint32_t now) {
+  return udaFrameFresh(now) && udaStatus.valid;
+}
+
+static uint8_t udaMode() { return udaStatus.raw[0] & 0x0F; }
+
+static const char *udaModeLabel(uint8_t mode) {
+  switch (mode) {
+    case 0: return "INITIALIZING";
+    case 1: return "STANDBY";
+    case 2: return "PRIME";
+    case 3: return "DOSE"; // A mode report, not proof of actual flow.
+    case 4: return "PURGE";
+    case 5: return "DIAGNOSTIC OVERRIDE";
+    case 15: return "UNAVAILABLE";
+    default: return "UNDEFINED MODE";
+  }
+}
+
+static uint8_t udaFieldValue(uint8_t index) {
+  const UdaFieldSpec &field = UDA_FIELDS[index];
+  return (udaStatus.raw[field.rawByte] >> field.shift) & 0x03;
+}
+
+static void formatUdaFaultSummary(uint32_t now, char *out, size_t size) {
+  if (!udaFrameFresh(now)) {
+    snprintf(out, size, "%s", udaStatus.lastMs ? "UDA DATA STALE" : "WAITING FOR UDA");
+    return;
+  }
+  if (!udaStatus.valid) {
+    snprintf(out, size, "STATUS UNKNOWN");
+    return;
+  }
+  const char *firstIssue = nullptr;
+  uint8_t issueCount = 0;
+  const bool modeKnown = udaMode() <= 5;
+  bool meaningful = modeKnown;
+  bool partial = !modeKnown;
+  for (uint8_t i = 0; i < UDA_FIELD_COUNT; ++i) {
+    const uint8_t value = udaFieldValue(i);
+    if ((i != 0 && i != 7 && value == 3) ||
+        (i == 8 && value == 2)) partial = true;
+    if ((i == 0 && value != 0) ||
+        (i != 0 && i != 7 && value < 3 && !(i == 8 && value == 2)))
+      meaningful = true;
+    const char *issue = UDA_FIELDS[i].issues[value];
+    if (issue) {
+      if (!firstIssue) firstIssue = issue;
+      ++issueCount;
+    }
+  }
+  if (issueCount > 1)
+    snprintf(out, size, "FAULT %s +%u", firstIssue, issueCount - 1);
+  else if (issueCount)
+    snprintf(out, size, "FAULT %s", firstIssue);
+  else
+    snprintf(out, size, "%s", !meaningful ? "STATUS UNKNOWN" :
+             partial ? "STATUS PARTIAL" : "NO REPORTED FAULT");
+}
+
+static void formatUdaDm1(uint32_t now, char *out, size_t size) {
+  for (uint8_t i = 0; i < diagNodeCount; ++i) {
+    if (diagNodes[i].sa != UDA_SA) continue;
+    const DiagBucket &bucket =
+        diagNodes[i].buckets[static_cast<uint8_t>(DiagView::Active)];
+    if (!bucket.known || !bucket.lastMs || now - bucket.lastMs > 5000) break;
+    if (!bucket.count) {
+      snprintf(out, size, "NO ACTIVE DTC");
+      return;
+    }
+    const DiagDtc &dtc = bucket.codes[0];
+    snprintf(out, size, "SPN %lu FMI %u%s", static_cast<unsigned long>(dtc.spn),
+             dtc.fmi, bucket.count > 1 ? " +MORE" : "");
+    return;
+  }
+  snprintf(out, size, "NO RECENT DM1");
 }
 
 static void drawAftertreatmentStatic() {
-  const int xs[3] = {20, 280, 540};
-  for (int x : xs) fillRect(x, 103, 240, 268, CARD);
+  const int xs[2] = {20, 410};
+  const int ys[2] = {103, 243};
+  for (int y : ys)
+    for (int x : xs) fillRect(x, y, 370, 132, CARD);
   drawText(38, 127, "NOx", 2, AMBER);
-  drawText(298, 127, "DEF REQUESTED", 2, CYAN);
-  drawText(558, 127, "UDA ESTIMATED", 2, GREEN);
-  drawText(38, 272, "PPM", 3, MUTED);
-  drawText(298, 272, "ML/MIN", 3, MUTED);
-  drawText(558, 272, "ML/MIN", 3, MUTED);
-  drawText(20, 373, "UDA RATE IS AN ESTIMATE, NOT MEASURED FLOW", 2, MUTED);
+  drawText(428, 127, "DEF REQUESTED", 2, CYAN);
+  drawText(38, 254, "UDA ESTIMATED", 2, GREEN);
+  drawText(428, 254, "UDA STATUS", 2, WHITE);
+  drawText(38, 191, "PPM", 2, MUTED);
+  drawText(428, 191, "ML/MIN", 2, MUTED);
+  drawText(38, 313, "ML/MIN", 2, MUTED);
+  drawText(428, 309, "MODE ONLY / NOT MEASURED FLOW", 1, MUTED);
+  drawText(428, 359, "TAP FOR ALL STATUS", 1, MUTED);
+  drawText(20, 379, "UDA RATE IS AN ESTIMATE, NOT MEASURED FLOW", 1, MUTED);
+}
+
+static void drawUdaDetailStatic() {
+  fillRect(20, 103, 760, 48, CARD);
+  fillRect(20, 159, 370, 204, CARD);
+  fillRect(410, 159, 370, 204, CARD);
+  fillRect(20, 369, 760, 19, CARD);
+  drawText(36, 114, "MODE", 2, MUTED);
+  drawText(515, 114, "FFC3 / SA 3D", 2, MUTED);
+  drawText(36, 137, "UDA MODE REPORT DOES NOT CONFIRM ACTUAL FLOW", 1, MUTED);
+  for (uint8_t row = 0; row < 5; ++row)
+    drawText(36, 170 + row * 38, UDA_FIELDS[row].name, 1, MUTED);
+  for (uint8_t row = 0; row < 4; ++row)
+    drawText(428, 170 + row * 38, UDA_FIELDS[row + 5].name, 1, MUTED);
+  drawText(428, 322, "UDA ACTIVE DM1", 1, MUTED);
 }
 
 static WindowRect engineWindowRect(uint8_t index) {
@@ -462,15 +1600,27 @@ static void drawEngineStatic() {
 }
 
 static void drawEnginePickerStatic() {
-  for (uint8_t index = 0; index < ENGINE_PARAM_COUNT; ++index) {
-    uint8_t param = index + 1;
-    int x = 20 + (index % 3) * 260;
-    int y = 104 + (index / 3) * 66;
-    fillRect(x, y, 240, 58, CARD);
-    fillRect(x, y, 5, 58, index % 2 ? GREEN : CYAN);
-    drawText(x + 16, y + 9, PARAMS[param].label, 2, WHITE);
-    drawText(x + 16, y + 36, PARAMS[param].unit, 2, MUTED);
+  for (uint8_t slot = 0; slot < ENGINE_PICKER_PAGE_SIZE; ++slot) {
+    const uint8_t param = enginePickerPage * ENGINE_PICKER_PAGE_SIZE + slot + 1;
+    if (param > ENGINE_PARAM_COUNT) break;
+    const int x = 20 + (slot % 3) * 260;
+    const int y = 104 + (slot / 3) * 56;
+    fillRect(x, y, 240, 52, CARD);
+    fillRect(x, y, 5, 52, slot % 2 ? GREEN : CYAN);
+    drawText(x + 16, y + 6, PARAMS[param].label, 2, WHITE);
+    drawText(x + 16, y + 30, PARAMS[param].unit, 2, MUTED);
   }
+  fillRect(20, 336, 160, 42, enginePickerPage ? CYAN : CARD);
+  drawText(48, 345, "< PREV", 2, enginePickerPage ? BG : MUTED);
+  fillRect(620, 336, 160, 42,
+           enginePickerPage + 1 < ENGINE_PICKER_PAGE_COUNT ? CYAN : CARD);
+  drawText(643, 345, "NEXT >", 2,
+           enginePickerPage + 1 < ENGINE_PICKER_PAGE_COUNT ? BG : MUTED);
+  char pageLabel[20];
+  snprintf(pageLabel, sizeof(pageLabel), "PAGE %u / %u",
+           static_cast<unsigned>(enginePickerPage + 1),
+           static_cast<unsigned>(ENGINE_PICKER_PAGE_COUNT));
+  drawText(327, 345, pageLabel, 2, WHITE);
 }
 
 static uint8_t diagViewIndex(DiagView view) { return static_cast<uint8_t>(view); }
@@ -765,10 +1915,637 @@ static void drawClearConfirmStatic() {
   }
 }
 
-static void drawEmptyFolderStatic() {
-  fillRect(20, 110, 760, 260, CARD);
-  drawText(48, 165, pageTitle(currentPage), 3, WHITE);
-  drawText(48, 236, "NO GAUGES IN THIS FOLDER YET", 2, MUTED);
+// Each wheel gets a stable, differently positioned opening. The same axle and
+// pair inputs give the same arrangement in the overview and enlarged unit map.
+static int tyreSlotStep(uint8_t axle, uint8_t pair, uint8_t wheel) {
+  uint32_t seed = (static_cast<uint32_t>(axle) + 1) * 0x9e3779b1u ^
+                  (static_cast<uint32_t>(pair) + 1) * 0x85ebca77u ^
+                  (static_cast<uint32_t>(wheel) + 1) * 0xc2b2ae3du;
+  seed ^= seed >> 16;
+  seed *= 0x7feb352du;
+  seed ^= seed >> 15;
+  seed *= 0x846ca68bu;
+  seed ^= seed >> 16;
+  return static_cast<int>(seed % 15u) - 7;
+}
+
+// The metal mating area between a dual pair keeps the owner's inward end
+// notches. A black seam and filled half-round slots show the join and wheel
+// openings without changing the tyre touch regions.
+static void drawTyreMating(int centerX, int top, int width, int height,
+                           uint8_t axle, uint8_t pair,
+                           uint8_t tipGapPercent) {
+  const int left = centerX - width / 2;
+  const int half = (height - 1) / 2;
+  const int originalNotch = height * 7 / 10;
+  const int originalHalfGap = width / 2 - originalNotch;
+  const int halfGap = (originalHalfGap * tipGapPercent + 50) / 100;
+  const int maxNotch = width / 2 - halfGap;
+  for (int row = 0; row < height; ++row) {
+    const int fromEdge = row < height - 1 - row ? row : height - 1 - row;
+    const int notch = (fromEdge * maxNotch + half / 2) / half;
+    const int x = left + notch;
+    const int span = width - 2 * notch;
+    fillRect(x, top + row, span, 1,
+             row == 0 || row == height - 1 ? TYRE_MATING_LIGHT : TYRE_MATING_EDGE);
+    if (row > 0 && row < height - 1)
+      fillRect(x + 1, top + row, span - 2, 1, TYRE_MATING_METAL);
+  }
+  fillRect(centerX - width * 22 / 100, top + height / 2 - 1,
+           width * 44 / 100, 2, TYRE_MATING_LIGHT);
+  const int seamY = top + height / 2;
+  const int seamHalf = width / 2 - maxNotch;
+  fillRect(centerX - seamHalf + 1, seamY,
+           width - 2 * maxNotch - 2, 1, TYRE_SLOT_BLACK);
+  const int arcRadiusX = width < 50 ? 3 : 6;
+  const int arcRadiusY = height < 12 ? 2 : 3;
+  const int maxSlotOffset = seamHalf - arcRadiusX - 2;
+  const int upperStep = tyreSlotStep(axle, pair, 0);
+  int lowerStep = tyreSlotStep(axle, pair, 1);
+  // Two rims can rotate independently; keep their openings distinct even if
+  // the hashed positions happen to coincide.
+  for (int attempt = 0; attempt < 15 && abs(upperStep - lowerStep) < 5; ++attempt)
+    lowerStep = (lowerStep + 11) % 15 - 7;
+  const int upperSlotX = centerX + upperStep * maxSlotOffset / 7;
+  const int lowerSlotX = centerX + lowerStep * maxSlotOffset / 7;
+  for (int dx = -arcRadiusX; dx <= arcRadiusX; ++dx) {
+    const float ratio = static_cast<float>(dx) / arcRadiusX;
+    const int rise = static_cast<int>(lroundf(
+        arcRadiusY * sqrtf(1.0f - ratio * ratio)));
+    fillRect(upperSlotX + dx, seamY - rise, 1, rise + 1,
+             TYRE_SLOT_BLACK);
+    fillRect(lowerSlotX + dx, seamY, 1, rise + 1,
+             TYRE_SLOT_BLACK);
+  }
+}
+
+static bool tyreDistanceTrusted() {
+  if (!tyre_state::ready()) return false;
+  bool hasTyres = false;
+  for (uint8_t slot = 1; slot <= TYRE_COUNT; ++slot)
+    if (tyre_state::active(slot)) { hasTyres = true; break; }
+  // Existing tyre records require the same validated trip snapshot that owns
+  // the monotonic FEC1 distance total. Never display 0 km from a lost total.
+  if (hasTyres && !loadedCumulativeSnapshot) return false;
+  return tyre_state::distanceContinuity(tripExtras.longTerm.km);
+}
+
+static bool tyreLifeExpired(uint8_t slot) {
+  if (!tyre_state::active(slot) || !tyreDistanceTrusted()) return false;
+  const uint32_t limit = tyre_state::lifeKm(tyreLifeGroup(tyreAxle(slot)));
+  return limit > 0 && tyre_state::travelledKm(slot, tripExtras.longTerm.km) >= limit;
+}
+
+static int tyreInteriorInset(int row, int height, int radius) {
+  if (row >= radius && row < height - radius) return 0;
+  const int fromCenter = row < radius ? radius - row - 1 :
+                         row - (height - radius);
+  int inset = 0;
+  while (inset < radius &&
+         (radius - inset) * (radius - inset) + fromCenter * fromCenter >
+             radius * radius)
+    ++inset;
+  return inset;
+}
+
+static uint8_t tyrePulseLevel(uint32_t now) {
+  const uint8_t step = (now / 150) % 12;
+  return step <= 6 ? step : 12 - step;
+}
+
+static int tyreRemainingPercent(uint8_t slot) {
+  const double limit = tyre_state::lifeKm(tyreLifeGroup(tyreAxle(slot)));
+  const double used = tyre_state::travelledKm(slot, tripExtras.longTerm.km);
+  if (limit <= 0 || used >= limit) return 0;
+  return max(1, min(100, static_cast<int>(ceil(100.0 * (1.0 - used / limit)))));
+}
+
+static void drawTyreLifeWindow(int x, int y, int w, int h, int radius,
+                               uint8_t slot) {
+  const bool expired = tyreLifeExpired(slot);
+  const uint8_t pulse = tyrePulseLevel(millis());
+  const uint16_t pulseOuter = rgb565(140 + 19 * pulse, 48 + 20 * pulse, 0);
+  const uint16_t pulseInner = rgb565(85 + 16 * pulse, 31 + 13 * pulse, 0);
+  if (tyreSelectionMask & tyreSlotBit(slot))
+    fillRoundRect(x - 2, y - 2, w + 4, h + 4, radius + 2, WHITE);
+  if (expired)
+    fillRoundRect(x - 1, y - 1, w + 2, h + 2, radius + 1, pulseInner);
+  const bool trusted = tyreDistanceTrusted();
+  const bool untrusted = tyre_state::active(slot) && !trusted;
+  // A dark rim, grey sidewall and top highlight define the rubber at the
+  // 52x27 overview size without relying on each unit's accent colour.
+  fillRoundRect(x, y, w, h, radius,
+                expired ? pulseOuter : TYRE_RIM_SHADOW);
+  fillRoundRect(x + 1, y + 1, w - 2, h - 2, radius - 1,
+                expired ? pulseInner : TYRE_RIM_GREY);
+  const int ix = x + 2, iy = y + 2, iw = w - 4, ih = h - 4, ir = radius - 2;
+  // A neutral near-black cavity keeps the tyre free of the map's blue tint.
+  fillRoundRect(ix, iy, iw, ih, ir, TYRE_CAVITY);
+  fillRect(x + radius, y, w - radius * 2, 1,
+           expired ? pulseOuter : TYRE_RIM_HIGHLIGHT);
+  fillRect(x + radius, y + h - 1, w - radius * 2, 1,
+           expired ? pulseOuter : TYRE_RIM_SHADOW);
+  // Unknown distance must never look like a fresh or spent tyre. A dashed
+  // sidewall and question mark stand apart from the white life-limit slashes.
+  if (untrusted) {
+    const int right = x + w - radius - 2;
+    for (int dashX = x + radius + 2; dashX < right; dashX += 8) {
+      const int dashWidth = min(4, right - dashX);
+      fillRect(dashX, y + 1, dashWidth, 1, WHITE);
+      fillRect(dashX, y + h - 2, dashWidth, 1, WHITE);
+    }
+    const int markScale = w < 60 ? 1 : w < 130 ? 2 : 3;
+    drawText(x + (w - 5 * markScale) / 2,
+             y + (h - 7 * markScale) / 2, "?", markScale, WHITE);
+    return;
+  }
+  const bool occupied = tyre_state::active(slot);
+  // Registered tyres retain a constant graphite tread. Life is shown only
+  // through the optional percentage and the orange pulse at the limit.
+  if (occupied) {
+    for (int row = 0; row < ih; ++row) {
+      const int inset = tyreInteriorInset(row, ih, ir);
+      const int left = ix + inset;
+      const int right = ix + iw - inset;
+      if (right > left) {
+        const int shade = 85 - 36 * row / max(1, ih - 1);
+        fillRect(left, iy + row, right - left, 1,
+                 rgb565(shade, shade, shade));
+      }
+    }
+  }
+  // Three zigzag tread tracks run along the tyre's fore-aft (screen X) axis.
+  // Draw after the graphite so the pattern remains visible at every age.
+  const int amplitude = max(2, min(6, ih / 12));
+  const int period = iw < 60 ? 10 : iw < 130 ? 16 : 22;
+  const int halfPeriod = period / 2;
+  const int stroke = iw < 60 ? 1 : 2;
+  for (int lane = 0; lane < 3; ++lane) {
+    const int centreRow = ih * (lane + 1) / 4;
+    for (int col = 2; col < iw - 2; ++col) {
+      const int phase = (col + slot * 3 + lane * (period / 3)) % period;
+      const int triangle = abs(phase - halfPeriod);
+      const int zig = (2 * amplitude * triangle + halfPeriod / 2) /
+                      halfPeriod - amplitude;
+      for (int thick = 0; thick < stroke; ++thick) {
+        const int row = centreRow + zig + thick;
+        if (row < 2 || row >= ih - 2) continue;
+        const int inset = tyreInteriorInset(row, ih, ir);
+        if (col < inset + 2 || col >= iw - inset - 2) continue;
+        fillRect(ix + col, iy + row, 1, 1,
+                 occupied ? TYRE_SLOT_BLACK : WHITE);
+      }
+    }
+  }
+  if (tyreShowPercent && occupied) {
+    char percent[8];
+    snprintf(percent, sizeof(percent), "%d%%", tyreRemainingPercent(slot));
+    const int scale = w < 60 ? 2 : w < 130 ? 3 : 4;
+    const int textX = x + (w - static_cast<int>(strlen(percent)) * 6 * scale) / 2;
+    const int textY = y + (h - 7 * scale) / 2 - (w >= 60 && w < 130 ? 4 : 0);
+    drawText(textX + 1, textY + 1, percent, scale, TYRE_SLOT_BLACK);
+    drawText(textX, textY, percent, scale, WHITE);
+    drawText(textX + 1, textY, percent, scale, WHITE);
+  }
+}
+
+static void drawPhoto(int x, int y, int width, int height,
+                      const uint16_t *rgb, const uint8_t *alphas) {
+  if (!pixels) return;
+  for (int row = 0; row < height; ++row) {
+    const int py = y + row;
+    if (py < 0 || py >= H) continue;
+    for (int col = 0; col < width; ++col) {
+      const int px = x + col;
+      if (px < 0 || px >= W) continue;
+      const int index = row * width + col;
+      const uint8_t alpha = pgm_read_byte(&alphas[index]);
+      if (!alpha) continue;
+      const uint16_t photo = pgm_read_word(&rgb[index]);
+      uint16_t &background = pixels[py * W + px];
+      if (alpha == 255) {
+        background = photo;
+        continue;
+      }
+      const uint32_t inverse = 255 - alpha;
+      const uint32_t red = (((photo >> 11) & 31) * alpha +
+                            ((background >> 11) & 31) * inverse + 127) / 255;
+      const uint32_t green = (((photo >> 5) & 63) * alpha +
+                              ((background >> 5) & 63) * inverse + 127) / 255;
+      const uint32_t blue = ((photo & 31) * alpha +
+                             (background & 31) * inverse + 127) / 255;
+      background = static_cast<uint16_t>((red << 11) | (green << 5) | blue);
+    }
+  }
+}
+
+static void drawScaledPhoto(int x, int y, int width, int height,
+                            int sourceWidth, int sourceHeight,
+                            const uint16_t *rgb, const uint8_t *alphas) {
+  if (!pixels || width < 2 || height < 2 || sourceWidth < 2 || sourceHeight < 2)
+    return;
+  for (int row = 0; row < height; ++row) {
+    const int py = y + row;
+    if (py < 0 || py >= H) continue;
+    const int sourceY = row * (sourceHeight - 1) / (height - 1);
+    for (int col = 0; col < width; ++col) {
+      const int px = x + col;
+      if (px < 0 || px >= W) continue;
+      const int sourceX = col * (sourceWidth - 1) / (width - 1);
+      const int index = sourceY * sourceWidth + sourceX;
+      const uint8_t alpha = pgm_read_byte(&alphas[index]);
+      if (!alpha) continue;
+      const uint16_t photo = pgm_read_word(&rgb[index]);
+      uint16_t &background = pixels[py * W + px];
+      if (alpha == 255) {
+        background = photo;
+        continue;
+      }
+      const uint32_t inverse = 255 - alpha;
+      const uint32_t red = (((photo >> 11) & 31) * alpha +
+                            ((background >> 11) & 31) * inverse + 127) / 255;
+      const uint32_t green = (((photo >> 5) & 63) * alpha +
+                              ((background >> 5) & 63) * inverse + 127) / 255;
+      const uint32_t blue = ((photo & 31) * alpha +
+                             (background & 31) * inverse + 127) / 255;
+      background = static_cast<uint16_t>((red << 11) | (green << 5) | blue);
+    }
+  }
+}
+
+static void drawTyreOverviewNav() {
+  const uint16_t prevEdge = tyreOverviewPage == 0 ? MUTED : CYAN;
+  const uint16_t nextEdge = tyreOverviewPage == 1 ? MUTED : CYAN;
+  fillRect(20, TYRE_PAGE_NAV_Y, 140, TYRE_PAGE_NAV_H, prevEdge);
+  fillRect(23, TYRE_PAGE_NAV_Y + 3, 134, TYRE_PAGE_NAV_H - 6, CARD);
+  fillRect(640, TYRE_PAGE_NAV_Y, 140, TYRE_PAGE_NAV_H, nextEdge);
+  fillRect(643, TYRE_PAGE_NAV_Y + 3, 134, TYRE_PAGE_NAV_H - 6, CARD);
+  drawText(66, TYRE_PAGE_NAV_Y + 25, "PREV", 2,
+           tyreOverviewPage == 0 ? MUTED : WHITE);
+  drawText(686, TYRE_PAGE_NAV_Y + 25, "NEXT", 2,
+           tyreOverviewPage == 1 ? MUTED : WHITE);
+  drawText(352, TYRE_PAGE_NAV_Y + 22,
+           tyreOverviewPage == 0 ? "PAGE 1/2" : "PAGE 2/2", 2, WHITE);
+}
+
+static void drawTyreStatic() {
+  const uint16_t inset = rgb565(17, 29, 47);
+  fillRect(20, 110, 760, 263, CARD);
+  fillRect(25, 114, 750, 251, inset);
+
+  // Bird's-eye order: steer 1, drive 2, trailer 1 3, dolly 2, trailer 2 3.
+  struct GroupBand { const char *name; uint8_t first; uint8_t last; uint16_t color; };
+  const GroupBand bands[] = {
+      {"STEER", 0, 0, CYAN}, {"DRIVE", 1, 2, GREEN},
+      {"TRAILER 1", 3, 5, AMBER}, {"DOLLY", 6, 7, CYAN},
+      {"TRAILER 2", 8, 10, GREEN}};
+  for (const GroupBand &band : bands) {
+    if (!tyreOverviewVisible(band.first)) continue;
+    const int x = band.first == 0 ? tyreOverviewCenter(0) - TYRE_STEER_W / 2 :
+                  tyreOverviewCenter(band.first) - 26;
+    const int width = band.first == 0 ? TYRE_STEER_W :
+                      tyreOverviewCenter(band.last) -
+                      tyreOverviewCenter(band.first) + 52;
+    fillRect(x, 116, width, 3, band.color);
+    fillRect(x, 119, width, 18, CARD);
+    const int labelWidth = static_cast<int>(strlen(band.name)) * 6;
+    drawText(x + (width - labelWidth) / 2, 125, band.name, 1, band.color);
+  }
+
+  // Unit names and touch targets remain; the photo-backed layout has no
+  // coloured chassis rectangles behind the suspension assemblies.
+  struct UnitBody { uint8_t first; uint8_t last; const char *name; };
+  const UnitBody bodies[] = {
+      {0, 2, "PRIME MOVER"}, {3, 5, "TRAILER 1"},
+      {6, 7, "DOLLY"}, {8, 10, "TRAILER 2"}};
+  const int bodyTop = TYRE_ROW_Y[1] + TYRE_H;
+  const int bodyHeight = TYRE_ROW_Y[2] - bodyTop;
+  // The overhead AAT cutouts end beneath the inner tyre cards. Their red axle
+  // centres remain aligned with the existing tyre and axle touch columns.
+  static constexpr int trailerAxleTop = TYRE_ROW_Y[1] + TYRE_H - 1;
+  static_assert(trailerAxleTop + HENDRICKSON_OVERVIEW_H ==
+                    TYRE_ROW_Y[2] + 1 &&
+                HENDRICKSON_OVERVIEW_AXLE_X > 0 &&
+                HENDRICKSON_OVERVIEW_AXLE_X < HENDRICKSON_OVERVIEW_W,
+                "Overview AAT axle must meet both inner tyre cards");
+  for (uint8_t axle = 0; axle < TYRE_AXLES; ++axle) {
+    if (!tyreOverviewVisible(axle) || axle <= 2) continue;
+    const int center = tyreOverviewCenter(axle);
+    drawPhoto(center - HENDRICKSON_OVERVIEW_AXLE_X, trailerAxleTop,
+              HENDRICKSON_OVERVIEW_W, HENDRICKSON_OVERVIEW_H,
+              HENDRICKSON_OVERVIEW_RGB565, HENDRICKSON_OVERVIEW_ALPHA);
+  }
+  if (tyreOverviewPage == 0) {
+    // The unit folder's X15/Eaton composite is scaled onto the overview.
+    // Its output shaft meets the front drive differential between the tyres.
+    static_assert(184 >= TYRE_ROW_Y[0] + TYRE_STEER_H &&
+                  184 + STEER_AXLE_OVERVIEW_H <=
+                      TYRE_ROW_Y[3] + TYRE_H - TYRE_STEER_H &&
+                  35 + TYRE_OVERVIEW_PRIME_SHIFT +
+                      STEER_AXLE_OVERVIEW_W / 2 == TYRE_OVERVIEW_PAGE1_X[0] &&
+                  35 + TYRE_OVERVIEW_PRIME_SHIFT +
+                      STEER_AXLE_OVERVIEW_W <=
+                      TYRE_OVERVIEW_PAGE1_X[1] - TYRE_W / 2,
+                  "Relocated steer axle photo must meet the steer tyres");
+    drawPhoto(35 + TYRE_OVERVIEW_PRIME_SHIFT, 184,
+              STEER_AXLE_OVERVIEW_W, STEER_AXLE_OVERVIEW_H,
+              STEER_AXLE_OVERVIEW_RGB565, STEER_AXLE_OVERVIEW_ALPHA);
+    static_assert(199 >= TYRE_ROW_Y[0] + TYRE_STEER_H &&
+                  199 + 72 <=
+                      TYRE_ROW_Y[3] + TYRE_H - TYRE_STEER_H &&
+                  80 + 115 <=
+                      TYRE_OVERVIEW_PAGE1_X[1] - TYRE_W / 2,
+                  "Overview engine and gearbox must clear drive tyres");
+    static_assert(190 <= 80 + 115 &&
+                  190 + 35 >= TYRE_OVERVIEW_PAGE1_X[1] - 31,
+                  "Overview shaft must join gearbox and front differential");
+    drawScaledPhoto(190, 231, 35, 8,
+                    UNIT_FRONT_SHAFT_W, UNIT_FRONT_SHAFT_H,
+                    UNIT_FRONT_SHAFT_RGB565, UNIT_FRONT_SHAFT_ALPHA);
+    drawScaledPhoto(80, 199, 115, 72,
+                    UNIT_POWERTRAIN_W, UNIT_POWERTRAIN_H,
+                    UNIT_POWERTRAIN_RGB565, UNIT_POWERTRAIN_ALPHA);
+    static_assert(206 >= TYRE_ROW_Y[1] + TYRE_H &&
+                  206 + DRIVE_DIFF_H <= TYRE_ROW_Y[2],
+                  "Drive differential photo must clear the tyre cards");
+    drawPhoto(tyreOverviewCenter(1) - 31, 206, DRIVE_DIFF_W, DRIVE_DIFF_H,
+              DRIVE_DIFF_RGB565, DRIVE_DIFF_ALPHA);
+  }
+  for (const UnitBody &unit : bodies) {
+    if (!tyreOverviewVisible(unit.first)) continue;
+    if (unit.first == 0) continue; // Prime mover has no body label.
+    const int middle = (tyreOverviewCenter(unit.first) +
+                        tyreOverviewCenter(unit.last)) / 2;
+    drawText(middle - static_cast<int>(strlen(unit.name)) * 3,
+             bodyTop + bodyHeight / 2 - 4, unit.name, 1, WHITE);
+  }
+  drawText(19, 157, "R", 1, MUTED);
+  drawText(19, 282, "L", 1, MUTED);
+
+  for (uint8_t axle = 0; axle < TYRE_AXLES; ++axle) {
+    if (!tyreOverviewVisible(axle)) continue;
+    for (uint8_t row = 0; row < 4; ++row) {
+      const uint8_t number = tyreNumber(axle, row);
+      if (!number) continue; // Steer has one tyre per side.
+      const int width = axle == 0 ? TYRE_STEER_W : TYRE_W;
+      const int height = axle == 0 ? TYRE_STEER_H : TYRE_H;
+      const int x = tyreOverviewCenter(axle) - width / 2;
+      const int y = tyreOverviewCardY(axle, row);
+      drawTyreLifeWindow(x, y, width, height, 7, number);
+    }
+    if (axle != 0) {
+      drawTyreMating(tyreOverviewCenter(axle),
+                     TYRE_ROW_Y[0] + TYRE_H - 1, 37,
+                     TYRE_ROW_Y[1] - (TYRE_ROW_Y[0] + TYRE_H) + 2,
+                     axle, 0, 70);
+      drawTyreMating(tyreOverviewCenter(axle),
+                     TYRE_ROW_Y[2] + TYRE_H - 1, 37,
+                     TYRE_ROW_Y[3] - (TYRE_ROW_Y[2] + TYRE_H) + 2,
+                     axle, 1, 70);
+    }
+  }
+
+  drawTyreOverviewNav();
+}
+
+static void drawTyreUnitStatic() {
+  const uint8_t first = TYRE_UNIT_FIRST_AXLE[selectedTyreUnit];
+  const uint8_t last = TYRE_UNIT_LAST_AXLE[selectedTyreUnit];
+  const uint8_t count = last - first + 1;
+  const bool primeMover = selectedTyreUnit == 0;
+  const uint16_t inset = rgb565(17, 29, 47);
+  fillRect(20, 110, 760, primeMover ? 357 : 263, CARD);
+  fillRect(25, 114, 750, primeMover ? 349 : 251, inset);
+  drawText(42, 122, "RIGHT", 1, MUTED);
+  drawText(42, primeMover ? 390 : 272, "LEFT", 1, MUTED);
+  const int firstCenter = tyreUnitColumnX(0, count);
+  const int lastCenter = tyreUnitColumnX(count - 1, count);
+  const int bodyTop = tyreUnitRowY(1) + TYRE_UNIT_H;
+  const int bodyHeight = tyreUnitRowY(2) - bodyTop;
+  if (primeMover) {
+    // The cropped photographic axle meets the fixed steer tyres behind the engine.
+    static_assert(188 >= TYRE_UNIT_PRIME_ROW_Y[0] + TYRE_UNIT_STEER_H &&
+                  188 + STEER_AXLE_UNIT_H <=
+                      TYRE_UNIT_PRIME_ROW_Y[3] + TYRE_UNIT_H - TYRE_UNIT_STEER_H &&
+                  89 + STEER_AXLE_UNIT_W / 2 == TYRE_UNIT_PRIME_CENTER_X[0],
+                  "Unit steer axle photo must meet both steer tyres");
+    drawPhoto(89, 188, STEER_AXLE_UNIT_W, STEER_AXLE_UNIT_H,
+              STEER_AXLE_UNIT_RGB565, STEER_AXLE_UNIT_ALPHA);
+    static_assert(202 >= TYRE_UNIT_PRIME_ROW_Y[0] + TYRE_UNIT_STEER_H &&
+                  202 + UNIT_POWERTRAIN_H <=
+                      TYRE_UNIT_PRIME_ROW_Y[3] + TYRE_UNIT_H - TYRE_UNIT_STEER_H,
+                  "Unit powertrain photo must clear the steer tyre cards");
+    static_assert(219 >= TYRE_UNIT_PRIME_ROW_Y[1] + TYRE_UNIT_H &&
+                  219 + UNIT_DIFF_V2_H <= TYRE_UNIT_PRIME_ROW_Y[2],
+                  "Unit differential photo must clear the inner tyre cards");
+    static_assert(326 < 47 + UNIT_POWERTRAIN_W &&
+                  326 + UNIT_FRONT_SHAFT_W >= 420,
+                  "Unit shaft must bridge the gearbox and front differential");
+    drawPhoto(326, 278, UNIT_FRONT_SHAFT_W, UNIT_FRONT_SHAFT_H,
+              UNIT_FRONT_SHAFT_RGB565, UNIT_FRONT_SHAFT_ALPHA);
+    drawPhoto(47, 202, UNIT_POWERTRAIN_W, UNIT_POWERTRAIN_H,
+              UNIT_POWERTRAIN_RGB565, UNIT_POWERTRAIN_ALPHA);
+    drawPhoto(420, 219, UNIT_DIFF_V2_W, UNIT_DIFF_V2_H,
+              UNIT_DIFF_V2_RGB565, UNIT_DIFF_V2_ALPHA);
+  }
+  for (uint8_t column = 0; column < count; ++column) {
+    const uint8_t axle = first + column;
+    const int center = tyreUnitColumnX(column, count);
+    if (!primeMover) {
+      char axleLabel[8];
+      snprintf(axleLabel, sizeof(axleLabel), "AX %u", static_cast<unsigned>(axle + 1));
+      drawText(center - static_cast<int>(strlen(axleLabel)) * 6,
+               120, axleLabel, 2, MUTED);
+    }
+    if (!primeMover) {
+      static_assert(TYRE_UNIT_ROW_Y[1] + TYRE_UNIT_H - 1 +
+                        HENDRICKSON_UNIT_H == TYRE_UNIT_ROW_Y[2] + 1 &&
+                    HENDRICKSON_UNIT_AXLE_X > 0 &&
+                    HENDRICKSON_UNIT_AXLE_X < HENDRICKSON_UNIT_W,
+                    "Unit AAT axle must meet both inner tyre cards");
+      drawPhoto(center - HENDRICKSON_UNIT_AXLE_X, bodyTop - 1,
+                HENDRICKSON_UNIT_W, HENDRICKSON_UNIT_H,
+                HENDRICKSON_UNIT_RGB565, HENDRICKSON_UNIT_ALPHA);
+    }
+    for (uint8_t row = 0; row < 4; ++row) {
+      const uint8_t number = tyreNumber(axle, row);
+      if (!number) continue;
+      const int width = axle == 0 ? TYRE_UNIT_STEER_W : TYRE_UNIT_W;
+      const int height = axle == 0 ? TYRE_UNIT_STEER_H : TYRE_UNIT_H;
+      const int x = center - width / 2;
+      const int y = tyreUnitCardY(axle, row);
+      drawTyreLifeWindow(x, y, width, height, 8, number);
+      const char *position = axle == 0 ? "SINGLE" :
+                             (row == 0 || row == 3 ? "OUTER" : "INNER");
+      drawText(center - static_cast<int>(strlen(position)) * 3,
+               y + (axle == 0 ? 41 : 30), position, 1, WHITE);
+    }
+    if (axle != 0) {
+      drawTyreMating(center,
+                     tyreUnitRowY(0) + TYRE_UNIT_H - 2, 70,
+                     tyreUnitRowY(1) -
+                     (tyreUnitRowY(0) + TYRE_UNIT_H) + 4,
+                     axle, 0, 100);
+      drawTyreMating(center,
+                     tyreUnitRowY(2) + TYRE_UNIT_H - 2, 70,
+                     tyreUnitRowY(3) -
+                     (tyreUnitRowY(2) + TYRE_UNIT_H) + 4,
+                     axle, 1, 100);
+    }
+  }
+  const char *name = tyreUnitName(selectedTyreUnit);
+  if (selectedTyreUnit != 0)
+    drawText((count == 3 ? (firstCenter + tyreUnitColumnX(1, count)) / 2 :
+              (firstCenter + lastCenter) / 2) -
+             static_cast<int>(strlen(name)) * 3,
+             bodyTop + bodyHeight / 2 - 4, name, 1, WHITE);
+}
+
+static void drawTyreDetailStatic() {
+  const uint8_t axle = tyreAxle(selectedTyre);
+  const uint16_t inset = rgb565(17, 29, 47);
+  char label[48];
+  fillRect(20, 110, 760, 263, CARD);
+  drawTyreLifeWindow(42, 130, 138, 122, 12, selectedTyre);
+  drawText(80, 218, "TYRE", 2, WHITE);
+  drawText(210, 132, "INDIVIDUAL TYRE FOLDER", 2, MUTED);
+  snprintf(label, sizeof(label), "AXLE %u / %s",
+           static_cast<unsigned>(axle + 1), tyreGroup(axle));
+  drawText(210, 169, label, 2, WHITE);
+  drawText(210, 207, tyrePosition(selectedTyre), 3, WHITE);
+  drawText(210, 239, !tyreDistanceTrusted() ? "DISTANCE DATA UNAVAILABLE" :
+           lastDistanceValidMs && millis() - lastDistanceValidMs <= CUMULATIVE_FRESH_MS &&
+           !distanceBootCandidate ? "DISTANCE LIVE" : "DISTANCE LAST KNOWN",
+           1, tyreDistanceTrusted() ? MUTED : AMBER);
+  fillRoundRect(42, 274, 716, 78, 7, inset);
+  if (!tyre_state::ready()) {
+    drawText(62, 289, "TYRE STORAGE UNAVAILABLE", 2, AMBER);
+    drawText(62, 328, "NO DATA CAN BE CHANGED", 1, MUTED);
+  } else if (!tyreDistanceTrusted()) {
+    drawText(62, 289, "DISTANCE DATA UNAVAILABLE", 2, AMBER);
+    drawText(62, 328, "TYRE RECORDS PRESERVED; SERVICE NEEDED", 1, MUTED);
+  } else if (tyre_state::active(selectedTyre)) {
+    const double travelled = tyre_state::travelledKm(selectedTyre,
+                                                     tripExtras.longTerm.km);
+    const uint32_t limit = tyre_state::lifeKm(tyreLifeGroup(axle));
+    const double remaining = max(0.0, 100.0 * (1.0 - travelled / limit));
+    snprintf(label, sizeof(label), "TRAVELLED %.1f KM", travelled);
+    drawText(62, 282, label, 2, WHITE);
+    snprintf(label, sizeof(label), "LIFE LIMIT %lu KM",
+             static_cast<unsigned long>(limit));
+    drawText(62, 305, label, 2, MUTED);
+    if (travelled >= limit) drawText(62, 328, "LIFE LIMIT REACHED", 2, WHITE);
+    else {
+      snprintf(label, sizeof(label), "%.1f%% LIFE REMAINING", remaining);
+      drawText(62, 328, label, 2, WHITE);
+    }
+  } else {
+    drawText(62, 289, "NO TYRE DATA", 3, MUTED);
+    drawText(62, 328, "SELECT THIS POSITION, THEN TAP NEW", 1, MUTED);
+  }
+}
+
+static void drawTyreActionBar() {
+  char status[64];
+  const uint8_t selectedCount = tyreSelectedCount();
+  const bool unusable = !tyre_state::ready() || !tyreDistanceTrusted();
+  if (!tyre_state::ready())
+    snprintf(status, sizeof(status), "TYRE STORAGE UNAVAILABLE - SERVICE");
+  else if (!tyreDistanceTrusted())
+    snprintf(status, sizeof(status), "DISTANCE DATA UNAVAILABLE - SERVICE");
+  else if (tyreNotice[0]) snprintf(status, sizeof(status), "%s", tyreNotice);
+  else if (tyrePickMode == TyrePickMode::MoveDestination)
+    snprintf(status, sizeof(status), "MOVE: TAP AN UNREGISTERED DESTINATION");
+  else if (tyrePickMode == TyrePickMode::SwapDestination)
+    snprintf(status, sizeof(status), "SWAP: TAP A REGISTERED DESTINATION");
+  else if (tyrePickMode == TyrePickMode::Selecting)
+    snprintf(status, sizeof(status), "%u SELECTED / TAP TYRES TO CHOOSE", selectedCount);
+  else status[0] = '\0';
+  if (status[0])
+    drawText(24, 92, status, 1, unusable || tyreNotice[0] ? AMBER : MUTED);
+  if (tyrePickMode == TyrePickMode::None) {
+    fillRect(TYRE_PERCENT_X, TYRE_PERCENT_Y, TYRE_PERCENT_W,
+             TYRE_PERCENT_H, tyreShowPercent ? WHITE : MUTED);
+    fillRect(TYRE_PERCENT_X + 2, TYRE_PERCENT_Y + 2,
+             TYRE_PERCENT_W - 4, TYRE_PERCENT_H - 4, CARD);
+    drawText(TYRE_PERCENT_X + 8, TYRE_PERCENT_Y + 10,
+             tyreShowPercent ? "HIDE %" : "SHOW %", 2, WHITE);
+  }
+  const uint16_t selectEdge = tyrePickMode == TyrePickMode::None ? GREEN : CYAN;
+  fillRect(TYRE_SELECT_X, TYRE_ACTION_Y, TYRE_SELECT_W, TYRE_ACTION_H, selectEdge);
+  fillRect(TYRE_SELECT_X + 3, TYRE_ACTION_Y + 3,
+           TYRE_SELECT_W - 6, TYRE_ACTION_H - 6, CARD);
+  drawText(TYRE_SELECT_X + 26, TYRE_ACTION_Y + 24, "SELECT", 3, WHITE);
+  if (tyrePickMode == TyrePickMode::None) return;
+  for (uint8_t i = 1; i < 5; ++i) {
+    const int x = TYRE_ACTION_X + (i - 1) * (TYRE_ACTION_W + TYRE_ACTION_GAP);
+    const char *label = TYRE_ACTION_LABELS[i];
+    const uint16_t edge = selectedCount ? (i == 4 ? AMBER : GREEN) : MUTED;
+    fillRect(x, TYRE_ACTION_Y, TYRE_ACTION_W, TYRE_ACTION_H, edge);
+    fillRect(x + 3, TYRE_ACTION_Y + 3,
+             TYRE_ACTION_W - 6, TYRE_ACTION_H - 6, CARD);
+    drawText(x + (TYRE_ACTION_W - static_cast<int>(strlen(label)) * 12) / 2,
+             TYRE_ACTION_Y + 27, label, 2, selectedCount ? WHITE : MUTED);
+  }
+}
+
+static void drawTyreConfirmStatic() {
+  fillRect(20, 110, 760, 268, CARD);
+  const char *action = tyreConfirmChange == TyreChange::New ? "NEW TYRE" :
+                       tyreConfirmChange == TyreChange::Move ? "MOVE TYRE DATA" :
+                       tyreConfirmChange == TyreChange::Swap ? "SWAP TYRE DATA" :
+                       "DELETE TYRE DATA";
+  drawText(42, 127, action, 3, WHITE);
+  char summary[72];
+  if (tyreConfirmChange == TyreChange::New ||
+      tyreConfirmChange == TyreChange::Delete) {
+    uint8_t count = 0, replacements = 0;
+    for (uint8_t slot = 1; slot <= TYRE_COUNT; ++slot) {
+      if (!(tyreConfirmMask & tyreSlotBit(slot))) continue;
+      ++count;
+      if (tyre_state::active(slot)) ++replacements;
+    }
+    snprintf(summary, sizeof(summary), "%u POSITION%s SELECTED",
+             count, count == 1 ? "" : "S");
+    drawText(42, 161, summary, 2, CYAN);
+    // Show every fixed position ID before replacing or clearing its data.
+    // Fourteen position IDs fit the logical 800x480 screen at font scale two.
+    char ids[72] = {};
+    uint8_t line = 0, onLine = 0;
+    for (uint8_t slot = 1; slot <= TYRE_COUNT; ++slot) {
+      if (!(tyreConfirmMask & tyreSlotBit(slot))) continue;
+      char id[5];
+      formatTyreId(slot, id, sizeof(id));
+      if (onLine) strncat(ids, " ", sizeof(ids) - strlen(ids) - 1);
+      strncat(ids, id, sizeof(ids) - strlen(ids) - 1);
+      if (++onLine == 14) {
+        drawText(42, 188 + line * 25, ids, 2, WHITE);
+        ids[0] = '\0';
+        onLine = 0;
+        ++line;
+      }
+    }
+    if (onLine) drawText(42, 188 + line * 25, ids, 2, WHITE);
+    if (tyreConfirmChange == TyreChange::New) {
+      drawText(42, 276, replacements ?
+               "EXISTING DATA REPLACED; COUNTERS START AT 0 KM" :
+               "COUNTERS START AT 0 KM", 2, replacements ? AMBER : GREEN);
+    } else {
+      drawText(42, 276, "CLEARS TYRE DATA; POSITION IDS STAY FIXED", 2, AMBER);
+    }
+  } else {
+    char source[5], destination[5];
+    formatTyreId(tyreConfirmSource, source, sizeof(source));
+    formatTyreId(tyreConfirmDestination, destination, sizeof(destination));
+    snprintf(summary, sizeof(summary), "%s  ->  %s", source, destination);
+    drawText(42, 179, summary, 3, CYAN);
+    drawText(42, 224, tyreConfirmChange == TyreChange::Move ?
+             "SOURCE DATA MOVES; SOURCE IS CLEARED" :
+             "BOTH COUNTERS EXCHANGE POSITIONS", 2, MUTED);
+  }
+  if (tyreNotice[0]) drawText(42, 296, tyreNotice, 1, AMBER);
+  fillRect(40, 315, 720, 55, tyreConfirmHoldMs ? AMBER : GREEN);
+  drawText(263, 334, "HOLD 1.5S TO CONFIRM", 2, BG);
 }
 
 static void drawUpdateLive(uint32_t now) {
@@ -805,7 +2582,19 @@ static void drawUpdateLive(uint32_t now) {
 
 static void drawWifiButton(int x, int y, int w, int h, const char *label,
                            uint16_t color) {
-  fillRect(x, y, w, h, color);
+  const KeyFlashKind kind = currentPage == Page::TripLocationKeyboard ?
+                            KeyFlashKind::Trip :
+                            currentPage == Page::WifiKeyboard ?
+                            KeyFlashKind::Wifi : KeyFlashKind::None;
+  const bool flashing = kind != KeyFlashKind::None &&
+                        keyFlashMatches(kind, x, y, w, h);
+  fillRect(x, y, w, h, flashing && keyFlashPhase == 1 ? WHITE : color);
+  if (flashing && keyFlashPhase == 2) {
+    fillRect(x, y, w, 2, WHITE);
+    fillRect(x, y + h - 2, w, 2, WHITE);
+    fillRect(x, y, 2, h, WHITE);
+    fillRect(x + w - 2, y, 2, h, WHITE);
+  }
   int textWidth = static_cast<int>(strlen(label)) * 12;
   drawText(x + (w - textWidth) / 2, y + (h - 14) / 2, label, 2, BG);
 }
@@ -894,7 +2683,10 @@ static void drawPageStatic() {
   drawHeader();
   if (currentPage == Page::Home) drawHomeStatic();
   else if (currentPage == Page::TripEconomy) drawTripStatic();
+  else if (currentPage == Page::TripDetail) drawTripDetailStatic();
+  else if (currentPage == Page::TripLocationKeyboard) { /* Keyboard below. */ }
   else if (currentPage == Page::Aftertreatment) drawAftertreatmentStatic();
+  else if (currentPage == Page::UdaDetail) drawUdaDetailStatic();
   else if (currentPage == Page::Engine) drawEngineStatic();
   else if (currentPage == Page::EnginePicker) drawEnginePickerStatic();
   else if (currentPage == Page::Diagnostics) drawDiagStatic();
@@ -902,75 +2694,178 @@ static void drawPageStatic() {
   else if (currentPage == Page::DiagnosticsClear) drawClearMenuStatic();
   else if (currentPage == Page::DiagnosticsConfirm) drawClearConfirmStatic();
   else if (currentPage == Page::Update) { /* Dynamic card below. */ }
+  else if (currentPage == Page::Storage) drawStorageStatic();
+  else if (currentPage == Page::Settings) drawSettingsHubStatic();
+  else if (currentPage == Page::FuelCorrection) drawFuelCorrectionStatic();
+  else if (currentPage == Page::ScreenLock) drawScreenLockStatic();
+  else if (currentPage == Page::RefuelPrompt) drawRefuelPromptStatic();
+  else if (currentPage == Page::NumberEntry) drawNumberEntryStatic();
+  else if (currentPage == Page::TyreSettings) drawTyreSettingsStatic();
   else if (currentPage == Page::WifiScan || currentPage == Page::WifiKeyboard) { /* Dynamic card below. */ }
-  else drawEmptyFolderStatic();
-  fillRect(20, 388, 760, 2, rgb565(50, 66, 87));
+  else if (currentPage == Page::TyreManagement) drawTyreStatic();
+  else if (currentPage == Page::TyreUnit) drawTyreUnitStatic();
+  else if (currentPage == Page::TyreDetail) drawTyreDetailStatic();
+  else if (currentPage == Page::TyreConfirm) drawTyreConfirmStatic();
+  if (currentPage == Page::TyreManagement || currentPage == Page::TyreUnit ||
+      currentPage == Page::TyreDetail) drawTyreActionBar();
+  if (currentPage != Page::TyreManagement && currentPage != Page::TyreUnit &&
+      currentPage != Page::TyreDetail && currentPage != Page::TyreConfirm &&
+      currentPage != Page::TyreSettings && currentPage != Page::ScreenLock)
+    fillRect(20, currentPage == Page::Home ? 396 : 388,
+             760, 2, rgb565(50, 66, 87));
 }
 
 static void drawTripLive(uint32_t now) {
-  char buf[32];
-  bool fresh = lastFuelMs && (now - lastFuelMs <= STALE_MS);
-  fillRect(36, 150, 212, 38, CARD);
-  fillRect(296, 150, 212, 38, CARD);
-  fillRect(556, 150, 212, 38, CARD);
-  if (fresh) {
-    snprintf(buf, sizeof(buf), "%.2f", fuelLph);
-    drawText(36, 154, buf, 4, WHITE);
-    if (instantValid) {
-      snprintf(buf, sizeof(buf), "%.2f", instantKmL);
-      drawText(296, 154, buf, 4, WHITE);
-    } else drawText(296, 154, "--.--", 4, MUTED);
-  } else {
-    drawText(36, 154, "--.--", 4, MUTED);
-    drawText(296, 154, "--.--", 4, MUTED);
+  char buf[48];
+  for (uint8_t i = 0; i < 4; ++i) {
+    const int x = i % 2 ? 410 : 20;
+    const int y = i < 2 ? 101 : 237;
+    double km = 0, liters = 0;
+    const bool distanceFresh = i != 3 || lifespanDistanceFresh(now);
+    const bool fuelFresh = i != 3 || lifespanFuelFresh(now);
+    if (i == 3) {
+      km = cumulativeAnchors.distanceRaw * 0.005;
+      liters = cumulativeAnchors.fuelRaw * 0.001;
+    } else tripValues(i, km, liters);
+    fillRect(x + 18, y + 62, 332, 59, CARD);
+    if (distanceFresh) snprintf(buf, sizeof(buf), "%.1f KM", km);
+    else snprintf(buf, sizeof(buf), "-- KM");
+    drawText(x + 18, y + 65, buf, 2, WHITE);
+    if (fuelFresh) snprintf(buf, sizeof(buf), "%.1f L", liters);
+    else snprintf(buf, sizeof(buf), "-- L");
+    drawText(x + 200, y + 65, buf, 2, WHITE);
+    if (distanceFresh && fuelFresh && liters > 0.00001)
+      snprintf(buf, sizeof(buf), "%.2f KM/L", km / liters);
+    else snprintf(buf, sizeof(buf), "-- KM/L");
+    drawText(x + 18, y + 94, buf, 2, MUTED);
   }
-  if (trip.liters > 0.00001) {
-    snprintf(buf, sizeof(buf), "%.2f", trip.km / trip.liters);
-    drawText(556, 154, buf, 4, WHITE);
-  } else drawText(556, 154, "--.--", 4, MUTED);
-  // The trip value is independent of the instant fuel-economy SPN.
-  fillRect(36, 286, 212, 38, CARD);
-  fillRect(296, 286, 212, 38, CARD);
-  if (driverTorqueCommand.lastMs && now - driverTorqueCommand.lastMs <= STALE_MS) {
-    snprintf(buf, sizeof(buf), "%.0f", driverTorqueCommand.value);
-    drawText(36, 290, buf, 4, WHITE);
-  } else drawText(36, 290, "--", 4, MUTED);
-  if (actualTorque.lastMs && now - actualTorque.lastMs <= STALE_MS) {
-    snprintf(buf, sizeof(buf), "%.0f", actualTorque.value);
-    drawText(296, 290, buf, 4, WHITE);
-  } else drawText(296, 290, "--", 4, MUTED);
-  fillRect(554, 318, 212, 45, resetHoldMs ? AMBER : rgb565(67, 81, 106));
-  if (resetFeedbackMs && now - resetFeedbackMs < 2500) {
-    drawText(582, 329, "TRIP RESET", 2, BG);
+}
+
+static void drawTripDetailLive(uint32_t now) {
+  double km = 0, liters = 0;
+  const bool lifespan = selectedTrip == 3;
+  const bool distanceFresh = !lifespan || lifespanDistanceFresh(now);
+  const bool fuelFresh = !lifespan || lifespanFuelFresh(now);
+  if (lifespan) {
+    km = cumulativeAnchors.distanceRaw * 0.005;
+    liters = cumulativeAnchors.fuelRaw * 0.001;
+  } else tripValues(selectedTrip, km, liters);
+  char buf[48];
+  fillRect(36, 159, 208, 38, CARD);
+  if (distanceFresh) snprintf(buf, sizeof(buf), lifespan ? "%.3f KM" : "%.2f KM", km);
+  else snprintf(buf, sizeof(buf), "-- KM");
+  drawText(36, 165, buf, 2, WHITE);
+  fillRect(296, 159, 208, 38, CARD);
+  if (fuelFresh) snprintf(buf, sizeof(buf), lifespan ? "%.3f L" : "%.2f L", liters);
+  else snprintf(buf, sizeof(buf), "-- L");
+  drawText(296, 165, buf, 2, WHITE);
+  fillRect(556, 159, 208, 38, CARD);
+  if (distanceFresh && fuelFresh && liters > 0.00001)
+    snprintf(buf, sizeof(buf), "%.2f KM/L", km / liters);
+  else snprintf(buf, sizeof(buf), "-- KM/L");
+  drawText(556, 165, buf, 2, WHITE);
+  if (selectedTrip < 3) {
+    fillRect(110, 239, 608, 21, CARD);
+    drawText(110, 241, tripDisplayName(selectedTrip), 2, WHITE);
+  }
+  if (selectedTrip == 1 || selectedTrip == 2) {
+    const uint8_t route = selectedTrip - 1;
+    fillRect(36, 291, 312, 23, CARD);
+    fillRect(426, 291, 312, 23, CARD);
+    drawText(36, 294, tripExtras.from[route][0] ? tripExtras.from[route] : "TAP TO SET", 2,
+             tripExtras.from[route][0] ? WHITE : MUTED);
+    drawText(426, 294, tripExtras.to[route][0] ? tripExtras.to[route] : "TAP TO SET", 2,
+             tripExtras.to[route][0] ? WHITE : MUTED);
+  }
+  if (lifespan) {
+    fillRect(20, 315, 760, 60, CARD);
+    drawText(40, 334, distanceFresh ? "ODOMETER LIVE" :
+             lastDistanceValidMs ? "ODOMETER STALE" : "ODOMETER WAITING", 2,
+             distanceFresh ? GREEN : AMBER);
+    drawText(430, 334, fuelFresh ? "FUEL LIVE" :
+             lastFuelCounterValidMs ? "FUEL STALE" : "FUEL WAITING", 2,
+             fuelFresh ? GREEN : AMBER);
   } else {
-    drawText(572, 329, "HOLD TO RESET", 2, BG);
+    const uint16_t resetColor = resetHoldMs ? AMBER : rgb565(67, 81, 106);
+    fillRect(20, 325, 760, 54, resetColor);
+    const char *label = resetFeedbackMs && now - resetFeedbackMs < 2500 ?
+        (refuelFeedback[0] ? refuelFeedback : "TRIP RESET") :
+        "HOLD 1.5S TO RESET THIS TRIP";
+    drawText(400 - static_cast<int>(strlen(label)) * 6, 343, label, 2, BG);
   }
 }
 
 static void drawAftertreatmentLive(uint32_t now) {
   const AftertreatmentReading *readings[3] = {&outletNox, &defRequested, &defEstimated};
-  const int xs[3] = {38, 298, 558};
-  char buf[24];
+  const int xs[3] = {38, 428, 38};
+  const int valueYs[3] = {155, 155, 282};
+  const int statusYs[3] = {214, 214, 343};
+  char buf[48];
   for (uint8_t i = 0; i < 3; ++i) {
     const AftertreatmentReading &reading = *readings[i];
     bool fresh = reading.lastMs && now - reading.lastMs <= (i == 0 ? NOX_FRESH_MS : DOSE_FRESH_MS);
-    fillRect(xs[i], 195, 210, 55, CARD);
-    fillRect(xs[i], 299, 210, 24, CARD);
+    fillRect(xs[i], valueYs[i], 300, 32, CARD);
+    fillRect(xs[i], statusYs[i], 145, 18, CARD);
     if (fresh && reading.valid) {
       if (i == 0) snprintf(buf, sizeof(buf), "%.1f", reading.value);
       else snprintf(buf, sizeof(buf), "%.2f", reading.value);
-      drawText(xs[i], 202, buf, 4, WHITE);
-      drawText(xs[i], 304, "LIVE", 2, GREEN);
+      drawText(xs[i], valueYs[i], buf, 4, WHITE);
+      drawText(xs[i], statusYs[i], "LIVE", 2, GREEN);
     } else {
-      drawText(xs[i], 202, "--", 4, MUTED);
-      drawText(xs[i], 304, !reading.lastMs ? "WAITING" : fresh ? "UNAVAILABLE" : "STALE",
+      drawText(xs[i], valueYs[i], "--", 4, MUTED);
+      drawText(xs[i], statusYs[i], !reading.lastMs ? "WAITING" : fresh ? "UNAVAILABLE" : "STALE",
                2, AMBER);
     }
   }
-  fillRect(558, 330, 204, 34, defResetHoldMs ? AMBER : rgb565(67, 81, 106));
-  drawText(defResetFeedbackMs && now - defResetFeedbackMs < 2500 ? 606 : 576,
-           340, defResetFeedbackMs && now - defResetFeedbackMs < 2500 ?
+  fillRect(190, 337, 180, 34, defResetHoldMs ? AMBER : rgb565(67, 81, 106));
+  drawText(defResetFeedbackMs && now - defResetFeedbackMs < 2500 ? 226 : 196,
+           347, defResetFeedbackMs && now - defResetFeedbackMs < 2500 ?
            "DEF RESET" : "HOLD DEF RESET", 2, BG);
+  fillRect(428, 279, 332, 27, CARD);
+  fillRect(428, 327, 332, 20, CARD);
+  if (udaStatusFresh(now)) {
+    const char *mode = udaModeLabel(udaMode());
+    drawText(428, 280, mode, strlen(mode) <= 17 ? 3 : 2,
+             udaMode() == 15 ? AMBER : WHITE);
+  } else {
+    drawText(428, 280, udaFrameFresh(now) ? "UNKNOWN" : "--", 3, MUTED);
+  }
+  formatUdaFaultSummary(now, buf, sizeof(buf));
+  drawText(428, 330, buf, 2, strncmp(buf, "FAULT ", 6) == 0 ? AMBER :
+           strcmp(buf, "NO REPORTED FAULT") == 0 ? GREEN : MUTED);
+}
+
+static void drawUdaDetailLive(uint32_t now) {
+  const bool fresh = udaStatusFresh(now);
+  char buf[48];
+  fillRect(124, 112, 374, 21, CARD);
+  drawText(126, 114, fresh ? udaModeLabel(udaMode()) :
+           udaFrameFresh(now) ? "STATUS UNKNOWN" :
+           udaStatus.lastMs ? "DATA STALE" : "WAITING FOR UDA", 2,
+           fresh && udaMode() != 15 ? WHITE : MUTED);
+  for (uint8_t i = 0; i < UDA_FIELD_COUNT; ++i) {
+    const bool right = i >= 5;
+    const uint8_t row = right ? i - 5 : i;
+    const int x = right ? 428 : 36;
+    const int y = 182 + row * 38;
+    fillRect(x, y, 340, 19, CARD);
+    const uint8_t value = fresh ? udaFieldValue(i) : 3;
+    const bool unavailable = i != 0 && i != 7 && value == 3;
+    drawText(x, y, fresh ? UDA_FIELDS[i].values[value] : "--", 2,
+             fresh && UDA_FIELDS[i].issues[value] ? AMBER :
+             !fresh || unavailable || (i == 8 && value == 2) ? MUTED : WHITE);
+  }
+  fillRect(428, 334, 340, 19, CARD);
+  formatUdaDm1(now, buf, sizeof(buf));
+  drawText(428, 334, buf, 2,
+           strncmp(buf, "SPN ", 4) == 0 ? AMBER :
+           strcmp(buf, "NO ACTIVE DTC") == 0 ? GREEN : MUTED);
+  fillRect(36, 373, 720, 12, CARD);
+  if (udaFrameFresh(now))
+    snprintf(buf, sizeof(buf), "RAW B5-B8: %02X %02X %02X %02X",
+             udaStatus.raw[0], udaStatus.raw[1], udaStatus.raw[2], udaStatus.raw[3]);
+  else snprintf(buf, sizeof(buf), "RAW B5-B8: -- (NO FRESH FRAME)");
+  drawText(36, 374, buf, 1, MUTED);
 }
 
 static bool currentEngineValue(EngineParam param, uint32_t now, float &value) {
@@ -1020,19 +2915,24 @@ static void drawEngineLive(uint32_t now) {
 }
 
 static void drawFooter(uint32_t now) {
-  char buf[32];
-  bool fresh = lastFuelMs && (now - lastFuelMs <= STALE_MS);
-  bool speedFresh = lastSpeedMs && (now - lastSpeedMs <= STALE_MS);
   fillRect(20, 399, 760, 74, BG);
+  if (currentPage == Page::TyreManagement || currentPage == Page::TyreUnit ||
+      currentPage == Page::TyreDetail || currentPage == Page::TyreConfirm ||
+      currentPage == Page::TyreSettings || currentPage == Page::NumberEntry ||
+      currentPage == Page::RefuelPrompt) return;
+  char buf[32];
+  bool fuelFresh = lastFuelCounterValidMs &&
+                   (now - lastFuelCounterValidMs <= CUMULATIVE_FRESH_MS);
+  bool distanceFresh = lastDistanceValidMs &&
+                       (now - lastDistanceValidMs <= CUMULATIVE_FRESH_MS);
   if (sourceConflict) drawText(24, 403, "SOURCE F8 IN USE - PASSIVE ONLY", 2, AMBER);
   else if (!canReady) drawText(24, 403, "DATA LINK FAILED", 2, AMBER);
   else if (canState == TWAI_STATE_BUS_OFF || canState == TWAI_STATE_RECOVERING)
     drawText(24, 403, "DATA LINK RECOVERING", 2, AMBER);
   else if (canState == TWAI_STATE_STOPPED) drawText(24, 403, "DATA LINK RESTARTING", 2, AMBER);
   else if (!ecmSeen || now - lastEcmMs > 3000) drawText(24, 403, "WAITING FOR ENGINE DATA", 2, AMBER);
-  else if (!fresh && activeRequests) drawText(24, 403, "WAITING FOR FUEL DATA", 2, AMBER);
-  else if (!fresh) drawText(24, 403, "WAITING FOR FUEL DATA", 2, AMBER);
-  else if (!speedFresh) drawText(24, 403, "WAITING FOR VEHICLE SPEED", 2, AMBER);
+  else if (!distanceFresh) drawText(24, 403, "WAITING FOR ODOMETER DATA", 2, AMBER);
+  else if (!fuelFresh) drawText(24, 403, "WAITING FOR TOTAL FUEL DATA", 2, AMBER);
   else drawText(24, 403, "LIVE DATA", 2, GREEN);
   snprintf(buf, sizeof(buf), "TRIP %.2f KM", trip.km);
   drawText(24, 442, buf, 2, MUTED);
@@ -1043,42 +2943,205 @@ static void drawFooter(uint32_t now) {
 }
 
 static bool flushRows(int y, int height) {
-  // Full-width rows are contiguous in the application buffer. The RGB driver
-  // copies only this band into its own PSRAM frame buffer.
-  return lcd->drawBitmap(0, y, W, height,
-                         reinterpret_cast<const uint8_t *>(pixels + y * W), 1000);
+  if (!lcd || !pixels || !scaledRows || y < 0 || height < 1 || y + height > H)
+    return false;
+  // Expand each changed logical band into a small physical band. A single
+  // staging buffer avoids keeping a second full-screen image in PSRAM.
+  const int first = y * LCD_H / H;
+  const int end = ((y + height) * LCD_H + H - 1) / H;
+  for (int physicalY = first; physicalY < end; physicalY += SCALE_ROWS) {
+    const int count = min(SCALE_ROWS, end - physicalY);
+    for (int row = 0; row < count; ++row) {
+      const int sourceY = (physicalY + row) * H / LCD_H;
+      const uint16_t *source = pixels + sourceY * W;
+      uint16_t *target = scaledRows + row * LCD_W;
+      for (int x = 0; x < LCD_W; ++x) target[x] = source[sourceX[x]];
+    }
+    if (!lcd->drawBitmap(0, physicalY, LCD_W, count,
+                         reinterpret_cast<const uint8_t *>(scaledRows), 1000))
+      return false;
+  }
+  return true;
+}
+
+// Only the expired tyre cards change during the orange pulse. Repaint their
+// bands without rescaling the whole photo-backed map on every animation step.
+static void drawTyrePulse() {
+  if (!tyreDistanceTrusted()) return;
+  bool upper = false, lower = false;
+  if (currentPage == Page::TyreManagement) {
+    for (uint8_t axle = 0; axle < TYRE_AXLES; ++axle) {
+      if (!tyreOverviewVisible(axle)) continue;
+      bool upperPair = false, lowerPair = false;
+      for (uint8_t row = 0; row < 4; ++row) {
+        const uint8_t slot = tyreNumber(axle, row);
+        if (!slot || !tyreLifeExpired(slot)) continue;
+        const int w = axle == 0 ? TYRE_STEER_W : TYRE_W;
+        const int h = axle == 0 ? TYRE_STEER_H : TYRE_H;
+        drawTyreLifeWindow(tyreOverviewCenter(axle) - w / 2,
+                           tyreOverviewCardY(axle, row), w, h, 7, slot);
+        if (row < 2) upper = upperPair = true;
+        else lower = lowerPair = true;
+      }
+      if (axle != 0 && upperPair)
+        drawTyreMating(tyreOverviewCenter(axle), TYRE_ROW_Y[0] + TYRE_H - 1,
+                       37, TYRE_ROW_Y[1] - (TYRE_ROW_Y[0] + TYRE_H) + 2,
+                       axle, 0, 70);
+      if (axle != 0 && lowerPair)
+        drawTyreMating(tyreOverviewCenter(axle), TYRE_ROW_Y[2] + TYRE_H - 1,
+                       37, TYRE_ROW_Y[3] - (TYRE_ROW_Y[2] + TYRE_H) + 2,
+                       axle, 1, 70);
+    }
+    if (upper) flushRows(140, 68);
+    if (lower) flushRows(263, 68);
+  } else if (currentPage == Page::TyreUnit) {
+    const uint8_t first = TYRE_UNIT_FIRST_AXLE[selectedTyreUnit];
+    const uint8_t last = TYRE_UNIT_LAST_AXLE[selectedTyreUnit];
+    const uint8_t count = last - first + 1;
+    for (uint8_t column = 0; column < count; ++column) {
+      const uint8_t axle = first + column;
+      const int center = tyreUnitColumnX(column, count);
+      bool upperPair = false, lowerPair = false;
+      for (uint8_t row = 0; row < 4; ++row) {
+        const uint8_t slot = tyreNumber(axle, row);
+        if (!slot || !tyreLifeExpired(slot)) continue;
+        const int w = axle == 0 ? TYRE_UNIT_STEER_W : TYRE_UNIT_W;
+        const int h = axle == 0 ? TYRE_UNIT_STEER_H : TYRE_UNIT_H;
+        const int y = tyreUnitCardY(axle, row);
+        drawTyreLifeWindow(center - w / 2, y, w, h, 8, slot);
+        const char *position = axle == 0 ? "SINGLE" :
+            (row == 0 || row == 3 ? "OUTER" : "INNER");
+        drawText(center - static_cast<int>(strlen(position)) * 3,
+                 y + (axle == 0 ? 41 : 30), position, 1, WHITE);
+        if (row < 2) upper = upperPair = true;
+        else lower = lowerPair = true;
+      }
+      if (axle != 0 && upperPair)
+        drawTyreMating(center, tyreUnitRowY(0) + TYRE_UNIT_H - 2,
+                       70, tyreUnitRowY(1) - (tyreUnitRowY(0) + TYRE_UNIT_H) + 4,
+                       axle, 0, 100);
+      if (axle != 0 && lowerPair)
+        drawTyreMating(center, tyreUnitRowY(2) + TYRE_UNIT_H - 2,
+                       70, tyreUnitRowY(3) - (tyreUnitRowY(2) + TYRE_UNIT_H) + 4,
+                       axle, 1, 100);
+    }
+    if (selectedTyreUnit == 0) {
+      if (upper) flushRows(122, 100);
+      if (lower) flushRows(363, 102);
+    } else {
+      if (upper) flushRows(136, 99);
+      if (lower) flushRows(269, 99);
+    }
+  } else if (currentPage == Page::TyreDetail && tyreLifeExpired(selectedTyre)) {
+    drawTyreLifeWindow(42, 130, 138, 122, 12, selectedTyre);
+    drawText(80, 218, "TYRE", 2, WHITE);
+    flushRows(127, 128);
+  }
 }
 
 static void drawLive() {
+  if (pinUiState != PinUiState::Unlocked) {
+    if (pageNeedsRedraw) {
+      drawPinScreen();
+      if (flushRows(0, H)) {
+        pageNeedsRedraw = false;
+        keyFlashDirty = false;
+      }
+      else Serial.println("LCD lock screen redraw failed");
+    } else if (keyFlashDirty && keyFlashKind == KeyFlashKind::Pin) {
+      drawPinScreen();
+      if (flushRows(keyFlashY, keyFlashH)) {
+        keyFlashDirty = false;
+        if (keyFlashPhase == 0) keyFlashKind = KeyFlashKind::None;
+      }
+    }
+    return;
+  }
+  if ((currentPage == Page::NumberEntry || currentPage == Page::ScreenLock) &&
+      keyFlashDirty)
+    pageNeedsRedraw = true;
+  const bool tyreDistancePage = currentPage == Page::TyreManagement ||
+                                currentPage == Page::TyreUnit ||
+                                currentPage == Page::TyreDetail;
+  if (tyreDistancePage && lastTyreTrustDraw >= 0 &&
+      tyreDistanceTrusted() != (lastTyreTrustDraw != 0))
+    pageNeedsRedraw = true;
+  double tyreRedrawStepKm = 1.0;
+  if (tyreDistancePage)
+    for (uint8_t group = 0; group < tyre_state::kGroups; ++group)
+      tyreRedrawStepKm = min(tyreRedrawStepKm,
+                            tyre_state::lifeKm(group) / 200.0);
+  if (tyreDistancePage && lastTyreDrawKm >= 0.0 &&
+      fabs(tripExtras.longTerm.km - lastTyreDrawKm) >= tyreRedrawStepKm)
+    pageNeedsRedraw = true;
   bool fullRedraw = pageNeedsRedraw;
+  const bool keyFlashOnly = keyFlashDirty && !fullRedraw &&
+      (currentPage == Page::TripLocationKeyboard ||
+       currentPage == Page::WifiKeyboard);
+  uint32_t now = millis();
+  bool tripCardsDue = currentPage == Page::TripEconomy &&
+                      (fullRedraw || now - lastTripCardsDrawMs >= 1000);
   if (fullRedraw) {
     drawPageStatic();
   }
-  uint32_t now = millis();
-  if (currentPage == Page::TripEconomy) drawTripLive(now);
+  if (currentPage == Page::TripEconomy) {
+    if (tripCardsDue) {
+      drawTripLive(now);
+      lastTripCardsDrawMs = now;
+    }
+  }
+  else if (currentPage == Page::TripDetail) drawTripDetailLive(now);
+  else if (currentPage == Page::TripLocationKeyboard) drawTripLocationKeyboardLive();
   else if (currentPage == Page::Aftertreatment) drawAftertreatmentLive(now);
+  else if (currentPage == Page::UdaDetail) drawUdaDetailLive(now);
   else if (currentPage == Page::Engine) drawEngineLive(now);
   else if (currentPage == Page::Update) drawUpdateLive(now);
   else if (currentPage == Page::WifiScan) drawWifiScanLive();
   else if (currentPage == Page::WifiKeyboard) drawWifiKeyboardLive();
   bool diagPainted = currentPage == Page::Diagnostics && drawDiagLive(now, fullRedraw);
-  bool footerDue = fullRedraw || now - lastFooterDrawMs >= 1000;
+  const bool tyrePage = currentPage == Page::TyreManagement ||
+                        currentPage == Page::TyreUnit ||
+                        currentPage == Page::TyreDetail ||
+                        currentPage == Page::TyreConfirm ||
+                        currentPage == Page::TyreSettings ||
+                        currentPage == Page::ScreenLock ||
+                        currentPage == Page::NumberEntry ||
+                        currentPage == Page::RefuelPrompt;
+  bool footerDue = !tyrePage &&
+                   (fullRedraw || now - lastFooterDrawMs >= 1000);
   if (footerDue) {
     drawFooter(now);
     lastFooterDrawMs = now;
   }
   if (fullRedraw) {
-    if (flushRows(0, H)) pageNeedsRedraw = false;
+    if (flushRows(0, H)) {
+      pageNeedsRedraw = false;
+      keyFlashDirty = false;
+      if (tyreDistancePage) {
+        lastTyreDrawKm = tripExtras.longTerm.km;
+        lastTyreTrustDraw = tyreDistanceTrusted() ? 1 : 0;
+      }
+    }
     else Serial.println("LCD full redraw failed");
     return;
   }
   if (currentPage == Page::TripEconomy) {
-    flushRows(150, 38);    // Fuel, economy, and trip economy.
-    flushRows(286, 38);    // Driver command and actual torque.
-    flushRows(324, 39);    // Trip reset button.
+    if (tripCardsDue) flushRows(160, 210);
+  } else if (currentPage == Page::TripDetail) {
+    flushRows(159, 226);
+  } else if (currentPage == Page::TripLocationKeyboard) {
+    if (keyFlashOnly) {
+      if (flushRows(keyFlashY, keyFlashH)) {
+        keyFlashDirty = false;
+        if (keyFlashPhase == 0) keyFlashKind = KeyFlashKind::None;
+      }
+    } else flushRows(110, 265);
   } else if (currentPage == Page::Aftertreatment) {
-    flushRows(195, 55);    // Three gauge values.
-    flushRows(299, 71);    // Freshness and DEF-only reset button.
+    flushRows(155, 78);    // Top-row readings and freshness.
+    flushRows(279, 92);    // Bottom-row reading, UDA status and DEF reset.
+  } else if (currentPage == Page::UdaDetail) {
+    flushRows(112, 21);    // UDA mode.
+    flushRows(182, 204);   // Status fields, DM1 and raw bytes.
   } else if (currentPage == Page::Engine && engineLayout.count > 0) {
     if (engineLayout.count <= 2) {
       flushRows(245, 40);  // Large-card values.
@@ -1088,11 +3151,400 @@ static void drawLive() {
     }
   } else if (diagPainted) {
     flushRows(157, 228);
+  } else if (tyreDistancePage) {
+    drawTyrePulse();
+  } else if (currentPage == Page::WifiKeyboard && keyFlashOnly) {
+    if (flushRows(keyFlashY, keyFlashH)) {
+      keyFlashDirty = false;
+      if (keyFlashPhase == 0) keyFlashKind = KeyFlashKind::None;
+    }
   } else if (currentPage == Page::Update || currentPage == Page::WifiScan ||
              currentPage == Page::WifiKeyboard) {
     flushRows(110, 265);
   }
   if (footerDue) flushRows(399, 74);
+}
+
+static void sendCanDiagnostics() {
+  const uint32_t now = millis();
+  twai_status_info_t status = {};
+  const bool statusOk = canReady && twai_get_status_info(&status) == ESP_OK;
+  char body[896];
+  snprintf(body, sizeof(body),
+           "{\"board\":\"7\",\"version\":\"%s\",\"uptime_ms\":%lu,"
+           "\"wifi_ip\":\"%s\",\"can_select_ok\":%s,\"can_ready\":%s,"
+           "\"twai_state\":%d,\"twai_status_ok\":%s,\"rx_count\":%lu,"
+           "\"last_rx_age_ms\":%ld,\"last_id\":\"%08lX\","
+           "\"rx_queue\":%lu,\"rx_missed\":%lu,\"rx_overrun\":%lu,"
+           "\"bus_errors\":%lu,\"tx_failed\":%lu,\"ecm_seen\":%s,"
+           "\"last_ecm_age_ms\":%ld,\"active_requests\":%s,"
+           "\"source_conflict\":%s,\"selector_input\":%d,"
+           "\"selector_forces\":%lu,\"selector_verified\":%lu,"
+           "\"selector_force_age_ms\":%ld,"
+           "\"reset_attempts\":%lu,\"reset_successes\":%lu,"
+           "\"reset_last_ok\":%s,\"reset_age_ms\":%ld}",
+           APP_VERSION, static_cast<unsigned long>(now),
+           WiFi.localIP().toString().c_str(),
+           canSelectOk ? "true" : "false", canReady ? "true" : "false",
+           statusOk ? static_cast<int>(status.state) : -1,
+           statusOk ? "true" : "false",
+           static_cast<unsigned long>(canRxCount),
+           canLastRxMs ? static_cast<long>(now - canLastRxMs) : -1L,
+           static_cast<unsigned long>(canLastId),
+           statusOk ? static_cast<unsigned long>(status.msgs_to_rx) : 0UL,
+           statusOk ? static_cast<unsigned long>(status.rx_missed_count) : 0UL,
+           statusOk ? static_cast<unsigned long>(status.rx_overrun_count) : 0UL,
+           statusOk ? static_cast<unsigned long>(status.bus_error_count) : 0UL,
+           statusOk ? static_cast<unsigned long>(status.tx_failed_count) : 0UL,
+           ecmSeen ? "true" : "false",
+           ecmSeen ? static_cast<long>(now - lastEcmMs) : -1L,
+           activeRequests ? "true" : "false",
+           sourceConflict ? "true" : "false", canSelectorInput,
+           static_cast<unsigned long>(canSelectorForceCount),
+           static_cast<unsigned long>(canSelectorVerifiedCount),
+           canSelectorLastForceMs ? static_cast<long>(now - canSelectorLastForceMs) : -1L,
+           static_cast<unsigned long>(canResetAttempts),
+           static_cast<unsigned long>(canResetSuccesses),
+           canLastResetOk ? "true" : "false",
+           canResetAttempts ? static_cast<long>(now - canLastResetMs) : -1L);
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  diagnosticServer.send(200, "application/json", body);
+}
+
+static void wheelPayloadHex(const uint8_t data[8], bool present, char output[17]) {
+  if (!present) {
+    output[0] = '\0';
+    return;
+  }
+  static constexpr char digits[] = "0123456789ABCDEF";
+  for (uint8_t i = 0; i < 8; ++i) {
+    output[i * 2] = digits[data[i] >> 4];
+    output[i * 2 + 1] = digits[data[i] & 0x0F];
+  }
+  output[16] = '\0';
+}
+
+static void sendWheelDiagnostics() {
+  const uint32_t now = millis();
+  char hrwRaw[17], hrwBrakeRaw[17], ebcRaw[17], ebcBrakeRaw[17];
+  wheelPayloadHex(hrwTrace.data, hrwTrace.count != 0, hrwRaw);
+  wheelPayloadHex(hrwTrace.brakeData, hrwTrace.brakeCount != 0, hrwBrakeRaw);
+  wheelPayloadHex(ebc2Trace.data, ebc2Trace.count != 0, ebcRaw);
+  wheelPayloadHex(ebc2Trace.brakeData, ebc2Trace.brakeCount != 0, ebcBrakeRaw);
+  char body[768];
+  snprintf(body, sizeof(body),
+           "{\"board\":\"7\",\"version\":\"%s\",\"uptime_ms\":%lu,"
+           "\"hrw\":{\"pgn\":\"FE6E\",\"count\":%lu,\"last_sa\":%d,"
+           "\"age_ms\":%ld,\"raw\":\"%s\",\"brake_count\":%lu,"
+           "\"brake_age_ms\":%ld,\"brake_raw\":\"%s\"},"
+           "\"ebc2\":{\"pgn\":\"FEBF\",\"count\":%lu,\"last_sa\":%d,"
+           "\"age_ms\":%ld,\"raw\":\"%s\",\"brake_count\":%lu,"
+           "\"brake_age_ms\":%ld,\"brake_raw\":\"%s\"}}",
+           APP_VERSION, static_cast<unsigned long>(now),
+           static_cast<unsigned long>(hrwTrace.count),
+           hrwTrace.count ? static_cast<int>(hrwTrace.lastSa) : -1,
+           hrwTrace.count ? static_cast<long>(now - hrwTrace.lastMs) : -1L,
+           hrwRaw, static_cast<unsigned long>(hrwTrace.brakeCount),
+           hrwTrace.brakeCount ? static_cast<long>(now - hrwTrace.lastBrakeMs) : -1L,
+           hrwBrakeRaw, static_cast<unsigned long>(ebc2Trace.count),
+           ebc2Trace.count ? static_cast<int>(ebc2Trace.lastSa) : -1,
+           ebc2Trace.count ? static_cast<long>(now - ebc2Trace.lastMs) : -1L,
+           ebcRaw, static_cast<unsigned long>(ebc2Trace.brakeCount),
+           ebc2Trace.brakeCount ? static_cast<long>(now - ebc2Trace.lastBrakeMs) : -1L,
+           ebcBrakeRaw);
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  diagnosticServer.send(200, "application/json", body);
+}
+
+static void sendTripTotalsDiagnostics() {
+  const uint32_t now = millis();
+  char body[1400];
+  snprintf(body, sizeof(body),
+           "{\"board\":\"7\",\"version\":\"%s\",\"uptime_ms\":%lu,"
+           "\"snapshot_loaded\":%s,\"snapshot_seq\":%lu,"
+           "\"distance\":{\"pgn\":\"FEC1\",\"spn\":917,\"valid\":%s,"
+           "\"raw\":%lu,\"km\":%.3f,\"age_ms\":%ld,\"rx\":%lu,"
+           "\"requests\":%lu,\"accepted\":%lu,\"rejected\":%lu,\"rebaselined\":%lu},"
+           "\"fuel\":{\"pgn\":\"FD09\",\"spn\":5054,\"valid\":%s,"
+           "\"raw\":%lu,\"liters\":%.3f,\"age_ms\":%ld,\"rx\":%lu,"
+           "\"requests\":%lu,\"accepted\":%lu,\"rejected\":%lu,\"rebaselined\":%lu},"
+           "\"trips\":[{\"km\":%.3f,\"liters\":%.3f},"
+           "{\"km\":%.3f,\"liters\":%.3f},{\"km\":%.3f,\"liters\":%.3f},"
+           "{\"km\":%.3f,\"liters\":%.3f}],\"def_liters\":%.4f,"
+           "\"skip_distance_mask\":%u,\"skip_fuel_mask\":%u}",
+           APP_VERSION, static_cast<unsigned long>(now),
+           loadedCumulativeSnapshot ? "true" : "false",
+           static_cast<unsigned long>(cumulativeSaveSequence),
+           (cumulativeAnchors.validMask & 1) ? "true" : "false",
+           static_cast<unsigned long>(cumulativeAnchors.distanceRaw),
+           cumulativeAnchors.distanceRaw * 0.005,
+           lastDistanceValidMs ? static_cast<long>(now - lastDistanceValidMs) : -1L,
+           static_cast<unsigned long>(distanceRxCount),
+           static_cast<unsigned long>(distanceRequestCount),
+           static_cast<unsigned long>(distanceAcceptedCount),
+           static_cast<unsigned long>(distanceRejectedCount),
+           static_cast<unsigned long>(distanceRebaselineCount),
+           (cumulativeAnchors.validMask & 2) ? "true" : "false",
+           static_cast<unsigned long>(cumulativeAnchors.fuelRaw),
+           cumulativeAnchors.fuelRaw * 0.001,
+           lastFuelCounterValidMs ? static_cast<long>(now - lastFuelCounterValidMs) : -1L,
+           static_cast<unsigned long>(fuelCounterRxCount),
+           static_cast<unsigned long>(fuelCounterRequestCount),
+           static_cast<unsigned long>(fuelCounterAcceptedCount),
+           static_cast<unsigned long>(fuelCounterRejectedCount),
+           static_cast<unsigned long>(fuelCounterRebaselineCount),
+           trip.km, trip.liters,
+           tripExtras.pointToPoint[0].km, tripExtras.pointToPoint[0].liters,
+           tripExtras.pointToPoint[1].km, tripExtras.pointToPoint[1].liters,
+           tripExtras.longTerm.km, tripExtras.longTerm.liters,
+           trip.defEstimatedLiters,
+           unsigned(cumulativeAnchors.skipDistanceMask),
+           unsigned(cumulativeAnchors.skipFuelMask));
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  diagnosticServer.send(200, "application/json", body);
+}
+
+static void sendRawCanDiagnostics() {
+  const int selectorLevel = board && board->getIO_Expander() &&
+                            board->getIO_Expander()->getBase() ?
+                            board->getIO_Expander()->getBase()->digitalRead(5) : -1;
+  const uint32_t start = micros();
+  int previous = gpio_get_level(GPIO_NUM_19);
+  uint32_t transitions = 0;
+  uint32_t highSamples = 0;
+  uint32_t lowSamples = 0;
+  while (static_cast<uint32_t>(micros() - start) < 100000) {
+    const int level = gpio_get_level(GPIO_NUM_19);
+    if (level != previous) ++transitions;
+    if (level) ++highSamples;
+    else ++lowSamples;
+    previous = level;
+  }
+  twai_status_info_t status = {};
+  const bool statusOk = canReady && twai_get_status_info(&status) == ESP_OK;
+  char body[320];
+  snprintf(body, sizeof(body),
+           "{\"board\":\"7\",\"version\":\"%s\","
+           "\"selector_pin_level\":%d,\"rx_gpio\":19,"
+           "\"sample_us\":%lu,\"transitions\":%lu,"
+           "\"high_samples\":%lu,\"low_samples\":%lu,"
+           "\"twai_status_ok\":%s,\"twai_state\":%d,"
+           "\"rx_queue\":%lu,\"bus_errors\":%lu}",
+           APP_VERSION, selectorLevel,
+           static_cast<unsigned long>(micros() - start),
+           static_cast<unsigned long>(transitions),
+           static_cast<unsigned long>(highSamples),
+           static_cast<unsigned long>(lowSamples),
+           statusOk ? "true" : "false",
+           statusOk ? static_cast<int>(status.state) : -1,
+           statusOk ? static_cast<unsigned long>(status.msgs_to_rx) : 0UL,
+           statusOk ? static_cast<unsigned long>(status.bus_error_count) : 0UL);
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  diagnosticServer.send(200, "application/json", body);
+}
+
+static bool forceCanSelector() {
+  auto *expander = board && board->getIO_Expander() ?
+                   board->getIO_Expander()->getBase() : nullptr;
+  ++canSelectorForceCount;
+  canSelectorLastForceMs = millis();
+  // CH422G caches output levels. Toggle first so a repeated reassertion
+  // performs a real I2C write even when the cached state was already HIGH.
+  const bool lowOk = expander && expander->digitalWrite(5, 0);
+  delay(2);
+  const bool highOk = expander && expander->digitalWrite(5, 1);
+  delay(2); // Let the mux settle before reading the physical EXIO5 pin.
+  canSelectorInput = expander ? expander->digitalRead(5) : -1;
+  canSelectOk = lowOk && highOk && canSelectorInput == 1;
+  if (canSelectOk) ++canSelectorVerifiedCount;
+  Serial.printf("CAN selector low=%u high=%u input=%d verified=%u attempts=%lu\n",
+                lowOk ? 1 : 0, highOk ? 1 : 0, canSelectorInput,
+                canSelectOk ? 1 : 0,
+                static_cast<unsigned long>(canSelectorForceCount));
+  return canSelectOk;
+}
+
+static void serviceCanSelector(uint32_t now) {
+  if (now - canSelectorLastCheckMs < CAN_SELECTOR_CHECK_MS) return;
+  canSelectorLastCheckMs = now;
+  auto *expander = board && board->getIO_Expander() ?
+                   board->getIO_Expander()->getBase() : nullptr;
+  canSelectorInput = expander ? expander->digitalRead(5) : -1;
+  if (canSelectorInput == 1) {
+    canSelectOk = true;
+    return;
+  }
+  canSelectOk = false;
+  const uint32_t lastTrafficMs = canLastRxMs ? canLastRxMs : firstCanMs;
+  if (now - lastTrafficMs >= CAN_SELECTOR_RETRY_MS &&
+      now - canSelectorLastForceMs >= CAN_SELECTOR_RETRY_MS) {
+    forceCanSelector();
+  }
+}
+
+static void sendExpanderDiagnostics() {
+  auto *expander = board && board->getIO_Expander() ?
+                   board->getIO_Expander()->getBase() : nullptr;
+  const int canSelectLevel = expander ? expander->digitalRead(5) : -1;
+  const int sdSelectLevel = expander ? expander->digitalRead(4) : -1;
+  char body[256];
+  snprintf(body, sizeof(body),
+           "{\"board\":\"7\",\"version\":\"%s\","
+           "\"expander\":\"CH422G\",\"can_select_pin\":%d,"
+           "\"sd_select_pin\":%d,\"rx_gpio\":%d,"
+           "\"can_ready\":%s,\"rx_count\":%lu}",
+           APP_VERSION, canSelectLevel, sdSelectLevel,
+           gpio_get_level(GPIO_NUM_19),
+           canReady ? "true" : "false", static_cast<unsigned long>(canRxCount));
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  diagnosticServer.send(200, "application/json", body);
+}
+
+static void sendStorageDiagnostics() {
+  const storage_log::Stats logStats = storage_log::stats();
+  char body[384];
+  snprintf(body, sizeof(body),
+           "{\"board\":\"7\",\"version\":\"%s\","
+           "\"sd_select_ok\":%s,\"sd_mounted\":%s,"
+           "\"paths_ready\":%s,\"capacity_bytes\":%llu,"
+           "\"filesystem_bytes\":%llu,\"used_bytes_at_check\":%llu,"
+           "\"logger_running\":%s,\"log_written\":%lu,"
+           "\"log_dropped\":%lu,\"log_write_failures\":%lu}",
+           APP_VERSION, sdSelectOk ? "true" : "false",
+           sdMounted ? "true" : "false", sdPathsReady ? "true" : "false",
+           static_cast<unsigned long long>(sdCapacityBytes),
+           static_cast<unsigned long long>(sdFilesystemBytes),
+           static_cast<unsigned long long>(sdUsedBytesCached),
+           logStats.running ? "true" : "false",
+           static_cast<unsigned long>(logStats.written),
+           static_cast<unsigned long>(logStats.dropped),
+           static_cast<unsigned long>(logStats.writeFailures));
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  diagnosticServer.send(200, "application/json", body);
+}
+
+static bool ensureSdDirectory(const char *path) {
+  File existing = SD.open(path);
+  if (existing) {
+    const bool isDirectory = existing.isDirectory();
+    existing.close();
+    return isDirectory;
+  }
+  if (SD.mkdir(path)) return true;
+  Serial.printf("SD directory unavailable: %s\n", path);
+  return false;
+}
+
+static void refreshSdSpaceCache() {
+  if (!sdMounted) {
+    sdFilesystemBytes = 0;
+    sdUsedBytesCached = 0;
+    return;
+  }
+  // Storage writers should call this after closing a batch of files, outside
+  // the display redraw and CAN receive paths. RECHECK also refreshes it.
+  sdFilesystemBytes = SD.totalBytes();
+  sdUsedBytesCached = SD.usedBytes();
+}
+
+static void mountSdStorage() {
+  // The original 7 wires its card to SPI. CH422G EXIO4 is active-low CS;
+  // keep EXIO5 high so the separate USB/CAN mux stays in CAN mode.
+  auto *expander = board && board->getIO_Expander() ?
+                   board->getIO_Expander()->getBase() : nullptr;
+  sdSelectOk = expander && expander->digitalWrite(4, 0) &&
+               expander->digitalRead(4) == 0;
+  if (!sdSelectOk) {
+    Serial.println("SD select line unavailable");
+    return;
+  }
+  SPI.setHwCs(false);
+  SPI.begin(12, 13, 11, -1);
+  if (!SD.begin(static_cast<uint8_t>(-1), SPI, 4000000, "/sdcard")) {
+    Serial.println("SD mount failed or no card inserted");
+    SD.end();
+    return;
+  }
+  if (SD.cardType() == CARD_NONE) {
+    Serial.println("SD card not detected");
+    SD.end();
+    return;
+  }
+  sdMounted = true;
+  sdCapacityBytes = SD.cardSize();
+  sdPathsReady = ensureSdDirectory("/logs");
+  sdPathsReady = ensureSdDirectory("/images") && sdPathsReady;
+  sdPathsReady = ensureSdDirectory("/videos") && sdPathsReady;
+  sdPathsReady = ensureSdDirectory("/sync") && sdPathsReady;
+  refreshSdSpaceCache();
+  if (sdPathsReady && !storage_log::begin())
+    Serial.println("SD logger could not start");
+  Serial.printf("SD mounted: %llu bytes; storage directories %s\n",
+                static_cast<unsigned long long>(sdCapacityBytes),
+                sdPathsReady ? "ready" : "incomplete");
+}
+
+static void recordStorageSample(uint32_t now) {
+  if (now - lastStorageSampleMs < 1000) return;
+  lastStorageSampleMs = now;
+  if (!sdMounted || !sdPathsReady || ota::installing()) return;
+  storage_log::Sample sample = {};
+  sample.uptimeMs = now;
+  const time_t wallTime = time(nullptr);
+  if (wallTime >= 1700000000LL && wallTime <= UINT32_MAX)
+    sample.utcSeconds = static_cast<uint32_t>(wallTime);
+  sample.tripKm = trip.km;
+  sample.tripFuelLiters = trip.liters;
+  sample.tripDefLiters = trip.defEstimatedLiters;
+  sample.odometerKm = cumulativeAnchors.distanceRaw * 0.005;
+  sample.engineFuelTotalLiters = cumulativeAnchors.fuelRaw * 0.001;
+  sample.speedKmH = speedKmH;
+  sample.rpm = engineRpm;
+  sample.fuelLitersPerHour = fuelLph;
+  const EngineReading &boost = engineReadings[static_cast<uint8_t>(EngineParam::BoostPressure)];
+  const EngineReading &battery = engineReadings[static_cast<uint8_t>(EngineParam::BatteryVoltage)];
+  sample.boostKpa = boost.value;
+  sample.batteryVolts = battery.value;
+  if (lastSpeedMs && now - lastSpeedMs <= STALE_MS) sample.validMask |= storage_log::Speed;
+  if (lastEngineRpmMs && now - lastEngineRpmMs <= STALE_MS) sample.validMask |= storage_log::Rpm;
+  if (lastFuelMs && now - lastFuelMs <= STALE_MS) sample.validMask |= storage_log::FuelRate;
+  if ((cumulativeAnchors.validMask & 1) && lastDistanceValidMs &&
+      now - lastDistanceValidMs <= LIFESPAN_DISPLAY_FRESH_MS)
+    sample.validMask |= storage_log::Odometer;
+  if ((cumulativeAnchors.validMask & 2) && lastFuelCounterValidMs &&
+      now - lastFuelCounterValidMs <= LIFESPAN_DISPLAY_FRESH_MS)
+    sample.validMask |= storage_log::EngineFuelTotal;
+  if (boost.lastMs && now - boost.lastMs <= STALE_MS) sample.validMask |= storage_log::Boost;
+  if (battery.lastMs && now - battery.lastMs <= STALE_MS) sample.validMask |= storage_log::Battery;
+  storage_log::submit(sample);
+}
+
+static void reassertCanSelector() {
+  auto *expander = board && board->getIO_Expander() ?
+                   board->getIO_Expander()->getBase() : nullptr;
+  const int inputBefore = expander ? expander->digitalRead(5) : -1;
+  const bool writeOk = forceCanSelector();
+  char body[256];
+  snprintf(body, sizeof(body),
+           "{\"board\":\"7\",\"version\":\"%s\","
+           "\"write_ok\":%s,\"input_before\":%d,"
+           "\"input_after\":%d,\"force_count\":%lu,\"rx_count\":%lu}",
+           APP_VERSION, writeOk ? "true" : "false", inputBefore,
+           canSelectorInput, static_cast<unsigned long>(canSelectorForceCount),
+           static_cast<unsigned long>(canRxCount));
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  diagnosticServer.send(writeOk ? 200 : 503, "application/json", body);
+}
+
+static void serviceDiagnosticServer() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!diagnosticServerStarted) {
+    diagnosticServer.begin();
+    diagnosticServerStarted = true;
+    Serial.printf("Wi-Fi diagnostics at http://%s/diag\n",
+                  WiFi.localIP().toString().c_str());
+  }
+  diagnosticServer.handleClient();
 }
 
 static bool startCan(twai_mode_t mode) {
@@ -1106,6 +3558,93 @@ static bool startCan(twai_mode_t mode) {
     return false;
   }
   return true;
+}
+
+static void sendCanResetResult(int httpStatus, const char *result,
+                               int stopError, int uninstallError,
+                               uint32_t retryAfterMs = 0) {
+  twai_status_info_t status = {};
+  const bool statusOk = canReady && twai_get_status_info(&status) == ESP_OK;
+  char body[384];
+  snprintf(body, sizeof(body),
+           "{\"board\":\"7\",\"version\":\"%s\","
+           "\"result\":\"%s\",\"can_ready\":%s,\"twai_state\":%d,"
+           "\"selector_ok\":%s,\"reset_attempts\":%lu,"
+           "\"reset_successes\":%lu,\"rx_count\":%lu,"
+           "\"stop_error\":%d,\"uninstall_error\":%d,"
+           "\"retry_after_ms\":%lu}",
+           APP_VERSION, result, canReady ? "true" : "false",
+           statusOk ? static_cast<int>(status.state) : -1,
+           canSelectOk ? "true" : "false",
+           static_cast<unsigned long>(canResetAttempts),
+           static_cast<unsigned long>(canResetSuccesses),
+           static_cast<unsigned long>(canRxCount), stopError, uninstallError,
+           static_cast<unsigned long>(retryAfterMs));
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  diagnosticServer.send(httpStatus, "application/json", body);
+}
+
+static void resetCanController() {
+  if (ota::installing()) {
+    sendCanResetResult(409, "update_in_progress", -1, -1);
+    return;
+  }
+  if (clearJob.phase == ClearPhase::ReadyToSend ||
+      clearJob.phase == ClearPhase::WaitingAck) {
+    sendCanResetResult(409, "dtc_clear_in_progress", -1, -1);
+    return;
+  }
+  const uint32_t now = millis();
+  if (canResetAttempts && now - canLastResetMs < CAN_RESET_COOLDOWN_MS) {
+    sendCanResetResult(429, "cooldown", -1, -1,
+                       CAN_RESET_COOLDOWN_MS - (now - canLastResetMs));
+    return;
+  }
+  ++canResetAttempts;
+  canLastResetMs = now;
+  canLastResetOk = false;
+  int stopError = -1;
+  int uninstallError = -1;
+  if (canReady) {
+    stopError = static_cast<int>(twai_stop());
+    uninstallError = static_cast<int>(twai_driver_uninstall());
+    if (uninstallError != ESP_OK) {
+      Serial.printf("CAN manual reset uninstall failed: %d\n", uninstallError);
+      sendCanResetResult(503, "uninstall_failed", stopError, uninstallError);
+      return;
+    }
+  }
+
+  canReady = false;
+  activeRequests = false;
+  canState = TWAI_STATE_STOPPED;
+  ecmSeen = false;
+  lastEcmMs = 0;
+  canLastRxMs = 0;
+  canLastId = 0;
+  firstCanMs = now;
+  lastCanStatusMs = 0;
+  // An in-flight scan cannot finish after the driver is replaced.
+  diagSweepActive = false;
+  diagPending.queued = false;
+  diagQuery.active = false;
+  for (DiagTpSession &session : diagTp) session.active = false;
+  for (DiagNode &node : diagNodes)
+    for (DiagBucket &bucket : node.buckets) bucket.waiting = false;
+  diagDirty = true;
+
+  const bool selectorOk = forceCanSelector();
+  canReady = startCan(TWAI_MODE_LISTEN_ONLY);
+  canState = canReady ? TWAI_STATE_RUNNING : TWAI_STATE_STOPPED;
+  canLastResetOk = canReady;
+  if (canReady) ++canResetSuccesses;
+  Serial.printf("CAN manual reset: controller=%u selector=%u attempts=%lu\n",
+                canReady ? 1 : 0, selectorOk ? 1 : 0,
+                static_cast<unsigned long>(canResetAttempts));
+  sendCanResetResult(canReady ? 200 : 503,
+                     !canReady ? "start_failed" :
+                     selectorOk ? "running_listen_only" : "running_selector_unverified",
+                     stopError, uninstallError);
 }
 
 static void serviceCan(uint32_t now) {
@@ -1174,10 +3713,18 @@ static bool engineParamSelected(EngineParam param) {
   return false;
 }
 
+static bool fuelRateVisible() {
+  return engineParamSelected(EngineParam::FuelRate);
+}
+
 static void setEngineReading(EngineParam param, float value) {
   EngineReading &reading = engineReadings[static_cast<uint8_t>(param)];
   reading.value = value;
   reading.lastMs = millis();
+}
+
+static void invalidateEngineReading(EngineParam param) {
+  engineReadings[static_cast<uint8_t>(param)].lastMs = 0;
 }
 
 static void decodeSelectedEngineFrame(uint32_t pgn, const twai_message_t &msg) {
@@ -1221,11 +3768,81 @@ static void decodeSelectedEngineFrame(uint32_t pgn, const twai_message_t &msg) {
   }
 }
 
+static void noteWheelFrame(uint32_t pgn, uint8_t sa, const twai_message_t &msg) {
+  if (msg.rtr || msg.data_length_code != 8) return;
+  WheelFrameTrace *trace = pgn == FE6E ? &hrwTrace :
+                           pgn == FEBF ? &ebc2Trace : nullptr;
+  if (!trace) return;
+  const uint32_t now = millis();
+  ++trace->count;
+  trace->lastMs = now;
+  trace->lastSa = sa;
+  memcpy(trace->data, msg.data, 8);
+  if (sa == BRAKE_SA) {
+    ++trace->brakeCount;
+    trace->lastBrakeMs = now;
+    memcpy(trace->brakeData, msg.data, 8);
+  }
+}
+
+static void decodeSelectedWheelFrame(uint32_t pgn, uint8_t sa,
+                                     const twai_message_t &msg) {
+  // The archived truck capture identifies brake controller SA 0B as the
+  // source of both wheel-speed PGNs. Observe other sources in /diag/wheels,
+  // but never mix an unverified source into the Engine gauge values.
+  if (currentPage != Page::Engine || sa != BRAKE_SA || msg.rtr ||
+      msg.data_length_code != 8) return;
+  static constexpr EngineParam hrwParams[4] = {
+      EngineParam::HrwFrontLeft, EngineParam::HrwFrontRight,
+      EngineParam::HrwRearLeft, EngineParam::HrwRearRight};
+  static constexpr EngineParam ebcParams[6] = {
+      EngineParam::EbcFrontLeft, EngineParam::EbcFrontRight,
+      EngineParam::EbcRear1Left, EngineParam::EbcRear1Right,
+      EngineParam::EbcRear2Left, EngineParam::EbcRear2Right};
+  if (pgn == FE6E) {
+    // HRW: four direct, little-endian 16-bit wheel speeds, 1/256 km/h.
+    for (uint8_t i = 0; i < 4; ++i) {
+      const EngineParam param = hrwParams[i];
+      if (!engineParamSelected(param)) continue;
+      const uint16_t raw = uint16_t(msg.data[2 * i]) |
+                           (uint16_t(msg.data[2 * i + 1]) << 8);
+      if (raw < 0xFB00) setEngineReading(param, raw / 256.0f);
+      else invalidateEngineReading(param);
+    }
+  } else if (pgn == FEBF) {
+    // EBC2: SPN 904 front-axle reference plus SPNs 905-910 relative speeds.
+    // The relative byte's zero offset is 125/16 = 7.8125 km/h.
+    const uint16_t rawReference = uint16_t(msg.data[0]) |
+                                  (uint16_t(msg.data[1]) << 8);
+    const bool referenceValid = rawReference < 0xFB00;
+    const float reference = rawReference / 256.0f;
+    for (uint8_t i = 0; i < 6; ++i) {
+      const EngineParam param = ebcParams[i];
+      if (!engineParamSelected(param)) continue;
+      const uint8_t rawRelative = msg.data[i + 2];
+      const float wheelSpeed = reference + rawRelative / 16.0f - 7.8125f;
+      if (referenceValid && rawRelative <= 250 &&
+          wheelSpeed >= 0.0f && wheelSpeed <= 250.0f)
+        setEngineReading(param, wheelSpeed);
+      else invalidateEngineReading(param);
+    }
+  }
+}
+
 static void decodeAftertreatmentFrame(uint32_t pgn, uint8_t sa, const twai_message_t &msg) {
   // The UDA estimate also feeds the persistent trip total, even on other pages.
-  if (currentPage != Page::Aftertreatment && !(pgn == FFC3 && sa == UDA_SA)) return;
+  if (msg.rtr) return;
+  if (currentPage != Page::Aftertreatment && currentPage != Page::UdaDetail &&
+      !(pgn == FFC3 && sa == UDA_SA)) return;
   const uint8_t *data = msg.data;
   uint8_t length = msg.data_length_code;
+  // UDA status is only decoded from a complete, passive FFC3 response.
+  if (pgn == FFC3 && sa == UDA_SA && length == 8) {
+    memcpy(udaStatus.raw, data + 4, sizeof(udaStatus.raw));
+    udaStatus.lastMs = millis();
+    udaStatus.valid = !(udaStatus.raw[0] == 0xFF && udaStatus.raw[1] == 0xFF &&
+                        udaStatus.raw[2] == 0xFF && udaStatus.raw[3] == 0xFF);
+  }
   AftertreatmentReading *reading = nullptr;
   if (pgn == F00F && sa != OUR_SA && sa != ECM_SA && length >= 2) {
     reading = &outletNox;
@@ -1556,10 +4173,180 @@ static bool handleClearFrame(uint32_t pgn, uint8_t sa, uint8_t destination,
   return true;
 }
 
+static uint32_t readLe32(const uint8_t *data) {
+  return uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
+         (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
+}
+
+static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
+  const uint8_t validBit = distance ? 1 : 2;
+  const double scale = distance ? 0.005 : 0.001;
+  uint32_t &anchor = distance ? cumulativeAnchors.distanceRaw : cumulativeAnchors.fuelRaw;
+  uint8_t &skipMask = distance ? cumulativeAnchors.skipDistanceMask :
+                                 cumulativeAnchors.skipFuelMask;
+  bool &seenThisBoot = distance ? distanceSeenThisBoot : fuelSeenThisBoot;
+  bool &candidate = distance ? distanceBootCandidate : fuelBootCandidate;
+  bool &candidateRebaseline = distance ? distanceCandidateRebaseline :
+                                       fuelCandidateRebaseline;
+  bool &candidateOffline = distance ? distanceCandidateOffline : fuelCandidateOffline;
+  uint32_t &candidateRaw = distance ? distanceCandidateRaw : fuelCandidateRaw;
+  uint32_t &lastFrame = distance ? lastDistanceFrameMs : lastFuelCounterFrameMs;
+  uint32_t &lastChange = distance ? lastDistanceChangeMs : lastFuelCounterChangeMs;
+  uint32_t &rxCount = distance ? distanceRxCount : fuelCounterRxCount;
+  uint32_t &acceptedCount = distance ? distanceAcceptedCount : fuelCounterAcceptedCount;
+  uint32_t &rejectedCount = distance ? distanceRejectedCount : fuelCounterRejectedCount;
+  uint32_t &rebaselineCount = distance ? distanceRebaselineCount : fuelCounterRebaselineCount;
+  lastFrame = now;
+  ++rxCount;
+  if (raw >= 0xFB000000UL) {
+    ++rejectedCount;
+    return;
+  }
+  if (distance) lastDistanceValidMs = now;
+  else lastFuelCounterValidMs = now;
+  if (!(cumulativeAnchors.validMask & validBit)) {
+    // First ever sample is only a baseline. Existing v0.14.0 trip values survive.
+    anchor = raw;
+    cumulativeAnchors.validMask |= validBit;
+    skipMask = 0;
+    anchorsDirty = true;
+    seenThisBoot = true;
+    lastChange = now;
+    if (!distance) lastFuelCounterAcceptedMs = now;
+    Serial.printf("%s cumulative baseline raw=%lu\n", distance ? "FEC1" : "FD09",
+                  static_cast<unsigned long>(raw));
+    return;
+  }
+  if (!seenThisBoot) {
+    seenThisBoot = true;
+    lastChange = now;
+    if (raw == anchor) {
+      if (!distance) lastFuelCounterAcceptedMs = now;
+      return;
+    }
+    // Uptime was lost across reboot. Require a second matching/forward sample
+    // before adding any genuine offline movement or fuel use.
+    candidate = true;
+    candidateOffline = true;
+    candidateRebaseline = raw < anchor;
+    candidateRaw = raw;
+    return;
+  }
+  bool confirmedOfflineSample = false;
+  if (candidate) {
+    if (candidateOffline && candidateRaw < anchor && raw >= anchor) {
+      if (raw == anchor) { candidate = false; return; }
+      candidateRaw = raw;
+      candidateRebaseline = false;
+      return;
+    }
+    if (candidateOffline && candidateRaw > anchor && raw < candidateRaw &&
+        raw >= anchor) {
+      if (raw == anchor) { candidate = false; return; }
+      // The first boot sample was too high. Confirm this lower offline value
+      // before applying it, rather than treating it as a live speed spike.
+      candidateRaw = raw;
+      return;
+    }
+    if (!candidateOffline &&
+        ((candidateRaw < anchor && raw >= anchor) ||
+         (candidateRaw > anchor && raw < candidateRaw))) {
+      candidate = false;
+      candidateRebaseline = false;
+    } else if (raw >= candidateRaw) {
+      candidate = false;
+      if (candidateRebaseline || raw < anchor ||
+          double(raw - anchor) * scale > (distance ? 100000.0 : 100000.0)) {
+        // A sustained decrease or extraordinary forward jump suggests an ECM
+        // counter reset/replacement. Keep the trip, but start a new anchor.
+        anchor = raw;
+        skipMask = 0;
+        anchorsDirty = true;
+        lastChange = now;
+        ++rebaselineCount;
+        if (!distance) {
+          lastFuelCounterAcceptedMs = now;
+          const fuel_calibration::Result result = fuel_calibration::invalidateInterval();
+          if (result != fuel_calibration::Result::Ok)
+            Serial.printf("Fuel calibration invalidate failed: %u\n", static_cast<unsigned>(result));
+          fuelProposalReady = false;
+          refuelRawReady = false;
+          snprintf(refuelNotice, sizeof(refuelNotice), "ECM TOTAL RESET - AUTO BASELINE CLEARED");
+        }
+        Serial.printf("%s cumulative rebaseline raw=%lu\n", distance ? "FEC1" : "FD09",
+                      static_cast<unsigned long>(raw));
+        return;
+      }
+      confirmedOfflineSample = candidateOffline;
+      candidateOffline = false;
+    } else {
+      candidateRaw = raw;
+      return;
+    }
+  }
+  if (raw == anchor) {
+    if (!distance) lastFuelCounterAcceptedMs = now;
+    return;
+  }
+  if (raw < anchor) {
+    candidate = true;
+    candidateOffline = false;
+    candidateRebaseline = true;
+    candidateRaw = raw;
+    ++rejectedCount;
+    return;
+  }
+  const double delta = double(raw - anchor) * scale;
+  const uint32_t elapsedMs = lastChange ? now - lastChange : 1000;
+  const double liveLimit = distance ? 0.25 + 300.0 * elapsedMs / 3600000.0 :
+                                      0.5 + 3000.0 * elapsedMs / 3600000.0;
+  // The first confirmed sample after reboot can represent hours or days with
+  // the LCD off. Only apply the per-interval speed/rate limit to live samples.
+  if (!confirmedOfflineSample && delta > liveLimit) {
+    candidate = true;
+    candidateOffline = false;
+    candidateRebaseline = true;
+    candidateRaw = raw;
+    ++rejectedCount;
+    Serial.printf("%s implausible cumulative jump %.3f (elapsed %lu ms)\n",
+                  distance ? "FEC1" : "FD09", delta,
+                  static_cast<unsigned long>(elapsedMs));
+    return;
+  }
+  // Correct accepted trip fuel increments only. The FD09 anchor and Lifespan
+  // values remain the ECM's unmodified high-resolution totals.
+  const double tripDelta = distance ? delta :
+      delta * (double(tripFuelFactorPpm) / 1000000.0);
+  if (!(skipMask & 0x01)) {
+    if (distance) trip.km += tripDelta;
+    else trip.liters += tripDelta;
+  }
+  for (uint8_t i = 0; i < 2; ++i) {
+    if (skipMask & (1 << (i + 1))) continue;
+    if (distance) tripExtras.pointToPoint[i].km += tripDelta;
+    else tripExtras.pointToPoint[i].liters += tripDelta;
+  }
+  if (!(skipMask & 0x08)) {
+    if (distance) tripExtras.longTerm.km += tripDelta;
+    else tripExtras.longTerm.liters += tripDelta;
+  }
+  skipMask = 0;
+  anchor = raw;
+  lastChange = now;
+  if (!distance) lastFuelCounterAcceptedMs = now;
+  ++acceptedCount;
+  tripDirty = true;
+  tripExtrasDirty = true;
+  anchorsDirty = true;
+}
+
 static void receiveCan() {
   twai_message_t msg;
   int count = 0;
   while (count++ < 120 && twai_receive(&msg, 0) == ESP_OK) {
+    ++canRxCount;
+    canLastRxMs = millis();
+    canLastId = msg.identifier;
     if (!msg.extd) continue;
     uint8_t sa = msg.identifier & 0xFF;
     uint32_t pgn = j1939Pgn(msg.identifier);
@@ -1569,6 +4356,8 @@ static void receiveCan() {
     if (!handleClearFrame(pgn, sa, destination, msg))
       handleDiagFrame(pgn, sa, destination, msg);
     decodeAftertreatmentFrame(pgn, sa, msg);
+    noteWheelFrame(pgn, sa, msg);
+    decodeSelectedWheelFrame(pgn, sa, msg);
     if (sa != ECM_SA) continue;
     if (pgn == FEF5 && msg.data_length_code >= 6) lastAmbientRxMs = millis();
     else if (pgn == FEF6 && msg.data_length_code >= 3) {
@@ -1578,17 +4367,6 @@ static void receiveCan() {
     if (pgn == F004) {
       ecmSeen = true;
       lastEcmMs = millis();
-      if (currentPage == Page::TripEconomy && msg.data_length_code >= 3) {
-        // EEC1 SPNs 512/513 are percent of reference torque, offset -125%.
-        if (msg.data[1] <= 250) {
-          driverTorqueCommand.value = static_cast<float>(msg.data[1]) - 125.0f;
-          driverTorqueCommand.lastMs = lastEcmMs;
-        }
-        if (msg.data[2] <= 250) {
-          actualTorque.value = static_cast<float>(msg.data[2]) - 125.0f;
-          actualTorque.lastMs = lastEcmMs;
-        }
-      }
       if (msg.data_length_code >= 5) {
         uint16_t rawRpm = msg.data[3] | (uint16_t(msg.data[4]) << 8);
         if (rawRpm < 0xFA00) {
@@ -1598,11 +4376,16 @@ static void receiveCan() {
       }
     }
     decodeSelectedEngineFrame(pgn, msg);
+    if (!msg.rtr && pgn == FEC1 && msg.data_length_code == 8)
+      applyCumulativeSample(true, readLe32(msg.data), millis());
+    if (!msg.rtr && pgn == FD09 && msg.data_length_code == 8)
+      applyCumulativeSample(false, readLe32(msg.data + 4), millis());
     if (pgn == FEF1 && msg.data_length_code >= 3) {
       uint16_t rawSpeed = msg.data[1] | (msg.data[2] << 8);
       if (rawSpeed < 0xFB00) {
+        uint32_t sampleNow = millis();
         speedKmH = rawSpeed / 256.0f;
-        lastSpeedMs = millis();
+        lastSpeedMs = sampleNow;
       }
     }
     if (pgn != FEF2 || msg.data_length_code < 6) continue;
@@ -1610,12 +4393,14 @@ static void receiveCan() {
     uint16_t rawInstant = msg.data[2] | (msg.data[3] << 8);
     uint16_t rawAverage = msg.data[4] | (msg.data[5] << 8);
     if (rawRate >= 0xFB00) continue;
+    uint32_t sampleNow = millis();
+    ++fuelRxCount;
     fuelLph = rawRate * 0.05f;
     instantValid = rawInstant < 0xFB00;
     averageValid = rawAverage < 0xFB00;
     if (instantValid) instantKmL = rawInstant / 512.0f;
     if (averageValid) averageKmL = rawAverage / 512.0f;
-    lastFuelMs = millis();
+    lastFuelMs = sampleNow;
   }
 }
 
@@ -1884,17 +4669,136 @@ static void pollEngineRequests(uint32_t now) {
   }
 }
 
-static void saveTrip() {
-  if (!tripDirty) return;
+static bool validTripCounter(const TripCounter &counter) {
+  return isfinite(counter.km) && isfinite(counter.liters) &&
+         counter.km >= 0 && counter.km < 10000000 &&
+         counter.liters >= 0 && counter.liters < 10000000;
+}
+
+static bool validMainTrip(const TripData &saved) {
+  return saved.version == 2 && isfinite(saved.km) && isfinite(saved.liters) &&
+         isfinite(saved.defEstimatedLiters) &&
+         saved.km >= 0 && saved.km < 10000000 &&
+         saved.liters >= 0 && saved.liters < 10000000 &&
+         saved.defEstimatedLiters >= 0 && saved.defEstimatedLiters < 10000000;
+}
+
+static bool validTripExtras(const TripExtras &saved) {
+  bool valid = saved.version == 1 && validTripCounter(saved.longTerm);
+  for (uint8_t i = 0; i < 2; ++i)
+    valid = valid && validTripCounter(saved.pointToPoint[i]) &&
+            memchr(saved.from[i], '\0', sizeof(saved.from[i])) &&
+            memchr(saved.to[i], '\0', sizeof(saved.to[i]));
+  return valid;
+}
+
+static bool validCumulativeSnapshot(const CumulativeTripSnapshot &saved) {
+  if (saved.version != CUMULATIVE_SNAPSHOT_VERSION || !saved.sequence ||
+      !validMainTrip(saved.main) || !validTripExtras(saved.extras) ||
+      (saved.anchors.validMask & ~uint8_t(3)) ||
+      (saved.anchors.skipDistanceMask & ~uint8_t(15)) ||
+      (saved.anchors.skipFuelMask & ~uint8_t(15))) return false;
+  return (!(saved.anchors.validMask & 1) || saved.anchors.distanceRaw < 0xFB000000UL) &&
+         (!(saved.anchors.validMask & 2) || saved.anchors.fuelRaw < 0xFB000000UL);
+}
+
+static bool saveTrip() {
+  if (!tripDirty && !tripExtrasDirty && !anchorsDirty) return true;
+  if (!tripPrefsReady) return false;
+  const uint32_t started = millis();
   trip.version = 2;
-  uint32_t started = millis();
-  Serial.printf("Trip NVS save begin ms=%lu\n", (unsigned long)started);
-  size_t saved = prefs.putBytes("state", &trip, sizeof(trip));
-  if (saved == sizeof(trip)) tripDirty = false;
+  tripExtras.version = 1;
+  CumulativeTripSnapshot snapshot = {};
+  snapshot.version = CUMULATIVE_SNAPSHOT_VERSION;
+  snapshot.sequence = cumulativeSaveSequence + 1;
+  if (!snapshot.sequence) snapshot.sequence = 1;
+  snapshot.main = trip;
+  snapshot.extras = tripExtras;
+  snapshot.anchors = cumulativeAnchors;
+  // The composite record commits first. If power fails while mirroring the
+  // legacy keys, v0.15.0 can still recover a consistent totals/anchor pair.
+  const size_t snapSaved = prefs.putBytes("cumtrip", &snapshot, sizeof(snapshot));
+  if (snapSaved != sizeof(snapshot)) {
+    lastSaveMs = millis();
+    Serial.println("Cumulative trip snapshot save failed");
+    return false;
+  }
+  cumulativeSaveSequence = snapshot.sequence;
+  loadedCumulativeSnapshot = true;
+  const size_t mainSaved = prefs.putBytes("state", &trip, sizeof(trip));
+  const size_t extraSaved = prefs.putBytes("extra", &tripExtras, sizeof(tripExtras));
+  const bool mirrored = mainSaved == sizeof(trip) && extraSaved == sizeof(tripExtras) &&
+                        prefs.putUInt("mirrorSeq", snapshot.sequence) == sizeof(uint32_t);
+  if (mirrored) {
+    tripDirty = false;
+    tripExtrasDirty = false;
+    anchorsDirty = false;
+  }
   lastSaveMs = millis();
-  Serial.printf("Trip NVS save end ms=%lu duration_ms=%lu bytes=%u\n",
-                (unsigned long)lastSaveMs, (unsigned long)(lastSaveMs - started),
-                (unsigned)saved);
+  Serial.printf("Trip NVS save seq=%lu snapshot=%u main=%u extra=%u mirror=%u ms=%lu\n",
+                static_cast<unsigned long>(snapshot.sequence), (unsigned)snapSaved,
+                (unsigned)mainSaved, (unsigned)extraSaved, mirrored ? 1 : 0,
+                static_cast<unsigned long>(lastSaveMs - started));
+  return true; // The composite snapshot is authoritative; legacy mirrors can retry.
+}
+
+static bool saveTripFuelFactor() {
+  if (!tripPrefsReady ||
+      tripFuelFactorDraftPpm < MIN_TRIP_FUEL_FACTOR_PPM ||
+      tripFuelFactorDraftPpm > MAX_TRIP_FUEL_FACTOR_PPM ||
+      tripFuelFactorDraftPpm % 10 != 0) {
+    settingsNotice = SettingsNotice::StorageError;
+    pageNeedsRedraw = true;
+    return false;
+  }
+  if (tripFuelFactorDraftPpm == tripFuelFactorPpm) {
+    settingsNotice = SettingsNotice::Saved;
+    pageNeedsRedraw = true;
+    return true;
+  }
+  // Commit any pending litres and their raw ECM anchors before switching the
+  // factor, so a power loss cannot replay that interval at the new rate.
+  if (!saveTrip()) {
+    settingsNotice = SettingsNotice::TripSaveError;
+    pageNeedsRedraw = true;
+    return false;
+  }
+  if (prefs.putUInt("fuelCorr", tripFuelFactorDraftPpm) != sizeof(uint32_t)) {
+    settingsNotice = SettingsNotice::StorageError;
+    pageNeedsRedraw = true;
+    return false;
+  }
+  tripFuelFactorPpm = tripFuelFactorDraftPpm;
+  settingsNotice = SettingsNotice::Saved;
+  pageNeedsRedraw = true;
+  Serial.printf("Trip fuel correction saved ppm=%lu\n",
+                static_cast<unsigned long>(tripFuelFactorPpm));
+  return true;
+}
+
+static bool markAutoFactorApplied() {
+  if (!tripPrefsReady || !fuelAutoMarkerReady || !fuel_calibration::ready()) {
+    settingsNotice = SettingsNotice::StorageError;
+    return false;
+  }
+  const uint32_t count = fuel_calibration::snapshot().sampleCount;
+  if (prefs.putUInt("autoUsedN", count) != sizeof(uint32_t)) {
+    settingsNotice = SettingsNotice::StorageError;
+    return false;
+  }
+  fuelAutoAppliedCount = count;
+  fuelAutoRecoveryPending = false;
+  return true;
+}
+
+static void saveTripNames() {
+  if (!tripPrefsReady) {
+    Serial.println("Trip name save skipped: NVS unavailable");
+    return;
+  }
+  tripNames.version = 1;
+  if (prefs.putBytes("names", &tripNames, sizeof(tripNames)) != sizeof(tripNames))
+    Serial.println("Trip name NVS save failed");
 }
 
 static void saveEngineLayout() {
@@ -1904,20 +4808,277 @@ static void saveEngineLayout() {
     Serial.println("Engine layout save failed");
 }
 
-static void integrateTrip(uint32_t now) {
-  if (!lastIntegrationMs) { lastIntegrationMs = now; return; }
-  uint32_t deltaMs = now - lastIntegrationMs;
-  lastIntegrationMs = now;
-  if (deltaMs > 500 || !lastFuelMs || !lastSpeedMs ||
-      now - lastFuelMs > STALE_MS || now - lastSpeedMs > STALE_MS) return;
-  double hours = deltaMs / 3600000.0;
-  trip.km += speedKmH * hours;
-  trip.liters += fuelLph * hours;
-  tripDirty = true;
-}
 
 static bool inside(const TouchPoint &point, int x, int y, int w, int h) {
   return point.x >= x && point.x < x + w && point.y >= y && point.y < y + h;
+}
+
+static void flashKeyboardKey(const TouchPoint &point, KeyFlashKind kind,
+                             uint8_t mode, uint32_t now) {
+  for (uint8_t row = 0; row < 3; ++row) {
+    const char *keys = wifiKeyRow(mode, row);
+    const int x0 = row == 0 ? 42 : row == 1 ? 78 : 114;
+    for (size_t index = 0; keys[index]; ++index) {
+      const int x = x0 + static_cast<int>(index) * 72;
+      const int y = 211 + row * 42;
+      if (!inside(point, x, y, 68, 38)) continue;
+      startKeyFlash(kind, x, y, 68, 38, now);
+      return;
+    }
+  }
+  static constexpr int special[][4] = {
+      {42, 295, 68, 38}, {618, 295, 68, 38}, {690, 295, 68, 38},
+      {42, 338, 125, 38}, {174, 338, 125, 38}, {306, 338, 125, 38},
+      {438, 338, 144, 38}, {590, 338, 168, 38}};
+  for (const auto &rect : special) {
+    if (!inside(point, rect[0], rect[1], rect[2], rect[3])) continue;
+    startKeyFlash(kind, rect[0], rect[1], rect[2], rect[3], now);
+    return;
+  }
+}
+
+static void submitPin(uint32_t now) {
+  if (pinLength != 6) {
+    pinNotice = PinNotice::NeedSix;
+    pageNeedsRedraw = true;
+    return;
+  }
+  uint8_t digest[32] = {};
+  if (pinUiState == PinUiState::SetupFirst) {
+    pendingPinRecord = {};
+    pendingPinRecord.version = 1;
+    esp_fill_random(pendingPinRecord.salt, sizeof(pendingPinRecord.salt));
+    if (!pinDigestFor(pendingPinRecord.salt, pinInput, pendingPinRecord.digest)) {
+      pinUiState = PinUiState::StorageError;
+    } else {
+      pinUiState = PinUiState::SetupConfirm;
+      pinNotice = PinNotice::None;
+    }
+  } else if (pinUiState == PinUiState::SetupConfirm) {
+    if (!pinDigestFor(pendingPinRecord.salt, pinInput, digest)) {
+      pinUiState = PinUiState::StorageError;
+    } else if (!samePinDigest(digest, pendingPinRecord.digest)) {
+      pendingPinRecord = {};
+      pinUiState = PinUiState::SetupFirst;
+      pinNotice = PinNotice::Mismatch;
+    } else {
+      PinRecord readback = {};
+      if (!pinPrefsReady ||
+          pinPrefs.putBytes("record", &pendingPinRecord, sizeof(pendingPinRecord)) != sizeof(pendingPinRecord) ||
+          pinPrefs.getBytes("record", &readback, sizeof(readback)) != sizeof(readback) ||
+          memcmp(&readback, &pendingPinRecord, sizeof(readback)) != 0) {
+        pinUiState = PinUiState::StorageError;
+      } else {
+        pinRecord = readback;
+        pendingPinRecord = {};
+        pinUiState = PinUiState::Unlocked;
+        pinNotice = PinNotice::None;
+        currentPage = Page::Home;
+        homePage = 0;
+        ignoreTouchUntilRelease = true;
+        pinKeyHeld = false;
+      }
+    }
+  } else if (pinUiState == PinUiState::Unlock) {
+    if (!pinDigestFor(pinRecord.salt, pinInput, digest)) {
+      pinUiState = PinUiState::StorageError;
+    } else if (samePinDigest(digest, pinRecord.digest)) {
+      pinUiState = PinUiState::Unlocked;
+      pinNotice = PinNotice::None;
+      pinWrongAttempts = 0;
+      currentPage = Page::Home;
+      homePage = 0;
+      ignoreTouchUntilRelease = true;
+      pinKeyHeld = false;
+    } else if (++pinWrongAttempts >= 5) {
+      pinWrongAttempts = 0;
+      pinRetryUntilMs = now + 30000;
+      pinNotice = PinNotice::Wait;
+    } else {
+      pinNotice = PinNotice::Wrong;
+    }
+  }
+  volatile uint8_t *temporary = digest;
+  for (size_t i = 0; i < sizeof(digest); ++i) temporary[i] = 0;
+  if (pinUiState == PinUiState::Unlocked) {
+    keyFlashKind = KeyFlashKind::None;
+    keyFlashPhase = 0;
+    keyFlashDirty = false;
+  }
+  clearPinInput();
+  pageNeedsRedraw = true;
+}
+
+static bool savePinLockEnabled(uint8_t enabled) {
+  return pinPrefsReady && pinPrefs.putUChar("enabled", enabled) == 1 &&
+         pinPrefs.getType("enabled") == PT_U8 &&
+         pinPrefs.getUChar("enabled", 0xFF) == enabled;
+}
+
+static void submitSettingsPin(uint32_t now) {
+  if (pinLength != 6) {
+    pinNotice = PinNotice::NeedSix;
+    pageNeedsRedraw = true;
+    return;
+  }
+  uint8_t digest[32] = {};
+  if (lockSettingsFlow == LockSettingsFlow::VerifyDisable) {
+    if (!pinDigestFor(pinRecord.salt, pinInput, digest)) {
+      snprintf(lockSettingsMessage, sizeof(lockSettingsMessage), "PIN CHECK FAILED");
+      lockSettingsFlow = LockSettingsFlow::None;
+    } else if (!samePinDigest(digest, pinRecord.digest)) {
+      if (++pinWrongAttempts >= 5) {
+        pinWrongAttempts = 0;
+        pinRetryUntilMs = now + 30000;
+        pinNotice = PinNotice::Wait;
+      } else pinNotice = PinNotice::Wrong;
+    } else if (!savePinLockEnabled(0)) {
+      snprintf(lockSettingsMessage, sizeof(lockSettingsMessage), "PIN SAVE FAILED");
+      lockSettingsFlow = LockSettingsFlow::None;
+    } else {
+      pinLockEnabled = false;
+      pinWrongAttempts = 0;
+      pinRetryUntilMs = 0;
+      lockSettingsFlow = LockSettingsFlow::None;
+      snprintf(lockSettingsMessage, sizeof(lockSettingsMessage), "LOCK OFF / SAVED");
+    }
+  } else if (lockSettingsFlow == LockSettingsFlow::SetupFirst) {
+    pendingPinRecord = {};
+    pendingPinRecord.version = 1;
+    esp_fill_random(pendingPinRecord.salt, sizeof(pendingPinRecord.salt));
+    if (!pinDigestFor(pendingPinRecord.salt, pinInput, pendingPinRecord.digest)) {
+      snprintf(lockSettingsMessage, sizeof(lockSettingsMessage), "PIN SAVE FAILED");
+      lockSettingsFlow = LockSettingsFlow::None;
+    } else {
+      lockSettingsFlow = LockSettingsFlow::SetupConfirm;
+      pinNotice = PinNotice::None;
+    }
+  } else if (lockSettingsFlow == LockSettingsFlow::SetupConfirm) {
+    if (!pinDigestFor(pendingPinRecord.salt, pinInput, digest)) {
+      snprintf(lockSettingsMessage, sizeof(lockSettingsMessage), "PIN SAVE FAILED");
+      lockSettingsFlow = LockSettingsFlow::None;
+    } else if (!samePinDigest(digest, pendingPinRecord.digest)) {
+      pendingPinRecord = {};
+      lockSettingsFlow = LockSettingsFlow::SetupFirst;
+      pinNotice = PinNotice::Mismatch;
+    } else {
+      PinRecord readback = {};
+      if (!pinPrefsReady ||
+          pinPrefs.putBytes("record", &pendingPinRecord, sizeof(pendingPinRecord)) != sizeof(pendingPinRecord) ||
+          pinPrefs.getBytes("record", &readback, sizeof(readback)) != sizeof(readback) ||
+          memcmp(&readback, &pendingPinRecord, sizeof(readback)) != 0) {
+        snprintf(lockSettingsMessage, sizeof(lockSettingsMessage), "PIN SAVE FAILED");
+        lockSettingsFlow = LockSettingsFlow::None;
+      } else {
+        pinRecord = readback;
+        if (!savePinLockEnabled(1)) {
+          snprintf(lockSettingsMessage, sizeof(lockSettingsMessage), "PIN SAVE FAILED");
+        } else {
+          pinLockEnabled = true;
+          snprintf(lockSettingsMessage, sizeof(lockSettingsMessage), "LOCK ON / SAVED");
+        }
+        lockSettingsFlow = LockSettingsFlow::None;
+      }
+    }
+  }
+  volatile uint8_t *temporary = digest;
+  for (size_t i = 0; i < sizeof(digest); ++i) temporary[i] = 0;
+  if (lockSettingsFlow == LockSettingsFlow::None) {
+    pendingPinRecord = {};
+    pinNotice = PinNotice::None;
+    keyFlashKind = KeyFlashKind::None;
+    keyFlashPhase = 0;
+    keyFlashDirty = false;
+  }
+  clearPinInput();
+  pageNeedsRedraw = true;
+}
+
+static void pollScreenLockTouch(const TouchPoint &point, bool touched,
+                                uint32_t now) {
+  if (!touched) {
+    pinKeyHeld = false;
+    return;
+  }
+  if (pinKeyHeld) return;
+  pinKeyHeld = true;
+  if (lockSettingsFlow == LockSettingsFlow::None) {
+    if (inside(point, 211, 268, 378, 65)) {
+      clearPinInput();
+      pinNotice = PinNotice::None;
+      lockSettingsMessage[0] = '\0';
+      pendingPinRecord = {};
+      lockSettingsFlow = pinLockEnabled ? LockSettingsFlow::VerifyDisable :
+                                     LockSettingsFlow::SetupFirst;
+      pageNeedsRedraw = true;
+    }
+    return;
+  }
+  if (lockSettingsFlow == LockSettingsFlow::VerifyDisable &&
+      pinRetryUntilMs && static_cast<int32_t>(now - pinRetryUntilMs) < 0) {
+    pinNotice = PinNotice::Wait;
+    pageNeedsRedraw = true;
+    return;
+  }
+  if (pinRetryUntilMs && static_cast<int32_t>(now - pinRetryUntilMs) >= 0) {
+    pinRetryUntilMs = 0;
+    pinNotice = PinNotice::None;
+  }
+  for (int row = 0; row < 4; ++row) {
+    for (int column = 0; column < 3; ++column) {
+      const int x = 240 + column * 108;
+      const int y = 224 + row * 52;
+      if (!inside(point, x, y, 96, 43)) continue;
+      startKeyFlash(KeyFlashKind::Pin, x, y, 96, 43, now);
+      if (row == 3 && column == 0) {
+        if (pinLength) pinInput[--pinLength] = '\0';
+        pinNotice = PinNotice::None;
+      } else if (row == 3 && column == 2) {
+        submitSettingsPin(now);
+      } else if (pinLength < 6) {
+        pinInput[pinLength++] = row == 3 ? '0' :
+            static_cast<char>('1' + row * 3 + column);
+        pinInput[pinLength] = '\0';
+        pinNotice = PinNotice::None;
+      }
+      pageNeedsRedraw = true;
+      return;
+    }
+  }
+}
+
+static void pollPinTouch(const TouchPoint &point, bool touched, uint32_t now) {
+  if (!touched) {
+    pinKeyHeld = false;
+    return;
+  }
+  if (pinKeyHeld || pinUiState == PinUiState::StorageError) return;
+  pinKeyHeld = true;
+  if (pinUiState == PinUiState::Unlock && pinRetryUntilMs &&
+      static_cast<int32_t>(now - pinRetryUntilMs) < 0) return;
+  if (pinRetryUntilMs && static_cast<int32_t>(now - pinRetryUntilMs) >= 0) {
+    pinRetryUntilMs = 0;
+    pinNotice = PinNotice::None;
+  }
+  for (int row = 0; row < 4; ++row) {
+    for (int column = 0; column < 3; ++column) {
+      if (!inside(point, 240 + column * 108, 224 + row * 52, 96, 43)) continue;
+      startKeyFlash(KeyFlashKind::Pin, 240 + column * 108,
+                    224 + row * 52, 96, 43, now);
+      if (row == 3 && column == 0) {
+        if (pinLength) pinInput[--pinLength] = '\0';
+        pinNotice = PinNotice::None;
+      } else if (row == 3 && column == 2) {
+        submitPin(now);
+      } else if (pinLength < 6) {
+        pinInput[pinLength++] = row == 3 ? '0' : static_cast<char>('1' + row * 3 + column);
+        pinInput[pinLength] = '\0';
+        pinNotice = PinNotice::None;
+      }
+      pageNeedsRedraw = true;
+      return;
+    }
+  }
 }
 
 static void appendWifiCharacter(char key) {
@@ -1934,24 +5095,71 @@ static void appendWifiCharacter(char key) {
   wifiInputError[0] = '\0';
 }
 
+static void appendTripLocationCharacter(char key) {
+  const size_t length = strlen(tripLocationDraft);
+  if (length >= sizeof(tripLocationDraft) - 1) {
+    tripLocationTooLong = true;
+    return;
+  }
+  tripLocationDraft[length] = key;
+  tripLocationDraft[length + 1] = '\0';
+  tripLocationTooLong = false;
+}
+
 static void openPage(Page page) {
   if (page == currentPage) return;
   Page previousPage = currentPage;
+  const bool wasTyrePage = previousPage == Page::TyreManagement ||
+      previousPage == Page::TyreUnit || previousPage == Page::TyreDetail ||
+      previousPage == Page::TyreConfirm;
+  const bool enteringTyrePage = page == Page::TyreManagement ||
+      page == Page::TyreUnit || page == Page::TyreDetail ||
+      page == Page::TyreConfirm;
+  if (wasTyrePage && !enteringTyrePage) {
+    tyrePickMode = TyrePickMode::None;
+    tyreSelectionMask = 0;
+    tyreNotice[0] = '\0';
+  }
   if (previousPage == Page::Diagnostics && page != Page::Diagnostics) {
     diagSweepActive = false;
     diagPending.queued = false;
   }
+  if (previousPage == Page::ScreenLock || page == Page::ScreenLock) {
+    clearPinInput();
+    pendingPinRecord = {};
+    lockSettingsFlow = LockSettingsFlow::None;
+    lockSettingsMessage[0] = '\0';
+    pinNotice = PinNotice::None;
+    pinKeyHeld = false;
+  }
+  if (previousPage == Page::RefuelPrompt && page != Page::NumberEntry)
+    fuelProposalReady = false;
   currentPage = page;
+  tyreConfirmHoldMs = 0;
+  if (page == Page::FuelCorrection) {
+    tripFuelFactorDraftPpm = tripFuelFactorPpm;
+    settingsNotice = SettingsNotice::None;
+  }
+  if (page == Page::RefuelPrompt && previousPage == Page::TripDetail) {
+    fuelProposalReady = false;
+    refuelNotice[0] = '\0';
+  }
+  keyFlashKind = KeyFlashKind::None;
+  keyFlashPhase = 0;
+  keyFlashDirty = false;
   pageNeedsRedraw = true;
   ignoreTouchUntilRelease = true;
   resetHoldMs = 0;
   resetLatched = false;
+  resetFeedbackMs = 0;
   defResetHoldMs = 0;
   defResetLatched = false;
   clearHoldMs = 0;
   clearHoldLatched = false;
   otaInstallHoldMs = 0;
   wifiKeyHeld = false;
+  tripLocationKeyHeld = false;
+  numberKeyHeld = false;
   if (page == Page::Diagnostics) {
     if (previousPage != Page::DiagnosticsHistoryDetail) diagPage = 0;
     diagDirty = true;
@@ -1959,23 +5167,593 @@ static void openPage(Page page) {
   Serial.printf("Open page: %s\n", pageTitle(page));
 }
 
+static void showTyreNotice(const char *message) {
+  snprintf(tyreNotice, sizeof(tyreNotice), "%s", message);
+  pageNeedsRedraw = true;
+  ignoreTouchUntilRelease = true;
+}
+
+static const char *tyreResultMessage(tyre_state::Result result) {
+  switch (result) {
+    case tyre_state::Result::Ok: return "SAVED";
+    case tyre_state::Result::StorageUnavailable: return "TYRE STORAGE UNAVAILABLE";
+    case tyre_state::Result::Corrupt: return "TYRE DATA NEEDS SERVICE";
+    case tyre_state::Result::InvalidSelection: return "SELECT A TYRE POSITION";
+    case tyre_state::Result::InvalidSlot: return "INVALID TYRE POSITION";
+    case tyre_state::Result::InvalidValue: return "INVALID ODOMETER OR LIFE LIMIT";
+    case tyre_state::Result::MissingSource: return "SOURCE HAS NO TYRE DATA";
+    case tyre_state::Result::DestinationOccupied: return "DESTINATION HAS DATA; USE SWAP";
+    case tyre_state::Result::SaveFailed: return "TYRE SAVE FAILED";
+  }
+  return "TYRE CHANGE FAILED";
+}
+
+static void openNumberEntry(NumberTarget target, uint8_t group = 0) {
+  numberReturnPage = currentPage;
+  numberTarget = target;
+  numberTyreGroup = group;
+  numberNotice[0] = '\0';
+  numberInput[0] = '\0';
+  numberReplaceOnDigit = target != NumberTarget::PumpLitres;
+  if (target == NumberTarget::TyreLife)
+    snprintf(numberInput, sizeof(numberInput), "%lu",
+             static_cast<unsigned long>(tyre_state::lifeKm(group)));
+  else if (target == NumberTarget::FuelFactor)
+    formatTripFuelFactor(tripFuelFactorPpm, numberInput, sizeof(numberInput));
+  openPage(Page::NumberEntry);
+}
+
+static bool parseNumberInput(double &value) {
+  if (!numberInput[0]) return false;
+  uint8_t decimalCount = 0, fractionalDigits = 0;
+  for (const char *cursor = numberInput; *cursor; ++cursor) {
+    if (*cursor == '.') {
+      if (++decimalCount > 1) return false;
+    } else if (*cursor >= '0' && *cursor <= '9') {
+      if (decimalCount) ++fractionalDigits;
+    } else return false;
+  }
+  const uint8_t maxFraction = numberTarget == NumberTarget::TyreLife ? 0 :
+                              numberTarget == NumberTarget::FuelFactor ? 5 : 3;
+  if (fractionalDigits > maxFraction ||
+      (numberTarget == NumberTarget::TyreLife && decimalCount)) return false;
+  char *end = nullptr;
+  value = strtod(numberInput, &end);
+  return end && *end == '\0' && isfinite(value) && value >= 0.0;
+}
+
+static void saveNumberEntry() {
+  double value = 0;
+  if (!parseNumberInput(value)) {
+    snprintf(numberNotice, sizeof(numberNotice), "ENTER A VALID NUMBER");
+    pageNeedsRedraw = true;
+    return;
+  }
+  if (numberTarget == NumberTarget::TyreLife) {
+    if (value < 10 || value > 1000000) {
+      snprintf(numberNotice, sizeof(numberNotice), "USE 10 TO 1,000,000 KM");
+      pageNeedsRedraw = true;
+      return;
+    }
+    const uint32_t limit = static_cast<uint32_t>(value);
+    const tyre_state::Result result = tyre_state::setLifeKm(numberTyreGroup, limit);
+    tyreSettingsSaveOk = result == tyre_state::Result::Ok;
+    snprintf(tyreSettingsNotice, sizeof(tyreSettingsNotice), "%s",
+             result == tyre_state::Result::Ok ? "LIFE LIMIT SAVED" :
+             tyreResultMessage(result));
+    openPage(Page::TyreSettings);
+    return;
+  }
+  if (numberTarget == NumberTarget::FuelFactor) {
+    if (value < 0.9 || value > 1.2) {
+      snprintf(numberNotice, sizeof(numberNotice), "USE 0.90000 TO 1.20000");
+      pageNeedsRedraw = true;
+      return;
+    }
+    tripFuelFactorDraftPpm = static_cast<uint32_t>(llround(value * 100000.0)) * 10;
+    if (saveTripFuelFactor() && fuelAutoRecoveryPending &&
+        !markAutoFactorApplied())
+      settingsNotice = SettingsNotice::StorageError;
+    const SettingsNotice result = settingsNotice;
+    openPage(Page::FuelCorrection);
+    settingsNotice = result;
+    return;
+  }
+  if (numberTarget == NumberTarget::PumpLitres) {
+    if (!refuelRawReady) {
+      snprintf(numberNotice, sizeof(numberNotice), "REFILL ECM SNAPSHOT UNAVAILABLE");
+      pageNeedsRedraw = true;
+      return;
+    }
+    fuel_calibration::Proposal proposed = {};
+    const fuel_calibration::Result result = fuel_calibration::preview(
+        refuelEndRaw, value, proposed);
+    if (result != fuel_calibration::Result::Ok) {
+      snprintf(numberNotice, sizeof(numberNotice), "%s", fuelCalibrationResultText(result));
+      pageNeedsRedraw = true;
+      return;
+    }
+    fuelProposal = proposed;
+    fuelProposalReady = true;
+    refuelNotice[0] = '\0';
+    openPage(Page::RefuelPrompt);
+  }
+}
+
+static void pollNumberTouch(const TouchPoint &point, bool touched, uint32_t now) {
+  if (!touched) {
+    numberKeyHeld = false;
+    return;
+  }
+  if (numberKeyHeld) return;
+  numberKeyHeld = true;
+  static constexpr char digits[4][3] = {{'1','2','3'}, {'4','5','6'},
+                                         {'7','8','9'}, {'.','0','<'}};
+  for (uint8_t row = 0; row < 4; ++row) {
+    for (uint8_t column = 0; column < 3; ++column) {
+      const int x = 42 + column * 154;
+      const int y = 211 + row * 40;
+      if (!inside(point, x, y, 140, 36)) continue;
+      const char key = digits[row][column];
+      if (key == '.' && numberTarget == NumberTarget::TyreLife) return;
+      startKeyFlash(KeyFlashKind::Number, x, y, 140, 36, now);
+      numberNotice[0] = '\0';
+      size_t length = strlen(numberInput);
+      if (key == '<') {
+        if (length) numberInput[length - 1] = '\0';
+        numberReplaceOnDigit = false;
+      } else {
+        if (numberReplaceOnDigit) {
+          numberInput[0] = '\0';
+          length = 0;
+          numberReplaceOnDigit = false;
+        }
+        if (key == '.') {
+          if (strchr(numberInput, '.')) return;
+          if (!length) { numberInput[0] = '0'; numberInput[1] = '\0'; length = 1; }
+        }
+        if (length + 1 < sizeof(numberInput)) {
+          numberInput[length] = key;
+          numberInput[length + 1] = '\0';
+        }
+      }
+      pageNeedsRedraw = true;
+      return;
+    }
+  }
+  if (inside(point, 516, 211, 242, 45)) {
+    startKeyFlash(KeyFlashKind::Number, 516, 211, 242, 45, now);
+    numberInput[0] = '\0';
+    numberReplaceOnDigit = false;
+    numberNotice[0] = '\0';
+  } else if (inside(point, 516, 266, 242, 45)) {
+    openPage(numberReturnPage);
+  } else if (inside(point, 516, 321, 242, 48)) {
+    startKeyFlash(KeyFlashKind::Number, 516, 321, 242, 48, now);
+    saveNumberEntry();
+  }
+  pageNeedsRedraw = true;
+}
+
+static bool resetTripCounter(uint8_t index, uint32_t now,
+                             const char *feedback = "TRIP RESET") {
+  // Preserve the old totals before touching this counter. The composite NVS
+  // snapshot is the rollback point if the reset snapshot cannot be written.
+  if (!saveTrip()) {
+    resetLatched = true;
+    resetFeedbackMs = now;
+    snprintf(refuelFeedback, sizeof(refuelFeedback), "TRIP SAVE FAILED - RETRY");
+    pageNeedsRedraw = true;
+    return false;
+  }
+  const TripData priorTrip = trip;
+  const TripExtras priorExtras = tripExtras;
+  const auto priorAnchors = cumulativeAnchors;
+  const bool priorTripDirty = tripDirty;
+  const bool priorExtrasDirty = tripExtrasDirty;
+  const bool priorAnchorsDirty = anchorsDirty;
+  if (index == 0) {
+    trip.km = 0;
+    trip.liters = 0;
+    tripDirty = true;
+  } else {
+    tripExtras.pointToPoint[index - 1] = {0, 0};
+    tripExtrasDirty = true;
+  }
+  // The next ECM delta may include usage before this touch. Skip it only for
+  // this counter; the other trip counters continue accumulating normally.
+  cumulativeAnchors.skipDistanceMask |= 1 << index;
+  cumulativeAnchors.skipFuelMask |= 1 << index;
+  anchorsDirty = true;
+  if (!saveTrip()) {
+    trip = priorTrip;
+    tripExtras = priorExtras;
+    cumulativeAnchors = priorAnchors;
+    tripDirty = priorTripDirty;
+    tripExtrasDirty = priorExtrasDirty;
+    anchorsDirty = priorAnchorsDirty;
+    resetLatched = true;
+    resetFeedbackMs = now;
+    snprintf(refuelFeedback, sizeof(refuelFeedback), "TRIP SAVE FAILED - RETRY");
+    pageNeedsRedraw = true;
+    return false;
+  }
+  resetLatched = true;
+  resetFeedbackMs = now;
+  snprintf(refuelFeedback, sizeof(refuelFeedback), "%s", feedback);
+  pageNeedsRedraw = true;
+  Serial.printf("Trip counter %u reset by touch\n", index);
+  return true;
+}
+
+static bool finishRefuellingReset(uint32_t now, const char *feedback) {
+  if (!resetTripCounter(0, now, feedback)) {
+    snprintf(refuelNotice, sizeof(refuelNotice), "TRIP SAVE FAILED - RETRY RESET");
+    ignoreTouchUntilRelease = true;
+    return false;
+  }
+  refuelProgress = RefuelProgress::None;
+  refuelNotice[0] = '\0';
+  openPage(Page::TripDetail);
+  resetLatched = true;
+  resetFeedbackMs = now;
+  snprintf(refuelFeedback, sizeof(refuelFeedback), "%s", feedback);
+  ignoreTouchUntilRelease = true;
+  return true;
+}
+
+static void finishRefuelApply(uint32_t now) {
+  tripFuelFactorDraftPpm = fuelProposal.suggestedPpm;
+  if (!saveTripFuelFactor() || !markAutoFactorApplied()) {
+    snprintf(refuelNotice, sizeof(refuelNotice), "FACTOR SAVE FAILED - RETRY FACTOR");
+    pageNeedsRedraw = true;
+    ignoreTouchUntilRelease = true;
+    return;
+  }
+  refuelProgress = RefuelProgress::ResetSave;
+  refuelResetSuccess = "TRIP RESET / AUTO FACTOR APPLIED";
+  finishRefuellingReset(now, refuelResetSuccess);
+}
+
+static void refuelError(fuel_calibration::Result result) {
+  snprintf(refuelNotice, sizeof(refuelNotice), "%s", fuelCalibrationResultText(result));
+  pageNeedsRedraw = true;
+  ignoreTouchUntilRelease = true;
+}
+
+static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
+                                  uint32_t now) {
+  if (!touched) return;
+  const bool upperLeft = inside(point, 42, 264, 340, 55);
+  const bool upperRight = inside(point, 410, 264, 348, 55);
+  const bool lowerLeft = inside(point, 42, 327, 340, 43);
+  const bool lowerRight = inside(point, 410, 327, 348, 43);
+  if (refuelProgress == RefuelProgress::FactorSave) {
+    if (upperLeft) finishRefuelApply(now);
+    return;
+  }
+  if (refuelProgress == RefuelProgress::ResetSave) {
+    if (upperLeft) finishRefuellingReset(now, refuelResetSuccess);
+    return;
+  }
+  if (!refuelRawReady) {
+    if (upperRight) openPage(Page::TripDetail);
+    else if (upperLeft) {
+      const fuel_calibration::Result result = fuel_calibration::invalidateInterval();
+      if (result == fuel_calibration::Result::Ok) {
+        refuelProgress = RefuelProgress::ResetSave;
+        refuelResetSuccess = "TRIP RESET / AUTO BASELINE MISSED";
+        finishRefuellingReset(now, refuelResetSuccess);
+      }
+      else if (tripPrefsReady &&
+               prefs.putBool("fuelAuto", false) == sizeof(bool)) {
+        autoFuelCorrectionEnabled = false;
+        refuelProgress = RefuelProgress::ResetSave;
+        refuelResetSuccess = "TRIP RESET / AUTO DISABLED";
+        finishRefuellingReset(now, refuelResetSuccess);
+      } else refuelError(result);
+    } else if (lowerLeft) {
+      if (!fuel_calibration::ready()) {
+        refuelError(fuel_calibration::health());
+      } else if (!freshCalibrationFuel(now)) {
+        snprintf(refuelNotice, sizeof(refuelNotice), "ECM TOTAL STILL UNAVAILABLE");
+        pageNeedsRedraw = true;
+        ignoreTouchUntilRelease = true;
+      } else {
+        refuelEndRaw = cumulativeAnchors.fuelRaw;
+        refuelRawReady = true;
+        const fuel_calibration::Snapshot record = fuel_calibration::snapshot();
+        if (!record.intervalActive) {
+          const fuel_calibration::Result result = fuel_calibration::startAt(refuelEndRaw);
+          if (result == fuel_calibration::Result::Ok) {
+            refuelProgress = RefuelProgress::ResetSave;
+            refuelResetSuccess = "BASELINE SET / TRIP RESET";
+            finishRefuellingReset(now, refuelResetSuccess);
+          }
+          else refuelError(result);
+        } else {
+          refuelNotice[0] = '\0';
+          pageNeedsRedraw = true;
+          ignoreTouchUntilRelease = true;
+        }
+      }
+    }
+    return;
+  }
+  if (lowerRight) {
+    openPage(Page::TripDetail); // Cancel leaves the trip and calibration untouched.
+    return;
+  }
+  if ((fuelProposalReady && lowerLeft) || (!fuelProposalReady && upperRight)) {
+    fuel_calibration::Result result = fuel_calibration::skipAt(refuelEndRaw);
+    if (result == fuel_calibration::Result::CounterRolledBack) {
+      result = fuel_calibration::invalidateInterval();
+      if (result == fuel_calibration::Result::Ok)
+        result = fuel_calibration::startAt(refuelEndRaw);
+    }
+    if (result == fuel_calibration::Result::Ok ||
+        result == fuel_calibration::Result::NoNewFuel) {
+      refuelProgress = RefuelProgress::ResetSave;
+      refuelResetSuccess = "TRIP RESET / FACTOR UNCHANGED";
+      finishRefuellingReset(now, refuelResetSuccess);
+    }
+    else refuelError(result);
+    return;
+  }
+  if (fuelProposalReady) {
+    if (upperRight) openNumberEntry(NumberTarget::PumpLitres);
+    else if (upperLeft) {
+      const fuel_calibration::Result result = fuel_calibration::commit(fuelProposal);
+      if (result != fuel_calibration::Result::Ok) {
+        refuelError(result);
+        return;
+      }
+      refuelProgress = RefuelProgress::FactorSave;
+      fuelAutoRecoveryPending = true;
+      finishRefuelApply(now);
+    }
+  } else if (upperLeft) openNumberEntry(NumberTarget::PumpLitres);
+}
+
+static void toggleAutoFuelCorrection() {
+  if (!tripPrefsReady) {
+    settingsNotice = SettingsNotice::StorageError;
+    pageNeedsRedraw = true;
+    return;
+  }
+  const bool next = !autoFuelCorrectionEnabled;
+  if (next) {
+    if (!fuelAutoMarkerReady || fuelAutoRecoveryPending ||
+        !fuel_calibration::ready() ||
+        fuel_calibration::invalidateInterval() != fuel_calibration::Result::Ok) {
+      settingsNotice = SettingsNotice::StorageError;
+      pageNeedsRedraw = true;
+      return;
+    }
+  }
+  if (prefs.putBool("fuelAuto", next) != sizeof(bool)) {
+    settingsNotice = SettingsNotice::StorageError;
+    pageNeedsRedraw = true;
+    return;
+  }
+  autoFuelCorrectionEnabled = next;
+  if (!next) {
+    const fuel_calibration::Result result = fuel_calibration::invalidateInterval();
+    if (result != fuel_calibration::Result::Ok)
+      Serial.printf("Fuel auto OFF interval invalidate failed: %u\n",
+                    static_cast<unsigned>(result));
+  }
+  settingsNotice = SettingsNotice::Saved;
+  pageNeedsRedraw = true;
+}
+
+static void beginTyreConfirmation(TyreChange change, uint64_t mask,
+                                  uint8_t source = 0, uint8_t destination = 0) {
+  tyreConfirmChange = change;
+  tyreConfirmMask = mask;
+  tyreConfirmSource = source;
+  tyreConfirmDestination = destination;
+  tyreConfirmReturnPage = currentPage;
+  tyreNotice[0] = '\0';
+  openPage(Page::TyreConfirm);
+}
+
+static bool tyreOdometerReady(uint32_t now) {
+  return (cumulativeAnchors.validMask & 1) && distanceSeenThisBoot &&
+         !distanceBootCandidate && lastDistanceValidMs &&
+         now - lastDistanceValidMs <= CUMULATIVE_FRESH_MS;
+}
+
+static void applyConfirmedTyreChange(uint32_t now) {
+  if (!tyreDistanceTrusted()) {
+    showTyreNotice("DISTANCE DATA UNAVAILABLE - SERVICE");
+    return;
+  }
+  tyre_state::Result result = tyre_state::Result::InvalidSelection;
+  if (tyreConfirmChange == TyreChange::New) {
+    if (!tyreOdometerReady(now)) {
+      showTyreNotice("WAIT FOR LIVE ECM ODOMETER");
+      return;
+    }
+    // The virtual high-definition odometer and raw anchor must be committed
+    // before NEW stores its baseline in the separate tyre snapshot.
+    if (tripDirty || tripExtrasDirty || anchorsDirty) saveTrip();
+    if (tripDirty || tripExtrasDirty || anchorsDirty) {
+      showTyreNotice("TRIP SAVE FAILED; NEW NOT STARTED");
+      return;
+    }
+    result = tyre_state::newTyres(tyreConfirmMask, tripExtras.longTerm.km);
+  } else if (tyreConfirmChange == TyreChange::Move) {
+    result = tyre_state::move(tyreConfirmSource, tyreConfirmDestination);
+  } else if (tyreConfirmChange == TyreChange::Swap) {
+    result = tyre_state::swap(tyreConfirmSource, tyreConfirmDestination);
+  } else if (tyreConfirmChange == TyreChange::Delete) {
+    result = tyre_state::clear(tyreConfirmMask);
+  }
+  if (result != tyre_state::Result::Ok) {
+    showTyreNotice(tyreResultMessage(result));
+    return;
+  }
+  const char *completed = tyreConfirmChange == TyreChange::New ?
+      "NEW TYRE COUNTER STARTED" : tyreConfirmChange == TyreChange::Move ?
+      "TYRE DATA MOVED" : tyreConfirmChange == TyreChange::Swap ?
+      "TYRE DATA SWAPPED" : "TYRE DATA DELETED";
+  const Page returnPage = tyreConfirmReturnPage;
+  tyreSelectionMask = 0;
+  tyrePickMode = TyrePickMode::None;
+  tyreConfirmChange = TyreChange::None;
+  openPage(returnPage);
+  showTyreNotice(completed);
+}
+
+static void handleTyreToolbar(uint8_t action) {
+  if (action == 0) {
+    tyreNotice[0] = '\0';
+    if (tyrePickMode != TyrePickMode::None) {
+      tyreSelectionMask = 0;
+      tyrePickMode = TyrePickMode::None;
+    } else {
+      tyrePickMode = TyrePickMode::Selecting;
+      if (currentPage == Page::TyreDetail)
+        tyreSelectionMask |= tyreSlotBit(selectedTyre);
+    }
+    pageNeedsRedraw = true;
+    ignoreTouchUntilRelease = true;
+    return;
+  }
+  if (tyrePickMode == TyrePickMode::MoveDestination ||
+      tyrePickMode == TyrePickMode::SwapDestination) {
+    showTyreNotice("TAP A DESTINATION OR SELECT TO CANCEL");
+    return;
+  }
+  if (!tyre_state::ready()) {
+    showTyreNotice("TYRE STORAGE UNAVAILABLE");
+    return;
+  }
+  if (!tyreDistanceTrusted()) {
+    showTyreNotice("DISTANCE DATA UNAVAILABLE - SERVICE");
+    return;
+  }
+  const uint8_t count = tyreSelectedCount();
+  if (!count) {
+    showTyreNotice("TAP SELECT, THEN CHOOSE TYRES");
+    return;
+  }
+  if (action == 1) {
+    if (!tyreOdometerReady(millis())) {
+      showTyreNotice("WAIT FOR LIVE ECM ODOMETER");
+      return;
+    }
+    beginTyreConfirmation(TyreChange::New, tyreSelectionMask);
+    return;
+  }
+  if (action == 4) {
+    bool hasData = false;
+    for (uint8_t slot = 1; slot <= TYRE_COUNT; ++slot)
+      if ((tyreSelectionMask & tyreSlotBit(slot)) && tyre_state::active(slot))
+        hasData = true;
+    if (!hasData) showTyreNotice("SELECTED POSITIONS HAVE NO DATA");
+    else beginTyreConfirmation(TyreChange::Delete, tyreSelectionMask);
+    return;
+  }
+  if (count != 1) {
+    showTyreNotice("MOVE OR SWAP NEEDS ONE SELECTED TYRE");
+    return;
+  }
+  const uint8_t source = tyreFirstSelected();
+  if (!tyre_state::active(source)) {
+    showTyreNotice("SELECTED POSITION HAS NO TYRE DATA");
+    return;
+  }
+  tyrePickMode = action == 2 ? TyrePickMode::MoveDestination :
+                               TyrePickMode::SwapDestination;
+  tyreNotice[0] = '\0';
+  if (currentPage == Page::TyreManagement) {
+    pageNeedsRedraw = true;
+    ignoreTouchUntilRelease = true;
+  } else openPage(Page::TyreManagement);
+}
+
+static void handleTyrePositionTap(uint8_t slot) {
+  if (tyrePickMode == TyrePickMode::Selecting) {
+    tyreSelectionMask ^= tyreSlotBit(slot);
+    tyreNotice[0] = '\0';
+    pageNeedsRedraw = true;
+    ignoreTouchUntilRelease = true;
+    return;
+  }
+  if (tyrePickMode == TyrePickMode::MoveDestination ||
+      tyrePickMode == TyrePickMode::SwapDestination) {
+    const uint8_t source = tyreFirstSelected();
+    if (slot == source) {
+      showTyreNotice("CHOOSE A DIFFERENT POSITION");
+      return;
+    }
+    const bool occupied = tyre_state::active(slot);
+    if (tyrePickMode == TyrePickMode::MoveDestination && occupied) {
+      showTyreNotice("DESTINATION HAS DATA; USE SWAP");
+      return;
+    }
+    if (tyrePickMode == TyrePickMode::SwapDestination && !occupied) {
+      showTyreNotice("DESTINATION HAS NO DATA; USE MOVE");
+      return;
+    }
+    beginTyreConfirmation(tyrePickMode == TyrePickMode::MoveDestination ?
+        TyreChange::Move : TyreChange::Swap, tyreSelectionMask, source, slot);
+    return;
+  }
+  selectedTyre = slot;
+  tyreDetailReturnPage = currentPage;
+  openPage(Page::TyreDetail);
+}
+
+static void handleTyreAxleTap(uint8_t axle) {
+  if (tyrePickMode != TyrePickMode::Selecting) return;
+  uint64_t axleMask = 0;
+  for (uint8_t row = 0; row < 4; ++row) {
+    const uint8_t slot = tyreNumber(axle, row);
+    if (slot) axleMask |= tyreSlotBit(slot);
+  }
+  if ((tyreSelectionMask & axleMask) == axleMask)
+    tyreSelectionMask &= ~axleMask;
+  else
+    tyreSelectionMask |= axleMask;
+  tyreNotice[0] = '\0';
+  pageNeedsRedraw = true;
+  ignoreTouchUntilRelease = true;
+}
+
 static void pollTouch(uint32_t now) {
   if (!touch || now - lastTouchPollMs < 40) return;
   lastTouchPollMs = now;
   TouchPoint point;
   bool touched = touch->readPoints(&point, 1, 0) > 0;
+  if (touched) {
+    point.x = min(W - 1, static_cast<int>(point.x) * W / LCD_W);
+    point.y = min(H - 1, static_cast<int>(point.y) * H / LCD_H);
+  }
   if (touched) lastAnyTouchMs = now;
   if (backlightOff) {
     if (!touched && now - lastAnyTouchMs > 250) wakeArmed = true;
-    if (touched && wakeArmed && backlight && backlight->on()) {
+    if (touched && wakeArmed && backlight) {
+      // If already locked, paint the PIN screen while the panel is dark so
+      // wake never flashes a page behind it.
+      if (pinUiState != PinUiState::Unlocked) {
+        pageNeedsRedraw = true;
+        drawLive();
+        if (pageNeedsRedraw) return;
+      }
+      if (!backlight->on()) return;
       backlightOff = false;
       wakeArmed = false;
       ignoreTouchUntilRelease = true;
+      pinKeyHeld = false;
       resetHoldMs = 0;
       resetLatched = false;
+      tripLocationKeyHeld = false;
       defResetHoldMs = 0;
       defResetLatched = false;
-      Serial.printf("Backlight on by touch x=%d y=%d\n", point.x, point.y);
+      Serial.println("Backlight on by touch");
     }
     return;
   }
@@ -1984,24 +5762,80 @@ static void pollTouch(uint32_t now) {
     if (!touched && now - lastAnyTouchMs > 250) ignoreTouchUntilRelease = false;
     return;
   }
-  bool dimHit = touched && inside(point, 620, 15, 160, 70);
-  if (dimHit && backlight && backlight->off()) {
+  if (pinUiState == PinUiState::Unlocked && touched && tyreToolbarPage() &&
+      tyrePickMode == TyrePickMode::None &&
+      inside(point, TYRE_PERCENT_X, TYRE_PERCENT_Y,
+             TYRE_PERCENT_W, TYRE_PERCENT_H)) {
+    tyreShowPercent = !tyreShowPercent;
+    Preferences viewPrefs;
+    if (viewPrefs.begin("tyreview", false)) {
+      viewPrefs.putBool("show_pct", tyreShowPercent);
+      viewPrefs.end();
+    }
+    pageNeedsRedraw = true;
+    ignoreTouchUntilRelease = true;
+    return;
+  }
+  if (pinUiState == PinUiState::Unlocked && touched && tyreToolbarPage() &&
+      inside(point, TYRE_SELECT_X, TYRE_ACTION_Y,
+             TYRE_SELECT_W, TYRE_ACTION_H)) {
+    handleTyreToolbar(0);
+    return;
+  }
+  bool dimHit = touched && !tyreToolbarPage() && inside(point, 620, 15, 160, 70);
+  if (dimHit && backlight) {
+    clearPinInput();
+    pinNotice = PinNotice::None;
+    pinKeyHeld = false;
+    pageNeedsRedraw = true;
+    if (!backlight->off()) {
+      drawLive();
+      return;
+    }
     backlightOff = true;
     wakeArmed = false;
     resetHoldMs = 0;
     resetLatched = false;
+    tripLocationKeyHeld = false;
     defResetHoldMs = 0;
     defResetLatched = false;
-    Serial.printf("Backlight off by DIM x=%d y=%d\n", point.x, point.y);
+    drawLive();
+    Serial.println("Backlight off by DIM");
     return;
   }
-  if (touched && currentPage != Page::Home && inside(point, 490, 15, 118, 70)) {
+  if (pinUiState != PinUiState::Unlocked) {
+    pollPinTouch(point, touched, now);
+    return;
+  }
+  if (touched && currentPage != Page::Home &&
+      !(tyreToolbarPage() && tyrePickMode != TyrePickMode::None) &&
+      inside(point, 490, 15, 118, 70)) {
     if (currentPage == Page::Update && ota::installing()) return;
+    if (currentPage == Page::RefuelPrompt &&
+        refuelProgress != RefuelProgress::None) return;
     if (currentPage == Page::DiagnosticsConfirm) {
       if (clearJob.phase == ClearPhase::Confirm) openPage(Page::DiagnosticsClear);
       else if (clearJob.phase != ClearPhase::ReadyToSend &&
                clearJob.phase != ClearPhase::WaitingAck) openPage(Page::Diagnostics);
-    } else if (currentPage == Page::DiagnosticsClear ||
+    } else if (currentPage == Page::TripLocationKeyboard) openPage(Page::TripDetail);
+    else if (currentPage == Page::TripDetail) openPage(Page::TripEconomy);
+    else if (currentPage == Page::NumberEntry) openPage(numberReturnPage);
+    else if (currentPage == Page::RefuelPrompt) openPage(Page::TripDetail);
+    else if (currentPage == Page::FuelCorrection ||
+             currentPage == Page::TyreSettings ||
+             currentPage == Page::ScreenLock) openPage(Page::Settings);
+    else if (currentPage == Page::TyreConfirm) {
+      tyreConfirmChange = TyreChange::None;
+      tyreNotice[0] = '\0';
+      if (tyrePickMode == TyrePickMode::MoveDestination ||
+          tyrePickMode == TyrePickMode::SwapDestination)
+        tyrePickMode = TyrePickMode::Selecting;
+      openPage(tyreConfirmReturnPage);
+    }
+    else if (currentPage == Page::TyreDetail) openPage(tyreDetailReturnPage);
+    else if (currentPage == Page::UdaDetail) openPage(Page::Aftertreatment);
+    else if (currentPage == Page::TyreUnit) openPage(Page::TyreManagement);
+    else if (currentPage == Page::DiagnosticsClear ||
                currentPage == Page::DiagnosticsHistoryDetail) openPage(Page::Diagnostics);
     else if (currentPage == Page::WifiScan) {
       ota::resumeSavedWifi();
@@ -2011,13 +5845,404 @@ static void pollTouch(uint32_t now) {
     } else openPage(currentPage == Page::EnginePicker ? Page::Engine : Page::Home);
     return;
   }
+  if (currentPage == Page::TyreConfirm) {
+    if (touched && inside(point, 40, 315, 720, 55)) {
+      if (!tyreConfirmHoldMs) {
+        tyreConfirmHoldMs = now;
+        pageNeedsRedraw = true;
+      }
+      if (now - tyreConfirmHoldMs >= 1500) {
+        tyreConfirmHoldMs = 0;
+        applyConfirmedTyreChange(now);
+      }
+    } else if (tyreConfirmHoldMs) {
+      tyreConfirmHoldMs = 0;
+      pageNeedsRedraw = true;
+    }
+    return;
+  }
   if (currentPage == Page::Home) {
     if (!touched) return;
-    if (inside(point, 20, 102, 370, 82)) openPage(Page::TripEconomy);
-    else if (inside(point, 410, 102, 370, 82)) openPage(Page::Engine);
-    else if (inside(point, 20, 194, 370, 82)) openPage(Page::Aftertreatment);
-    else if (inside(point, 410, 194, 370, 82)) openPage(Page::Diagnostics);
-    else if (inside(point, 20, 286, 760, 82)) openPage(Page::Update);
+    if (inside(point, 20, HOME_NAV_Y, 160, HOME_NAV_H) && homePage == 1) {
+      homePage = 0;
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+      Serial.println("Home page 1 of 2");
+    } else if (inside(point, 620, HOME_NAV_Y, 160, HOME_NAV_H) && homePage == 0) {
+      homePage = 1;
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+      Serial.println("Home page 2 of 2");
+    } else if (homePage == 0) {
+      if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
+        openPage(Page::TripEconomy);
+      else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
+        openPage(Page::Engine);
+      else if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
+        openPage(Page::Aftertreatment);
+      else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
+        openPage(Page::Diagnostics);
+    } else {
+      if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
+        openPage(Page::Update);
+      else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
+        openPage(Page::TyreManagement);
+      else if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
+        openPage(Page::Storage);
+      else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
+        openPage(Page::Settings);
+    }
+    return;
+  }
+  if (currentPage == Page::Settings) {
+    if (!touched) return;
+    if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
+      openPage(Page::FuelCorrection);
+    else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
+      openPage(Page::TyreSettings);
+    else if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
+      openPage(Page::ScreenLock);
+    return;
+  }
+  if (currentPage == Page::ScreenLock) {
+    pollScreenLockTouch(point, touched, now);
+    return;
+  }
+  if (currentPage == Page::TyreSettings) {
+    if (!touched) return;
+    for (uint8_t group = 0; group < tyre_state::kGroups; ++group) {
+      const int y = TYRE_LIFE_ROW_Y + group * TYRE_LIFE_ROW_STEP;
+      if (inside(point, 30, y, 740, 47)) {
+        openNumberEntry(NumberTarget::TyreLife, group);
+        return;
+      }
+    }
+    return;
+  }
+  if (currentPage == Page::FuelCorrection) {
+    if (!touched) return;
+    if (inside(point, 42, 223, 340, 65))
+      openNumberEntry(NumberTarget::FuelFactor);
+    else if (inside(point, 410, 223, 348, 65)) {
+      toggleAutoFuelCorrection();
+      ignoreTouchUntilRelease = true;
+    }
+    return;
+  }
+  if (currentPage == Page::NumberEntry) {
+    pollNumberTouch(point, touched, now);
+    return;
+  }
+  if (currentPage == Page::RefuelPrompt) {
+    pollRefuelPromptTouch(point, touched, now);
+    return;
+  }
+  if (currentPage == Page::Storage) {
+    if (touched && inside(point, STORAGE_RECHECK_X, STORAGE_RECHECK_Y,
+                          STORAGE_RECHECK_W, STORAGE_RECHECK_H)) {
+      if (sdMounted && !storage_log::stop(5000)) {
+        sdRecheckBusy = true;
+        pageNeedsRedraw = true;
+        ignoreTouchUntilRelease = true;
+        return;
+      }
+      sdRecheckBusy = false;
+      if (sdMounted) SD.end();
+      sdMounted = false;
+      sdSelectOk = false;
+      sdPathsReady = false;
+      sdCapacityBytes = 0;
+      sdFilesystemBytes = 0;
+      sdUsedBytesCached = 0;
+      mountSdStorage();
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+    }
+    return;
+  }
+  if (touched && tyreToolbarPage() && tyrePickMode != TyrePickMode::None) {
+    for (uint8_t action = 1; action < 5; ++action) {
+      const int x = TYRE_ACTION_X +
+                    (action - 1) * (TYRE_ACTION_W + TYRE_ACTION_GAP);
+      if (!inside(point, x, TYRE_ACTION_Y, TYRE_ACTION_W, TYRE_ACTION_H))
+        continue;
+      handleTyreToolbar(action);
+      return;
+    }
+  }
+  if (currentPage == Page::TyreManagement) {
+    if (!touched) return;
+    if (inside(point, 20, TYRE_PAGE_NAV_Y, 140, TYRE_PAGE_NAV_H)) {
+      if (tyreOverviewPage != 0) {
+        tyreOverviewPage = 0;
+        pageNeedsRedraw = true;
+        ignoreTouchUntilRelease = true;
+      }
+      return;
+    }
+    if (inside(point, 640, TYRE_PAGE_NAV_Y, 140, TYRE_PAGE_NAV_H)) {
+      if (tyreOverviewPage != 1) {
+        tyreOverviewPage = 1;
+        pageNeedsRedraw = true;
+        ignoreTouchUntilRelease = true;
+      }
+      return;
+    }
+    // The invisible hit area around each rounded rectangle is larger than the
+    // drawn tyre and never overlaps another tyre or the shared header/footer.
+    for (uint8_t axle = 0; axle < TYRE_AXLES; ++axle) {
+      if (!tyreOverviewVisible(axle)) continue;
+      for (uint8_t row = 0; row < 4; ++row) {
+        const uint8_t number = tyreNumber(axle, row);
+        if (!number) continue;
+        const int center = tyreOverviewCenter(axle);
+        const int hitX = axle == 0 ? center - TYRE_HIT_W / 2 :
+                         axle == 1 ? center - TYRE_W / 2 :
+                         center - TYRE_HIT_W / 2;
+        const int hitW = axle == 0 ? TYRE_HIT_W :
+                         axle == 1 ? TYRE_HIT_W - (TYRE_HIT_W - TYRE_W) / 2 :
+                         TYRE_HIT_W;
+        const int hitY = axle == 0 ? tyreOverviewCardY(axle, row) - 2 :
+                         TYRE_ROW_Y[row] - 2;
+        const int hitH = axle == 0 ? TYRE_STEER_H + 4 : TYRE_HIT_H;
+        if (inside(point, hitX, hitY, hitW, hitH)) {
+          handleTyrePositionTap(number);
+          return;
+        }
+      }
+    }
+    // In SELECT mode, the visible axle between the tyres is a group target.
+    // Individual tyre hitboxes above retain priority at the ends of the beam.
+    if (tyrePickMode == TyrePickMode::Selecting) {
+      for (uint8_t axle = 0; axle < TYRE_AXLES; ++axle) {
+        if (!tyreOverviewVisible(axle)) continue;
+        const int top = tyreOverviewCardY(axle, 0) +
+                        (axle == 0 ? TYRE_STEER_H : TYRE_H);
+        const int bottom = tyreOverviewCardY(axle, 3);
+        if (inside(point, tyreOverviewCenter(axle) - 14,
+                   top, 28, bottom - top)) {
+          handleTyreAxleTap(axle);
+          return;
+        }
+      }
+    }
+    // Invisible unit targets cover the space between end axle columns;
+    // tyre hitboxes are checked first at their shared edges.
+    for (uint8_t unit = 0; unit < 4; ++unit) {
+      if (!tyreOverviewVisible(TYRE_UNIT_FIRST_AXLE[unit])) continue;
+      const int firstCenter = tyreOverviewCenter(TYRE_UNIT_FIRST_AXLE[unit]);
+      const int lastCenter = tyreOverviewCenter(TYRE_UNIT_LAST_AXLE[unit]);
+      const int targetX = unit == 0 ? 25 + TYRE_OVERVIEW_PRIME_SHIFT :
+                          firstCenter + 6;
+      const int targetY = unit == 0 ? 184 : TYRE_ROW_Y[1] + TYRE_H;
+      const int targetW = unit == 0 ? lastCenter + TYRE_W / 2 - targetX :
+                          lastCenter - firstCenter - 12;
+      const int targetH = unit == 0 ? STEER_AXLE_OVERVIEW_H :
+                          TYRE_ROW_Y[2] - (TYRE_ROW_Y[1] + TYRE_H);
+      if (inside(point, targetX, targetY, targetW, targetH)) {
+        selectedTyreUnit = unit;
+        openPage(Page::TyreUnit);
+        return;
+      }
+    }
+    return;
+  }
+  if (currentPage == Page::TyreUnit) {
+    if (!touched) return;
+    const uint8_t first = TYRE_UNIT_FIRST_AXLE[selectedTyreUnit];
+    const uint8_t last = TYRE_UNIT_LAST_AXLE[selectedTyreUnit];
+    const uint8_t count = last - first + 1;
+    for (uint8_t column = 0; column < count; ++column) {
+      const uint8_t axle = first + column;
+      const int center = tyreUnitColumnX(column, count);
+      for (uint8_t row = 0; row < 4; ++row) {
+        const uint8_t number = tyreNumber(axle, row);
+        if (!number) continue;
+        const int width = axle == 0 ? TYRE_UNIT_STEER_W : TYRE_UNIT_W;
+        const int height = axle == 0 ? TYRE_UNIT_STEER_H : TYRE_UNIT_H;
+        if (inside(point, center - width / 2 - 4,
+                   tyreUnitCardY(axle, row) - 1,
+                   width + 8, height + 2)) {
+          handleTyrePositionTap(number);
+          return;
+        }
+      }
+    }
+    if (tyrePickMode == TyrePickMode::Selecting) {
+      for (uint8_t column = 0; column < count; ++column) {
+        const uint8_t axle = first + column;
+        const int center = tyreUnitColumnX(column, count);
+        const int top = tyreUnitCardY(axle, 0) +
+                        (axle == 0 ? TYRE_UNIT_STEER_H : TYRE_UNIT_H);
+        const int bottom = tyreUnitCardY(axle, 3);
+        if (inside(point, center - 14, top, 28, bottom - top)) {
+          handleTyreAxleTap(axle);
+          return;
+        }
+      }
+    }
+    return;
+  }
+  if (currentPage == Page::TyreDetail) return;
+  if (currentPage == Page::TripEconomy) {
+    if (!touched) return;
+    for (uint8_t i = 0; i < 4; ++i) {
+      const int x = i % 2 ? 410 : 20;
+      const int y = i < 2 ? 101 : 237;
+      if (inside(point, x, y, 370, 132)) {
+        selectedTrip = i;
+        openPage(Page::TripDetail);
+        return;
+      }
+    }
+    return;
+  }
+  if (currentPage == Page::TripDetail) {
+    if (selectedTrip == 3) {
+      // Lifespan is the ECM's non-resettable lifetime odometer and fuel used.
+      resetHoldMs = 0;
+      resetLatched = false;
+      return;
+    }
+    if (touched && inside(point, 20, 222, 760, 42)) {
+      tripNameEditing = true;
+      snprintf(tripLocationDraft, sizeof(tripLocationDraft), "%s",
+               tripDisplayName(selectedTrip));
+      tripLocationKeyboardMode = 0;
+      tripLocationCaps = false;
+      tripLocationTooLong = false;
+      openPage(Page::TripLocationKeyboard);
+      return;
+    }
+    if (touched && (selectedTrip == 1 || selectedTrip == 2) &&
+        (inside(point, 20, 270, 370, 47) || inside(point, 410, 270, 370, 47))) {
+      tripNameEditing = false;
+      tripLocationFrom = inside(point, 20, 270, 370, 47);
+      const char *saved = tripLocationFrom ? tripExtras.from[selectedTrip - 1] :
+                          tripExtras.to[selectedTrip - 1];
+      snprintf(tripLocationDraft, sizeof(tripLocationDraft), "%s", saved);
+      tripLocationKeyboardMode = 0;
+      tripLocationCaps = false;
+      tripLocationTooLong = false;
+      openPage(Page::TripLocationKeyboard);
+      return;
+    }
+    const bool resetHit = touched && inside(point, 20, 325, 760, 54);
+    if (resetHit) {
+      if (!resetHoldMs) resetHoldMs = now;
+      if (!resetLatched && now - resetHoldMs >= 1500) {
+        if (selectedTrip == 0 && refuelProgress == RefuelProgress::ResetSave) {
+          finishRefuellingReset(now, refuelResetSuccess);
+          return;
+        }
+        if (selectedTrip == 0 && fuelAutoRecoveryPending) {
+          refuelProgress = RefuelProgress::FactorSave;
+          fuelProposal.suggestedPpm = fuel_calibration::snapshot().suggestedPpm;
+          openPage(Page::RefuelPrompt);
+          snprintf(refuelNotice, sizeof(refuelNotice),
+                   "SAVED REFILL FACTOR NEEDS RETRY");
+          return;
+        }
+        if (selectedTrip == 0 && autoFuelCorrectionEnabled) {
+          if (!fuelAutoMarkerReady) {
+            resetLatched = true;
+            resetFeedbackMs = now;
+            snprintf(refuelFeedback, sizeof(refuelFeedback),
+                     "AUTO SAVE UNAVAILABLE");
+            pageNeedsRedraw = true;
+            return;
+          }
+          const bool ready = fuel_calibration::ready();
+          refuelRawReady = ready && freshCalibrationFuel(now);
+          refuelEndRaw = refuelRawReady ? cumulativeAnchors.fuelRaw : 0;
+          if (!refuelRawReady) {
+            refuelProgress = RefuelProgress::None;
+            openPage(Page::RefuelPrompt);
+            snprintf(refuelNotice, sizeof(refuelNotice), "%s", ready ?
+                     "WAIT FOR A FRESH ECM TOTAL OR RESET WITHOUT AUTO" :
+                     fuelCalibrationResultText(fuel_calibration::health()));
+            return;
+          }
+          const fuel_calibration::Snapshot calibration = fuel_calibration::snapshot();
+          if (!calibration.intervalActive) {
+            const fuel_calibration::Result result =
+                fuel_calibration::startAt(refuelEndRaw);
+            if (result == fuel_calibration::Result::Ok) {
+              refuelProgress = RefuelProgress::ResetSave;
+              refuelResetSuccess = "BASELINE SET / TRIP RESET";
+              finishRefuellingReset(now, refuelResetSuccess);
+            }
+            else {
+              resetLatched = true;
+              resetFeedbackMs = now;
+              snprintf(refuelFeedback, sizeof(refuelFeedback), "%s",
+                       fuelCalibrationResultText(result));
+              pageNeedsRedraw = true;
+            }
+          } else {
+            refuelProgress = RefuelProgress::None;
+            openPage(Page::RefuelPrompt);
+          }
+          return;
+        }
+        resetTripCounter(selectedTrip, now);
+      }
+    } else {
+      resetHoldMs = 0;
+      resetLatched = false;
+    }
+    return;
+  }
+  if (currentPage == Page::TripLocationKeyboard) {
+    if (!touched) {
+      tripLocationKeyHeld = false;
+      return;
+    }
+    if (tripLocationKeyHeld) return;
+    tripLocationKeyHeld = true;
+    flashKeyboardKey(point, KeyFlashKind::Trip, tripLocationKeyboardMode, now);
+    if (inside(point, 42, 338, 125, 38)) tripLocationKeyboardMode = 0;
+    else if (inside(point, 174, 338, 125, 38)) tripLocationKeyboardMode = 1;
+    else if (inside(point, 306, 338, 125, 38)) tripLocationKeyboardMode = 2;
+    else if (inside(point, 438, 338, 144, 38)) appendTripLocationCharacter(' ');
+    else if (inside(point, 590, 338, 168, 38)) {
+      if (tripNameEditing && selectedTrip < 3) {
+        snprintf(tripNames.name[selectedTrip], sizeof(tripNames.name[0]), "%s",
+                 tripLocationDraft);
+        saveTripNames();
+      } else if (selectedTrip == 1 || selectedTrip == 2) {
+        char *target = tripLocationFrom ? tripExtras.from[selectedTrip - 1] :
+                       tripExtras.to[selectedTrip - 1];
+        snprintf(target, sizeof(tripExtras.from[0]), "%s", tripLocationDraft);
+        tripExtrasDirty = true;
+        saveTrip();
+      }
+      openPage(Page::TripDetail);
+      return;
+    } else if (inside(point, 42, 295, 68, 38)) tripLocationCaps = !tripLocationCaps;
+    else if (inside(point, 618, 295, 68, 38)) {
+      const size_t length = strlen(tripLocationDraft);
+      if (length) tripLocationDraft[length - 1] = '\0';
+      tripLocationTooLong = false;
+    } else if (inside(point, 690, 295, 68, 38)) {
+      tripLocationDraft[0] = '\0';
+      tripLocationTooLong = false;
+    } else {
+      for (uint8_t row = 0; row < 3; ++row) {
+        const char *keys = wifiKeyRow(tripLocationKeyboardMode, row);
+        const int x0 = row == 0 ? 42 : row == 1 ? 78 : 114;
+        for (size_t index = 0; keys[index]; ++index) {
+          if (!inside(point, x0 + static_cast<int>(index) * 72,
+                      211 + row * 42, 68, 38)) continue;
+          char key = keys[index];
+          if (tripLocationKeyboardMode == 0 && tripLocationCaps)
+            key = static_cast<char>(toupper(static_cast<unsigned char>(key)));
+          appendTripLocationCharacter(key);
+          break;
+        }
+      }
+    }
+    pageNeedsRedraw = true;
     return;
   }
   if (currentPage == Page::WifiScan) {
@@ -2082,6 +6307,7 @@ static void pollTouch(uint32_t now) {
     }
     if (wifiKeyHeld) return;
     wifiKeyHeld = true;
+    flashKeyboardKey(point, KeyFlashKind::Wifi, wifiKeyboardMode, now);
     if (inside(point, 42, 338, 125, 38)) wifiKeyboardMode = 0;
     else if (inside(point, 174, 338, 125, 38)) wifiKeyboardMode = 1;
     else if (inside(point, 306, 338, 125, 38)) wifiKeyboardMode = 2;
@@ -2157,7 +6383,7 @@ static void pollTouch(uint32_t now) {
         state.phase == ota::Phase::Available) {
       if (!otaInstallHoldMs) otaInstallHoldMs = now;
       if (now - otaInstallHoldMs >= 2000) {
-        if (tripDirty) saveTrip();
+        if (tripDirty || tripExtrasDirty || anchorsDirty) saveTrip();
         if (ota::install()) Serial.println("OTA install confirmed by hold");
         otaInstallHoldMs = 0;
         ignoreTouchUntilRelease = true;
@@ -2170,11 +6396,25 @@ static void pollTouch(uint32_t now) {
   }
   if (currentPage == Page::EnginePicker) {
     if (!touched) return;
-    for (uint8_t index = 0; index < ENGINE_PARAM_COUNT; ++index) {
-      int x = 20 + (index % 3) * 260;
-      int y = 104 + (index / 3) * 66;
-      if (inside(point, x, y, 240, 58)) {
-        uint8_t param = index + 1;
+    if (inside(point, 20, 336, 160, 42) && enginePickerPage) {
+      --enginePickerPage;
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+      return;
+    }
+    if (inside(point, 620, 336, 160, 42) &&
+        enginePickerPage + 1 < ENGINE_PICKER_PAGE_COUNT) {
+      ++enginePickerPage;
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+      return;
+    }
+    for (uint8_t slot = 0; slot < ENGINE_PICKER_PAGE_SIZE; ++slot) {
+      const uint8_t param = enginePickerPage * ENGINE_PICKER_PAGE_SIZE + slot + 1;
+      if (param > ENGINE_PARAM_COUNT) break;
+      const int x = 20 + (slot % 3) * 260;
+      const int y = 104 + (slot / 3) * 56;
+      if (inside(point, x, y, 240, 52)) {
         if (editingWindow < engineLayout.count) {
           engineLayout.params[editingWindow] = param;
           saveEngineLayout();
@@ -2212,6 +6452,8 @@ static void pollTouch(uint32_t now) {
       WindowRect r = engineWindowRect(index);
       if (inside(point, r.x, r.y, r.w, r.h)) {
         editingWindow = index;
+        const uint8_t selected = engineLayout.params[index];
+        enginePickerPage = selected ? (selected - 1) / ENGINE_PICKER_PAGE_SIZE : 0;
         openPage(Page::EnginePicker);
         return;
       }
@@ -2338,7 +6580,7 @@ static void pollTouch(uint32_t now) {
     return;
   }
   if (currentPage == Page::Aftertreatment) {
-    bool hit = touched && inside(point, 558, 330, 204, 34);
+    bool hit = touched && inside(point, 190, 337, 180, 34);
     if (hit) {
       lastDefResetTouchMs = now;
       if (!defResetHoldMs) {
@@ -2353,32 +6595,15 @@ static void pollTouch(uint32_t now) {
         defResetFeedbackMs = now;
         Serial.println("DEF estimate reset by touch");
       }
-    } else if (now - lastDefResetTouchMs > 150) {
-      defResetHoldMs = 0;
-      defResetLatched = false;
+    } else {
+      if (now - lastDefResetTouchMs > 150) {
+        defResetHoldMs = 0;
+        defResetLatched = false;
+      }
+      if (touched && inside(point, 410, 243, 370, 132))
+        openPage(Page::UdaDetail);
     }
     return;
-  }
-  if (currentPage != Page::TripEconomy) return;
-  bool hit = touched && inside(point, 554, 318, 212, 45);
-  if (hit) {
-    lastTouchHitMs = now;
-    if (!resetHoldMs) {
-      resetHoldMs = now;
-      Serial.printf("Reset button touch x=%d y=%d\n", point.x, point.y);
-    }
-    if (!resetLatched && now - resetHoldMs >= 1500) {
-      trip.km = 0;
-      trip.liters = 0;
-      tripDirty = true;
-      saveTrip();
-      resetLatched = true;
-      resetFeedbackMs = now;
-      Serial.println("Trip reset by touch");
-    }
-  } else if (now - lastTouchHitMs > 150) {
-    resetHoldMs = 0;
-    resetLatched = false;
   }
 }
 
@@ -2405,7 +6630,7 @@ void setup() {
     return;
   }
   lcd->configFrameBufferNumber(1);
-  if (!static_cast<BusRGB *>(lcd->getBus())->configRGB_BounceBufferSize(W * 20)) {
+  if (!static_cast<BusRGB *>(lcd->getBus())->configRGB_BounceBufferSize(LCD_W * 20)) {
     Serial.println("RGB bounce buffer configuration failed");
     ota::rollbackOnStartupFailure();
     return;
@@ -2419,25 +6644,48 @@ void setup() {
   touch = board->getTouch();
   backlight = board->getBacklight();
   Serial.println(backlight ? "Backlight switch ready" : "Backlight missing");
+  // A reset can leave the panel showing its last frame. Hide it until the
+  // first lock screen has been fully written.
+  if (backlight && !backlight->off()) Serial.println("Boot backlight blank failed");
   // Waveshare EXIO5 selects the onboard CAN transceiver instead of native USB.
-  board->getIO_Expander()->getBase()->digitalWrite(5, 1);
+  canSelectOk = forceCanSelector();
+  if (!canSelectOk) Serial.println("CAN selector write failed");
   pixels = static_cast<uint16_t *>(heap_caps_malloc(W * H * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!pixels) {
-    Serial.println("PSRAM framebuffer allocation failed");
+  scaledRows = static_cast<uint16_t *>(heap_caps_malloc(LCD_W * SCALE_ROWS * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!pixels || !scaledRows) {
+    Serial.println("PSRAM drawing buffer allocation failed");
     ota::rollbackOnStartupFailure();
     return;
   }
-  if (prefs.begin("fueltrip", false)) {
+  for (int x = 0; x < LCD_W; ++x) sourceX[x] = x * W / LCD_W;
+  loadPinRecord();
+  tripPrefsReady = prefs.begin("fueltrip", false);
+  if (tripPrefsReady) {
+    autoFuelCorrectionEnabled = prefs.getBool("fuelAuto", false);
+    const uint32_t storedFactor = prefs.getUInt("fuelCorr", DEFAULT_TRIP_FUEL_FACTOR_PPM);
+    if (storedFactor >= MIN_TRIP_FUEL_FACTOR_PPM &&
+        storedFactor <= MAX_TRIP_FUEL_FACTOR_PPM && storedFactor % 10 == 0)
+      tripFuelFactorPpm = storedFactor;
+    else Serial.println("Invalid stored trip fuel correction; using default");
+    tripFuelFactorDraftPpm = tripFuelFactorPpm;
+    if (prefs.getBytesLength("names") == sizeof(tripNames)) {
+      TripNames saved = {};
+      if (prefs.getBytes("names", &saved, sizeof(saved)) == sizeof(saved)) {
+        bool valid = saved.version == 1;
+        for (uint8_t i = 0; i < 3; ++i)
+          valid = valid && memchr(saved.name[i], '\0', sizeof(saved.name[i]));
+        if (valid) tripNames = saved;
+      }
+    }
+    bool legacyMainValid = false;
+    bool legacyExtrasValid = false;
     size_t storedSize = prefs.getBytesLength("state");
     if (storedSize == sizeof(trip)) {
       TripData saved = {};
       prefs.getBytes("state", &saved, sizeof(saved));
-      if (saved.version == 2 && isfinite(saved.km) && isfinite(saved.liters) &&
-          isfinite(saved.defEstimatedLiters) &&
-          saved.km >= 0 && saved.km < 10000000 &&
-          saved.liters >= 0 && saved.liters < 10000000 &&
-          saved.defEstimatedLiters >= 0 && saved.defEstimatedLiters < 10000000) {
+      if (validMainTrip(saved)) {
         trip = saved;
+        legacyMainValid = true;
       }
     } else if (storedSize == sizeof(LegacyTripData)) {
       LegacyTripData saved = {};
@@ -2449,6 +6697,97 @@ void setup() {
         trip.liters = saved.liters;
         tripDirty = true; // Preserve old trip totals in the version 2 record.
       }
+    }
+    if (prefs.getBytesLength("extra") == sizeof(tripExtras)) {
+      TripExtras saved = {};
+      if (prefs.getBytes("extra", &saved, sizeof(saved)) == sizeof(saved)) {
+        if (validTripExtras(saved)) {
+          tripExtras = saved;
+          legacyExtrasValid = true;
+        }
+      }
+    }
+    if (prefs.getBytesLength("cumtrip") == sizeof(CumulativeTripSnapshot)) {
+      CumulativeTripSnapshot saved = {};
+      if (prefs.getBytes("cumtrip", &saved, sizeof(saved)) == sizeof(saved) &&
+          validCumulativeSnapshot(saved)) {
+        const bool legacyChangedAfterRollback =
+            prefs.getUInt("mirrorSeq", 0) == saved.sequence &&
+            ((legacyMainValid && memcmp(&trip, &saved.main, sizeof(trip)) != 0) ||
+             (legacyExtrasValid && memcmp(&tripExtras, &saved.extras, sizeof(tripExtras)) != 0));
+        cumulativeSaveSequence = saved.sequence;
+        if (legacyChangedAfterRollback) {
+          // v0.14.0 wrote its legacy records after a rollback. Preserve those
+          // counters and establish fresh ECM anchors on the next broadcasts.
+          cumulativeAnchors = {};
+          tripDirty = true;
+          tripExtrasDirty = true;
+          anchorsDirty = true;
+          Serial.println("Trip legacy rollback changes found; cumulative anchors reset");
+        } else {
+          trip = saved.main;
+          tripExtras = saved.extras;
+          cumulativeAnchors = saved.anchors;
+          loadedCumulativeSnapshot = true;
+          tripDirty = false;
+          tripExtrasDirty = false;
+          Serial.printf("Cumulative trip snapshot loaded seq=%lu distance=%u fuel=%u\n",
+                        static_cast<unsigned long>(saved.sequence),
+                        (saved.anchors.validMask & 1) ? 1 : 0,
+                        (saved.anchors.validMask & 2) ? 1 : 0);
+        }
+      }
+    }
+    if (!loadedCumulativeSnapshot) {
+      tripDirty = true;
+      tripExtrasDirty = true;
+      anchorsDirty = true;
+    }
+  }
+  if (!tyre_state::begin())
+    Serial.println("Tyre data NVS unavailable or invalid; mutations disabled");
+  else Serial.println("Tyre data NVS ready");
+  {
+    Preferences viewPrefs;
+    if (viewPrefs.begin("tyreview", true)) {
+      tyreShowPercent = viewPrefs.getBool("show_pct", false);
+      viewPrefs.end();
+    }
+  }
+  if (!fuel_calibration::begin())
+    Serial.println("Fuel calibration NVS unavailable or invalid; auto mode disabled");
+  else Serial.println("Fuel calibration NVS ready");
+  if (tripPrefsReady && fuel_calibration::ready()) {
+    const fuel_calibration::Snapshot calibration = fuel_calibration::snapshot();
+    if (!prefs.isKey("autoUsedN")) {
+      // v0.28.0 had no saved auto-mode flag. Existing samples belonged to its
+      // manual UI. If auto mode is already enabled, a missing marker may be
+      // an interrupted write, so replay the latest suggested factor instead.
+      fuelAutoAppliedCount = autoFuelCorrectionEnabled ? 0 :
+                             calibration.sampleCount;
+      fuelAutoMarkerReady =
+          prefs.putUInt("autoUsedN", fuelAutoAppliedCount) == sizeof(uint32_t);
+    } else {
+      fuelAutoAppliedCount = prefs.getUInt("autoUsedN", UINT32_MAX);
+      fuelAutoMarkerReady = fuelAutoAppliedCount != UINT32_MAX;
+      if (fuelAutoMarkerReady && fuelAutoAppliedCount > calibration.sampleCount) {
+        // A history reset or firmware rollback established a new sample epoch.
+        fuelAutoMarkerReady =
+            prefs.putUInt("autoUsedN", calibration.sampleCount) == sizeof(uint32_t);
+        if (fuelAutoMarkerReady) fuelAutoAppliedCount = calibration.sampleCount;
+      }
+    }
+    if (!fuelAutoMarkerReady)
+      Serial.println("Fuel auto recovery marker unavailable; auto reset blocked");
+    else if (calibration.sampleCount > fuelAutoAppliedCount) {
+      // The calibration record commits before the active factor. Recover a
+      // power cut between those NVS writes before the next trip fuel delta.
+      fuelAutoRecoveryPending = true;
+      fuelProposal.suggestedPpm = calibration.suggestedPpm;
+      tripFuelFactorDraftPpm = calibration.suggestedPpm;
+      if (saveTripFuelFactor() && markAutoFactorApplied())
+        Serial.println("Pending refill factor recovered at startup");
+      else Serial.println("Pending refill factor still needs retry");
     }
   }
   enginePrefsReady = enginePrefs.begin("engineui", false);
@@ -2477,42 +6816,80 @@ void setup() {
   Serial.printf("Engine layout loaded: %u windows\n", engineLayout.count);
   Serial.printf("Saved DTC scans loaded: %u\n", savedHistory.count);
   ota::begin(APP_VERSION);
+  diagnosticServer.on("/diag", HTTP_GET, sendCanDiagnostics);
+  diagnosticServer.on("/diag/wheels", HTTP_GET, sendWheelDiagnostics);
+  diagnosticServer.on("/diag/totals", HTTP_GET, sendTripTotalsDiagnostics);
+  diagnosticServer.on("/diag/raw", HTTP_GET, sendRawCanDiagnostics);
+  diagnosticServer.on("/diag/expander", HTTP_GET, sendExpanderDiagnostics);
+  diagnosticServer.on("/diag/storage", HTTP_GET, sendStorageDiagnostics);
+  diagnosticServer.on("/diag/select-can", HTTP_POST, reassertCanSelector);
+  diagnosticServer.on("/diag/reset-can", HTTP_POST, resetCanController);
   canReady = startCan(TWAI_MODE_LISTEN_ONLY);
   canState = canReady ? TWAI_STATE_RUNNING : TWAI_STATE_STOPPED;
   firstCanMs = millis();
   Serial.println(canReady ? "CAN listen-only 250000" : "CAN init failed");
   drawLive();
-  if (!pageNeedsRedraw && touch && backlight && canReady) ota::markBootHealthy();
+  // A faulty card must not mark a new OTA image healthy before storage init.
+  // A missing card is optional and returns from mountSdStorage normally.
+  mountSdStorage();
+  bool backlightReady = !pageNeedsRedraw && backlight && backlight->on();
+  if (backlightReady && touch && canReady) ota::markBootHealthy();
   else ota::rollbackOnStartupFailure();
 }
 
 void loop() {
   uint32_t now = millis();
   ota::service();
+  serviceDiagnosticServer();
+  now = millis(); // A diagnostic POST may have reasserted the selector.
+  if (!ota::installing()) serviceCanSelector(now);
   if (!ota::installing()) serviceCan(now);
   if (canReady && !ota::installing()) {
     receiveCan();
-    // Allow broadcast traffic first. If this ECM does not broadcast FEF2,
-    // switch to the same read-only request that worked on COM4.
+    now = millis(); // receiveCan timestamps fresh ECM frames after the loop began.
+    // Allow broadcast traffic first. Read-only requests fill any missing
+    // cumulative or Engine parameter broadcasts after ECM traffic begins.
     if (!activeRequests && !sourceConflict && ecmSeen && now - lastEcmMs <= 3000 &&
         now - firstCanMs >= 3000 &&
-        ((!lastFuelMs || now - lastFuelMs > 2000) ||
-         (!lastSpeedMs || now - lastSpeedMs > 2000) ||
-         engineNeedsRequests(now) || diagPending.queued)) {
+        ((!lastDistanceValidMs || now - lastDistanceValidMs > CUMULATIVE_FRESH_MS) ||
+         (!lastFuelCounterValidMs || now - lastFuelCounterValidMs > CUMULATIVE_FRESH_MS) ||
+         fuelRateVisible() ||
+         (engineParamSelected(EngineParam::VehicleSpeed) &&
+          (!lastSpeedMs || now - lastSpeedMs > STALE_MS)) ||
+         engineNeedsRequests(now) || diagPending.queued ||
+         clearJob.phase == ClearPhase::ReadyToSend)) {
       switchToRequests();
     }
     // Wait for a fresh ECM heartbeat after reconnecting. Transmitting into a
     // disconnected bus accumulates ACK errors and puts TWAI back into bus-off.
     bool ecmOnline = ecmSeen && now - lastEcmMs <= 3000;
-    if (activeRequests && canState == TWAI_STATE_RUNNING && ecmOnline &&
-        now - lastFuelRequestMs >= REQUEST_MS) {
-      lastFuelRequestMs = now;
-      if (!lastFuelMs || now - lastFuelMs > 150) requestPgn(FEF2);
+    bool fastFuel = fuelRateVisible();
+    if (fuelRateVisible() && activeRequests && canState == TWAI_STATE_RUNNING && ecmOnline &&
+        now - lastFuelRequestMs >= (fastFuel ? FUEL_VISIBLE_REQUEST_MS : REQUEST_MS)) {
+      if (!lastFuelMs || now - lastFuelMs >
+          (fastFuel ? FUEL_VISIBLE_REQUEST_AGE_MS : 150)) {
+        lastFuelRequestMs = now;
+        if (requestPgn(FEF2)) ++fuelRequestCount;
+      }
     }
-    if (activeRequests && canState == TWAI_STATE_RUNNING && ecmOnline &&
+    if ((engineParamSelected(EngineParam::VehicleSpeed) ||
+         clearJob.phase == ClearPhase::ReadyToSend) &&
+        activeRequests && canState == TWAI_STATE_RUNNING && ecmOnline &&
         now - lastSpeedRequestMs >= SPEED_REQUEST_MS) {
       lastSpeedRequestMs = now;
       if (!lastSpeedMs || now - lastSpeedMs > 300) requestPgn(FEF1);
+    }
+    if (activeRequests && canState == TWAI_STATE_RUNNING && ecmOnline &&
+        now - lastDistanceRequestMs >= CUMULATIVE_REQUEST_MS &&
+        (!lastDistanceValidMs || now - lastDistanceValidMs > 3000)) {
+      lastDistanceRequestMs = now;
+      if (requestPgn(FEC1)) ++distanceRequestCount;
+    }
+    if (activeRequests && canState == TWAI_STATE_RUNNING && ecmOnline &&
+        now - lastFuelCounterRequestMs >= CUMULATIVE_REQUEST_MS &&
+        (!lastFuelCounterValidMs || now - lastFuelCounterValidMs > 3000)) {
+      lastFuelCounterRequestMs = now;
+      if (requestPgn(FD09)) ++fuelCounterRequestCount;
     }
     pollEngineRequests(now);
     serviceDiagTimeouts(now);
@@ -2520,21 +6897,32 @@ void loop() {
     serviceDiagSweep(now);
     serviceClearJob(now);
   }
-  if (!ota::installing()) integrateTrip(now);
-  else lastIntegrationMs = now;
+  now = millis();
   pollTouch(now);
-  if (tripDirty && !ota::installing() && now - lastSaveMs > 60000) saveTrip();
-  const uint32_t drawIntervalMs =
-      (currentPage == Page::TripEconomy || currentPage == Page::Engine ||
-       currentPage == Page::Aftertreatment ||
+  advanceKeyFlash(now);
+  recordStorageSample(now);
+  if ((tripDirty || tripExtrasDirty || anchorsDirty) && !ota::installing() &&
+      now - lastSaveMs > 60000) saveTrip();
+  const bool tripFolder = currentPage == Page::TripEconomy ||
+                          currentPage == Page::TripDetail ||
+                          currentPage == Page::TripLocationKeyboard;
+  const bool tyreMapVisible = currentPage == Page::TyreManagement ||
+                              currentPage == Page::TyreUnit ||
+                              currentPage == Page::TyreDetail;
+  const uint32_t drawIntervalMs = tripFolder ? 1000 :
+      fuelRateVisible() ? FUEL_VISIBLE_REQUEST_MS :
+      tyreMapVisible ? 150 :
+      (currentPage == Page::Engine || currentPage == Page::Aftertreatment ||
+       currentPage == Page::UdaDetail ||
        currentPage == Page::Diagnostics) ? 200 : 1000;
-  if (lcd && pixels && (pageNeedsRedraw || now - lastDrawMs >= drawIntervalMs)) {
+  if (lcd && pixels &&
+      (pageNeedsRedraw || keyFlashDirty || now - lastDrawMs >= drawIntervalMs)) {
     lastDrawMs = now;
     drawLive();
   }
   if (now - lastSerialMs >= 1000) {
     lastSerialMs = now;
-    Serial.printf("CAN %s state=%u recoveries=%lu page=%s engine_requests=%lu ECM=%u FEF2_age=%lu FEF1_age=%lu rate=%.2f speed=%.2f trip_km=%.3f trip_L=%.3f DEF_est_L=%.4f trip_kmL=%.2f instant=%.2f ecm_average=%.2f\n",
+    Serial.printf("CAN %s state=%u recoveries=%lu page=%s engine_requests=%lu ECM=%u FEF2_age=%lu FEF1_age=%lu FEF2_rx=%lu FEF2_req=%lu rate=%.2f speed=%.2f trip_km=%.3f trip_L=%.3f DEF_est_L=%.4f trip_kmL=%.2f instant=%.2f ecm_average=%.2f\n",
                   activeRequests ? "request" : "listen",
                   (unsigned)canState, (unsigned long)canRecoveryCount,
                   pageTitle(currentPage),
@@ -2542,9 +6930,26 @@ void loop() {
                   ecmSeen && now - lastEcmMs <= 3000 ? 1 : 0,
                   lastFuelMs ? (unsigned long)(now - lastFuelMs) : 999999UL,
                   lastSpeedMs ? (unsigned long)(now - lastSpeedMs) : 999999UL,
+                  (unsigned long)fuelRxCount, (unsigned long)fuelRequestCount,
                   fuelLph, speedKmH, trip.km, trip.liters, trip.defEstimatedLiters,
                   trip.liters > 0.00001 ? trip.km / trip.liters : 0.0,
                   instantKmL, averageKmL);
+    Serial.printf("TOTALS FEC1_raw=%lu age=%lu rx=%lu req=%lu add=%lu reject=%lu rebase=%lu FD09_raw=%lu age=%lu rx=%lu req=%lu add=%lu reject=%lu rebase=%lu NVS_seq=%lu\n",
+                  static_cast<unsigned long>(cumulativeAnchors.distanceRaw),
+                  lastDistanceFrameMs ? static_cast<unsigned long>(now - lastDistanceFrameMs) : 999999UL,
+                  static_cast<unsigned long>(distanceRxCount),
+                  static_cast<unsigned long>(distanceRequestCount),
+                  static_cast<unsigned long>(distanceAcceptedCount),
+                  static_cast<unsigned long>(distanceRejectedCount),
+                  static_cast<unsigned long>(distanceRebaselineCount),
+                  static_cast<unsigned long>(cumulativeAnchors.fuelRaw),
+                  lastFuelCounterFrameMs ? static_cast<unsigned long>(now - lastFuelCounterFrameMs) : 999999UL,
+                  static_cast<unsigned long>(fuelCounterRxCount),
+                  static_cast<unsigned long>(fuelCounterRequestCount),
+                  static_cast<unsigned long>(fuelCounterAcceptedCount),
+                  static_cast<unsigned long>(fuelCounterRejectedCount),
+                  static_cast<unsigned long>(fuelCounterRebaselineCount),
+                  static_cast<unsigned long>(cumulativeSaveSequence));
     if (currentPage == Page::Engine) {
       Serial.printf("ENGINE FEF5_rx_age=%lu FEF6_rx_age=%lu FEF7_rx_age=%lu FEF5_req_age=%lu FEF6_req_age=%lu FEF7_req_age=%lu FEF6_rx=%lu FEF6_req=%lu\n",
                     lastAmbientRxMs ? (unsigned long)(now - lastAmbientRxMs) : 999999UL,
@@ -2556,7 +6961,7 @@ void loop() {
                     (unsigned long)intakeConditionsRxCount,
                     (unsigned long)intakeConditionsRequestCount);
     }
-    if (currentPage == Page::Aftertreatment) {
+    if (currentPage == Page::Aftertreatment || currentPage == Page::UdaDetail) {
       Serial.printf("ATS NOx_SA=%02X NOx_age=%lu NOx_valid=%u NOx_ppm=%.1f DEF_req_age=%lu DEF_req_valid=%u DEF_req_ml_min=%.2f UDA_age=%lu UDA_valid=%u UDA_ml_min=%.2f\n",
                     outletNoxSa,
                     outletNox.lastMs ? (unsigned long)(now - outletNox.lastMs) : 999999UL,
@@ -2565,6 +6970,16 @@ void loop() {
                     defRequested.valid ? 1 : 0, defRequested.value,
                     defEstimated.lastMs ? (unsigned long)(now - defEstimated.lastMs) : 999999UL,
                     defEstimated.valid ? 1 : 0, defEstimated.value);
+      char udaSummary[48], dm1Summary[48];
+      formatUdaFaultSummary(now, udaSummary, sizeof(udaSummary));
+      formatUdaDm1(now, dm1Summary, sizeof(dm1Summary));
+      Serial.printf("UDA FFC3_SA=%02X age=%lu valid=%u mode=%s raw_B5_B8=%02X%02X%02X%02X status=%s DM1=%s\n",
+                    UDA_SA,
+                    udaStatus.lastMs ? (unsigned long)(now - udaStatus.lastMs) : 999999UL,
+                    udaStatusFresh(now) ? 1 : 0,
+                    udaStatusFresh(now) ? udaModeLabel(udaMode()) : "UNKNOWN",
+                    udaStatus.raw[0], udaStatus.raw[1], udaStatus.raw[2], udaStatus.raw[3],
+                    udaSummary, dm1Summary);
     }
   }
   delay(2);

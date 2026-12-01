@@ -1,0 +1,8 @@
+# v0.40.0 verification for the 800×480 LCD
+
+- 2026-12-01: Ported the complete 7B v0.40.0 application to the original ESP32-S3-Touch-LCD-7 while retaining its own board header, RGB timing, 8 MB partition layout, OTA URL, board ID, and 3,342,336-byte app slot. Adapted CAN selection to CH422G EXIO5 and SD access to SPI with CH422G EXIO4 as chip select.
+- Compiled with Arduino ESP32 core 3.2.0, `FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB`. Build result: 1,882,014 program bytes (56%) and 91,556 global RAM bytes (27%). `esptool image-info` identifies an ESP32-S3 image with an 8 MB flash header and a valid checksum/hash.
+- Archived app-only image: 1,882,160 bytes, SHA-256 `8B2D192BFE37BEB20359117A18EAFBABC12EAA2F19345636B28061DA3D83DBCB`; 1,460,176 bytes remain in one OTA app slot. The generated partition table has two `0x330000` app slots at `0x10000` and `0x340000`.
+- Source review found no remaining 7B IO_EXTENSION or SD_MMC calls. `git diff --check` passed. The original v0.12.3 working tree was preserved unchanged in its separate checkout.
+- Published `v0.40.0` to the original 800×480 OTA feed. The public `latest/download/manifest.json` names board `waveshare-esp32-s3-touch-lcd-7`, version `0.40.0`, and the versioned app URL. Both the public manifest and downloaded app match the local archived SHA-256 hashes; the public app is exactly 1,882,160 bytes.
+- Pending on-device verification after Wi-Fi installation: Home and touch navigation, CAN receive/reset endpoint, DIM/wake, existing NVS trip data, and SPI SD mount if a card is present. A successful compile alone does not establish those results.

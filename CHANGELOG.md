@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.40.0 — 2026-12-01
+
+- Port the complete 7B v0.40.0 dashboard to the original 800×480 ESP32-S3-Touch-LCD-7, including the newer trip, tyre, aftertreatment, storage, settings, lock, and Wi-Fi CAN diagnostics screens.
+- Keep the original board's RGB timing, CH422G expander, 8 MB OTA partition layout, and separate firmware release feed. Reassert its EXIO5 CAN selector when resetting the TWAI controller; use the board's SPI SD-card wiring and EXIO4 chip select.
+- Retain saved trip, Engine layout, and diagnostic scan records where their existing NVS formats match. The new lock setting requires a first-run PIN on this LCD.
+- Verification: compile and OTA checks are pending; on-device LCD, touch, CAN, SD, and rollback checks will be recorded in `releases/v0.40.0/TEST_RECORD.md`.
+
 ## 0.12.2 — 2026-11-05
 
 - Request the shared `FEF6` boost-pressure PGN every 200 ms while a Boost Pressure Engine window is selected, allowing up to 5 Hz updates on the existing 5 Hz Engine display. Enter request mode for selected Boost even when `FEF6` broadcasts slowly; retain the 1 Hz missing-frame fallback when only Charge Air is selected.
