@@ -4,4 +4,4 @@ Adds a dedicated SD-card CSV for every validated odometer change received from t
 
 The LCD starts network clock sync when Wi-Fi connects. Odometer rows are written through the background SD task and flushed about once per second. The `/diag/storage` endpoint reports the number of odometer rows written and dropped, plus clock validity.
 
-The ECM may send a reading that advances several 5 m counts at once; the log records that observed reading without fabricating intermediate values. On-device validation of SD mounting and live CAN logging is pending installation.
+The ECM may send a reading that advances several 5 m counts at once; the log records that observed reading without fabricating intermediate values. The owner confirmed the Wi-Fi update completed and STORAGE shows `MOUNTED`, `LOG ON`, and `DROPPED 0`. Live odometer CSV rows still need a drive with ECM data to verify.
