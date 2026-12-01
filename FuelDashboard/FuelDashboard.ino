@@ -44,7 +44,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.40.0";
+static constexpr char APP_VERSION[] = "0.41.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -422,6 +422,7 @@ static uint64_t sdFilesystemBytes = 0;
 static uint64_t sdUsedBytesCached = 0;
 static bool sdRecheckBusy = false;
 static uint32_t lastStorageSampleMs = 0;
+static bool storageClockSyncStarted = false;
 static bool activeRequests = false;
 static twai_state_t canState = TWAI_STATE_STOPPED;
 static uint32_t lastCanStatusMs = 0;
@@ -3402,14 +3403,16 @@ static void sendExpanderDiagnostics() {
 
 static void sendStorageDiagnostics() {
   const storage_log::Stats logStats = storage_log::stats();
-  char body[384];
+  char body[512];
   snprintf(body, sizeof(body),
            "{\"board\":\"7\",\"version\":\"%s\","
            "\"sd_select_ok\":%s,\"sd_mounted\":%s,"
            "\"paths_ready\":%s,\"capacity_bytes\":%llu,"
            "\"filesystem_bytes\":%llu,\"used_bytes_at_check\":%llu,"
            "\"logger_running\":%s,\"log_written\":%lu,"
-           "\"log_dropped\":%lu,\"log_write_failures\":%lu}",
+           "\"log_dropped\":%lu,\"log_write_failures\":%lu,"
+           "\"odometer_rows\":%lu,\"odometer_dropped\":%lu,"
+           "\"clock_valid\":%s}",
            APP_VERSION, sdSelectOk ? "true" : "false",
            sdMounted ? "true" : "false", sdPathsReady ? "true" : "false",
            static_cast<unsigned long long>(sdCapacityBytes),
@@ -3418,7 +3421,10 @@ static void sendStorageDiagnostics() {
            logStats.running ? "true" : "false",
            static_cast<unsigned long>(logStats.written),
            static_cast<unsigned long>(logStats.dropped),
-           static_cast<unsigned long>(logStats.writeFailures));
+           static_cast<unsigned long>(logStats.writeFailures),
+           static_cast<unsigned long>(logStats.odometerWritten),
+           static_cast<unsigned long>(logStats.odometerDropped),
+           time(nullptr) >= 1700000000LL ? "true" : "false");
   diagnosticServer.sendHeader("Cache-Control", "no-store");
   diagnosticServer.send(200, "application/json", body);
 }
@@ -3488,6 +3494,12 @@ static void recordStorageSample(uint32_t now) {
   if (now - lastStorageSampleMs < 1000) return;
   lastStorageSampleMs = now;
   if (!sdMounted || !sdPathsReady || ota::installing()) return;
+  // Ordinary Wi-Fi connection must start the clock for dated logs; OTA CHECK
+  // is not required. SNTP runs in the background, outside the CAN receive path.
+  if (!storageClockSyncStarted && WiFi.status() == WL_CONNECTED) {
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    storageClockSyncStarted = true;
+  }
   storage_log::Sample sample = {};
   sample.uptimeMs = now;
   const time_t wallTime = time(nullptr);
@@ -3517,6 +3529,21 @@ static void recordStorageSample(uint32_t now) {
   if (boost.lastMs && now - boost.lastMs <= STALE_MS) sample.validMask |= storage_log::Boost;
   if (battery.lastMs && now - battery.lastMs <= STALE_MS) sample.validMask |= storage_log::Battery;
   storage_log::submit(sample);
+}
+
+static void recordOdometerEvent(uint32_t now, uint32_t raw) {
+  if (!sdMounted || !sdPathsReady || ota::installing()) return;
+  storage_log::OdometerEvent event = {};
+  event.uptimeMs = now;
+  const time_t wallTime = time(nullptr);
+  if (wallTime >= 1700000000LL && wallTime <= UINT32_MAX)
+    event.utcSeconds = static_cast<uint32_t>(wallTime);
+  event.odometerRaw = raw;
+  event.fuelValid = (cumulativeAnchors.validMask & 2) && fuelSeenThisBoot &&
+                    !fuelBootCandidate && lastFuelCounterAcceptedMs &&
+                    now - lastFuelCounterAcceptedMs <= LIFESPAN_DISPLAY_FRESH_MS;
+  if (event.fuelValid) event.fuelRaw = cumulativeAnchors.fuelRaw;
+  storage_log::submitOdometer(event);
 }
 
 static void reassertCanSelector() {
@@ -4335,6 +4362,7 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
   lastChange = now;
   if (!distance) lastFuelCounterAcceptedMs = now;
   ++acceptedCount;
+  if (distance) recordOdometerEvent(now, raw);
   tripDirty = true;
   tripExtrasDirty = true;
   anchorsDirty = true;

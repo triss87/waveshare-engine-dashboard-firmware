@@ -2,11 +2,15 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.40.0**. This build ports the complete 7B v0.40.0 feature set to the original 800×480 LCD. It retains the original board's display configuration, CAN selector, SPI SD-card wiring, 8 MB partition layout, and separate Wi-Fi update feed. See `releases/v0.40.0/TEST_RECORD.md` for build and on-device verification.
+Current firmware version: **v0.41.0**. This build retains the complete 7B v0.40.0 feature set on the original 800×480 LCD and adds an odometer-change CSV on its SPI SD card. It retains the original board's display configuration, CAN selector, 8 MB partition layout, and separate Wi-Fi update feed. See `releases/v0.41.0/TEST_RECORD.md` for build and on-device verification.
 
-The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.40.0 release record take precedence for the present interface.
+The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.41.0 release record take precedence for the present interface.
 
-The Home screen has **Trip & Economy**, **Engine**, **Aftertreatment**, **Diagnostics**, and **Wireless Update**. Trip & Economy contains fuel, economy, and torque gauges; Engine has configurable live windows. Aftertreatment displays live outlet NOx and DEF dosing rates. Diagnostics displays faults, saved scan History, and a deliberate clear menu. Wireless Update checks for later firmware releases over Wi-Fi. The house icon returns from a folder to Home; nested pages show a back arrow. The Zzz icon dims the backlight from every page, and the next touch wakes it. The CAN monitor and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
+## SD odometer log
+
+With an SD card mounted, `/logs/odometer-*.csv` records each validated change to the high-resolution ECM odometer received by the LCD. The columns are `timestamp_utc,odometer_km,ecm_total_fuel_l,uptime_ms`. The odometer is SPN 917 at 0.005 km per count, and fuel is the uncorrected ECM total at 0.001 L per count. The trip fuel adjustment does not affect this log. Wi-Fi starts background UTC clock sync; timestamps before sync and fuel totals that have gone stale are left blank. The LCD records only odometer values it receives, so it cannot reconstruct every 5 m increment between CAN frames. Files are written as `.part` segments and renamed `.csv` after 15 minutes or a clean close; the next boot recovers segments interrupted by power loss. The odometer file is flushed about once per second. The existing `/logs/drive-*.csv` one-second samples remain separate.
+
+Home has two pages of four folders. Page 1 contains **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Page 2 contains **Update**, **Tyre Management**, **Storage**, and **Settings**. Trip & Economy has Refuelling Trip, two Point to Point counters, and Lifespan; Engine has configurable live windows. Aftertreatment has NOx, DEF, and UDA status readings. Diagnostics displays faults, saved scan History, and a deliberate clear menu. The house icon returns to Home; nested pages show a back arrow. The Zzz icon dims the backlight, and the next touch wakes it. CAN monitoring and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
 
 ## Aftertreatment (v0.9.0)
 

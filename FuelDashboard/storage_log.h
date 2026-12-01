@@ -34,20 +34,35 @@ struct Sample {
   float batteryVolts;
 };
 
+// One row for each validated odometer change observed on CAN. Raw ECM totals
+// keep the 5 m / 0.001 L resolution and are never trip-corrected. A missing
+// clock or stale fuel total is represented by an empty CSV field.
+struct OdometerEvent {
+  uint32_t uptimeMs;
+  uint32_t utcSeconds;
+  uint32_t odometerRaw;
+  uint32_t fuelRaw;
+  bool fuelValid;
+};
+
 struct Stats {
   uint32_t written;
   uint32_t dropped;
   uint32_t writeFailures;
   uint32_t recoveredSegments;
   uint32_t queued;
+  uint32_t odometerWritten;
+  uint32_t odometerDropped;
   bool running;
   char activeFile[64];
+  char activeOdometerFile[64];
 };
 
 // Call begin only after SD.begin and /logs creation have succeeded.
 bool begin();
 // Nonblocking; returns false if logging is stopped or its bounded queue is full.
 bool submit(const Sample &sample);
+bool submitOdometer(const OdometerEvent &event);
 // Flushes and closes the active file. Only unmount SD after this succeeds.
 bool stop(uint32_t timeoutMs = 5000);
 Stats stats();

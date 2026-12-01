@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.41.0 — 2026-12-02 (candidate)
+
+- On the original 800×480 LCD, write a separate `/logs/odometer-*.csv` row for each validated high-resolution ECM odometer change received on CAN. Each row records a UTC timestamp, uncorrected ECM odometer kilometres, uncorrected ECM total fuel litres, and uptime; missing clock or stale fuel values stay blank.
+- Start background network time sync when the LCD connects to Wi-Fi with an SD card mounted, without requiring an UPDATE check. Keep the existing one-second drive CSV and nonblocking SD writer, and expose odometer row/drop counts through `/diag/storage`.
+- A received odometer frame can jump several 5 m counts; the CSV records the observed reading without inventing intervening ECM values.
+
 ## 0.40.0 — 2026-12-01
 
 - Port the complete 7B v0.40.0 dashboard to the original 800×480 ESP32-S3-Touch-LCD-7, including the newer trip, tyre, aftertreatment, storage, settings, lock, and Wi-Fi CAN diagnostics screens.
