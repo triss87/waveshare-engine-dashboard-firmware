@@ -19,23 +19,9 @@ namespace {
 constexpr uint32_t kQueueDepth = 128;
 constexpr uint32_t kSegmentDurationMs = 15U * 60U * 1000U;
 constexpr size_t kSegmentMaxBytes = 8U * 1024U * 1024U;
-constexpr uint32_t kFlushIntervalMs = 5000;
 constexpr uint32_t kOdometerFlushIntervalMs = 1000;
-constexpr char kCsvHeader[] =
-    "uptime_ms,utc_s,valid_mask,trip_km,trip_fuel_l,trip_def_l,"
-    "odometer_km,engine_fuel_total_l,speed_kmh,rpm,fuel_lph,"
-    "boost_kpa,battery_v\n";
 constexpr char kOdometerCsvHeader[] =
     "timestamp_utc,odometer_km,ecm_total_fuel_l,uptime_ms\n";
-
-enum class RecordKind : uint8_t { Drive, Odometer };
-struct Record {
-  RecordKind kind;
-  union {
-    Sample sample;
-    OdometerEvent odometer;
-  };
-};
 
 QueueHandle_t sampleQueue = nullptr;
 SemaphoreHandle_t workerStopped = nullptr;
@@ -163,48 +149,6 @@ bool openSegment(Segment &segment) {
   return true;
 }
 
-void writeSample(Segment &segment, const Sample &sample) {
-  const uint32_t now = millis();
-  if (segment.file &&
-      (segment.bytes >= kSegmentMaxBytes ||
-       now - segment.openedMs >= kSegmentDurationMs)) {
-    closeSegment(segment);
-  }
-  if (!segment.file && !openSegment(segment)) {
-    countDropped();
-    return;
-  }
-  char row[288];
-  const int length = snprintf(
-      row, sizeof(row),
-      "%lu,%lu,%08lX,%.3f,%.3f,%.4f,%.3f,%.3f,%.2f,%.1f,%.2f,%.1f,%.2f\n",
-      static_cast<unsigned long>(sample.uptimeMs),
-      static_cast<unsigned long>(sample.utcSeconds),
-      static_cast<unsigned long>(sample.validMask),
-      sample.tripKm, sample.tripFuelLiters, sample.tripDefLiters,
-      sample.odometerKm, sample.engineFuelTotalLiters,
-      static_cast<double>(sample.speedKmH), static_cast<double>(sample.rpm),
-      static_cast<double>(sample.fuelLitersPerHour),
-      static_cast<double>(sample.boostKpa),
-      static_cast<double>(sample.batteryVolts));
-  if (length <= 0 || static_cast<size_t>(length) >= sizeof(row) ||
-      segment.file.write(reinterpret_cast<const uint8_t *>(row),
-                         static_cast<size_t>(length)) != static_cast<size_t>(length)) {
-    countFailure();
-    countDropped();
-    segment.file.close();
-    segment.partPath[0] = '\0';
-    setActiveFile("", segment.odometer);
-    return;
-  }
-  segment.bytes += static_cast<size_t>(length);
-  countWritten();
-  if (now - segment.lastFlushMs >= kFlushIntervalMs) {
-    segment.file.flush();
-    segment.lastFlushMs = now;
-  }
-}
-
 void writeOdometer(Segment &segment, const OdometerEvent &event) {
   const uint32_t now = millis();
   if (segment.file &&
@@ -251,36 +195,26 @@ void writeOdometer(Segment &segment, const OdometerEvent &event) {
 void writerTask(void *) {
   recoverInterruptedSegments();
   const uint32_t bootId = esp_random();
-  Segment driveSegment;
-  driveSegment.bootId = bootId;
-  driveSegment.prefix = "drive";
-  driveSegment.header = kCsvHeader;
   Segment odometerSegment;
   odometerSegment.bootId = bootId;
   odometerSegment.prefix = "odometer";
   odometerSegment.header = kOdometerCsvHeader;
   odometerSegment.odometer = true;
-  Record record;
+  OdometerEvent event;
   while (true) {
-    if (xQueueReceive(sampleQueue, &record, pdMS_TO_TICKS(100)) == pdTRUE) {
-      if (record.kind == RecordKind::Odometer)
-        writeOdometer(odometerSegment, record.odometer);
-      else
-        writeSample(driveSegment, record.sample);
-    }
+    if (xQueueReceive(sampleQueue, &event, pdMS_TO_TICKS(100)) == pdTRUE)
+      writeOdometer(odometerSegment, event);
     const uint32_t now = millis();
-    if (driveSegment.file && now - driveSegment.lastFlushMs >= kFlushIntervalMs) {
-      driveSegment.file.flush();
-      driveSegment.lastFlushMs = now;
-    }
     if (odometerSegment.file &&
         now - odometerSegment.lastFlushMs >= kOdometerFlushIntervalMs) {
       odometerSegment.file.flush();
       odometerSegment.lastFlushMs = now;
     }
+    if (odometerSegment.file &&
+        now - odometerSegment.openedMs >= kSegmentDurationMs)
+      closeSegment(odometerSegment);
     if (stopRequested.load() && uxQueueMessagesWaiting(sampleQueue) == 0) break;
   }
-  closeSegment(driveSegment);
   closeSegment(odometerSegment);
   xSemaphoreGive(workerStopped);
   isRunning.store(false);
@@ -292,7 +226,7 @@ void writerTask(void *) {
 bool begin() {
   if (isRunning.load()) return true;
   if (SD.cardType() == CARD_NONE || !SD.exists("/logs")) return false;
-  if (!sampleQueue) sampleQueue = xQueueCreate(kQueueDepth, sizeof(Record));
+  if (!sampleQueue) sampleQueue = xQueueCreate(kQueueDepth, sizeof(OdometerEvent));
   if (!workerStopped) workerStopped = xSemaphoreCreateBinary();
   if (!sampleQueue || !workerStopped) return false;
   xQueueReset(sampleQueue);
@@ -309,24 +243,9 @@ bool begin() {
   return true;
 }
 
-bool submit(const Sample &sample) {
-  Record record = {};
-  record.kind = RecordKind::Drive;
-  record.sample = sample;
-  if (!isRunning.load() || stopRequested.load() || !sampleQueue ||
-      xQueueSend(sampleQueue, &record, 0) != pdTRUE) {
-    countDropped();
-    return false;
-  }
-  return true;
-}
-
 bool submitOdometer(const OdometerEvent &event) {
-  Record record = {};
-  record.kind = RecordKind::Odometer;
-  record.odometer = event;
   if (!isRunning.load() || stopRequested.load() || !sampleQueue ||
-      xQueueSend(sampleQueue, &record, 0) != pdTRUE) {
+      xQueueSend(sampleQueue, &event, 0) != pdTRUE) {
     countDropped(true);
     return false;
   }

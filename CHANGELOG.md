@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.41.1 — 2026-12-02
+
+- On the 800×480 LCD, write one odometer CSV row only when the validated ECM odometer enters the next whole kilometre. Snapshot the full high-resolution odometer and the same uncorrected total fuel currently shown in LIFESPAN. The first valid reading after boot establishes the starting kilometre; no intermediate readings are invented.
+- Stop creating the unrequested one-second drive CSV. Retain earlier SD files, retry starting the SD writer if it failed during mount, and leave the existing CAN polling and LIFESPAN display behavior intact.
+
 ## 0.41.0 — 2026-12-02 (candidate)
 
 - On the original 800×480 LCD, write a separate `/logs/odometer-*.csv` row for each validated high-resolution ECM odometer change received on CAN. Each row records a UTC timestamp, uncorrected ECM odometer kilometres, uncorrected ECM total fuel litres, and uptime; missing clock or stale fuel values stay blank.

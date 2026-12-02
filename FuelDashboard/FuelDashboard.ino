@@ -44,7 +44,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.41.0";
+static constexpr char APP_VERSION[] = "0.41.1";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -421,8 +421,11 @@ static uint64_t sdCapacityBytes = 0;
 static uint64_t sdFilesystemBytes = 0;
 static uint64_t sdUsedBytesCached = 0;
 static bool sdRecheckBusy = false;
-static uint32_t lastStorageSampleMs = 0;
+static uint32_t lastStorageClockCheckMs = 0;
+static uint32_t lastStorageStartAttemptMs = 0;
 static bool storageClockSyncStarted = false;
+static bool odometerLogBaselineValid = false;
+static uint32_t odometerLogWholeKm = 0;
 static bool activeRequests = false;
 static twai_state_t canState = TWAI_STATE_STOPPED;
 static uint32_t lastCanStatusMs = 0;
@@ -3490,48 +3493,32 @@ static void mountSdStorage() {
                 sdPathsReady ? "ready" : "incomplete");
 }
 
-static void recordStorageSample(uint32_t now) {
-  if (now - lastStorageSampleMs < 1000) return;
-  lastStorageSampleMs = now;
+static void serviceStorageClock(uint32_t now) {
+  if (now - lastStorageClockCheckMs < 1000) return;
+  lastStorageClockCheckMs = now;
   if (!sdMounted || !sdPathsReady || ota::installing()) return;
-  // Ordinary Wi-Fi connection must start the clock for dated logs; OTA CHECK
-  // is not required. SNTP runs in the background, outside the CAN receive path.
+  if (!storage_log::stats().running &&
+      now - lastStorageStartAttemptMs >= 5000) {
+    lastStorageStartAttemptMs = now;
+    if (!storage_log::begin()) Serial.println("SD logger retry failed");
+  }
+  // Start SNTP when ordinary Wi-Fi connects; OTA CHECK is not required.
   if (!storageClockSyncStarted && WiFi.status() == WL_CONNECTED) {
     configTime(0, 0, "pool.ntp.org", "time.google.com");
     storageClockSyncStarted = true;
   }
-  storage_log::Sample sample = {};
-  sample.uptimeMs = now;
-  const time_t wallTime = time(nullptr);
-  if (wallTime >= 1700000000LL && wallTime <= UINT32_MAX)
-    sample.utcSeconds = static_cast<uint32_t>(wallTime);
-  sample.tripKm = trip.km;
-  sample.tripFuelLiters = trip.liters;
-  sample.tripDefLiters = trip.defEstimatedLiters;
-  sample.odometerKm = cumulativeAnchors.distanceRaw * 0.005;
-  sample.engineFuelTotalLiters = cumulativeAnchors.fuelRaw * 0.001;
-  sample.speedKmH = speedKmH;
-  sample.rpm = engineRpm;
-  sample.fuelLitersPerHour = fuelLph;
-  const EngineReading &boost = engineReadings[static_cast<uint8_t>(EngineParam::BoostPressure)];
-  const EngineReading &battery = engineReadings[static_cast<uint8_t>(EngineParam::BatteryVoltage)];
-  sample.boostKpa = boost.value;
-  sample.batteryVolts = battery.value;
-  if (lastSpeedMs && now - lastSpeedMs <= STALE_MS) sample.validMask |= storage_log::Speed;
-  if (lastEngineRpmMs && now - lastEngineRpmMs <= STALE_MS) sample.validMask |= storage_log::Rpm;
-  if (lastFuelMs && now - lastFuelMs <= STALE_MS) sample.validMask |= storage_log::FuelRate;
-  if ((cumulativeAnchors.validMask & 1) && lastDistanceValidMs &&
-      now - lastDistanceValidMs <= LIFESPAN_DISPLAY_FRESH_MS)
-    sample.validMask |= storage_log::Odometer;
-  if ((cumulativeAnchors.validMask & 2) && lastFuelCounterValidMs &&
-      now - lastFuelCounterValidMs <= LIFESPAN_DISPLAY_FRESH_MS)
-    sample.validMask |= storage_log::EngineFuelTotal;
-  if (boost.lastMs && now - boost.lastMs <= STALE_MS) sample.validMask |= storage_log::Boost;
-  if (battery.lastMs && now - battery.lastMs <= STALE_MS) sample.validMask |= storage_log::Battery;
-  storage_log::submit(sample);
 }
 
 static void recordOdometerEvent(uint32_t now, uint32_t raw) {
+  // SPN 917 is 0.005 km per count: 200 counts are one whole kilometre.
+  const uint32_t wholeKm = raw / 200U;
+  if (!odometerLogBaselineValid) {
+    odometerLogWholeKm = wholeKm;
+    odometerLogBaselineValid = true;
+    return;
+  }
+  if (wholeKm <= odometerLogWholeKm) return;
+  odometerLogWholeKm = wholeKm;
   if (!sdMounted || !sdPathsReady || ota::installing()) return;
   storage_log::OdometerEvent event = {};
   event.uptimeMs = now;
@@ -3539,9 +3526,7 @@ static void recordOdometerEvent(uint32_t now, uint32_t raw) {
   if (wallTime >= 1700000000LL && wallTime <= UINT32_MAX)
     event.utcSeconds = static_cast<uint32_t>(wallTime);
   event.odometerRaw = raw;
-  event.fuelValid = (cumulativeAnchors.validMask & 2) && fuelSeenThisBoot &&
-                    !fuelBootCandidate && lastFuelCounterAcceptedMs &&
-                    now - lastFuelCounterAcceptedMs <= LIFESPAN_DISPLAY_FRESH_MS;
+  event.fuelValid = lifespanFuelFresh(now);
   if (event.fuelValid) event.fuelRaw = cumulativeAnchors.fuelRaw;
   storage_log::submitOdometer(event);
 }
@@ -4240,6 +4225,7 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
     seenThisBoot = true;
     lastChange = now;
     if (!distance) lastFuelCounterAcceptedMs = now;
+    if (distance) recordOdometerEvent(now, raw);
     Serial.printf("%s cumulative baseline raw=%lu\n", distance ? "FEC1" : "FD09",
                   static_cast<unsigned long>(raw));
     return;
@@ -4249,6 +4235,7 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
     lastChange = now;
     if (raw == anchor) {
       if (!distance) lastFuelCounterAcceptedMs = now;
+      if (distance) recordOdometerEvent(now, raw);
       return;
     }
     // Uptime was lost across reboot. Require a second matching/forward sample
@@ -4262,14 +4249,22 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
   bool confirmedOfflineSample = false;
   if (candidate) {
     if (candidateOffline && candidateRaw < anchor && raw >= anchor) {
-      if (raw == anchor) { candidate = false; return; }
+      if (raw == anchor) {
+        candidate = false;
+        if (distance) recordOdometerEvent(now, raw);
+        return;
+      }
       candidateRaw = raw;
       candidateRebaseline = false;
       return;
     }
     if (candidateOffline && candidateRaw > anchor && raw < candidateRaw &&
         raw >= anchor) {
-      if (raw == anchor) { candidate = false; return; }
+      if (raw == anchor) {
+        candidate = false;
+        if (distance) recordOdometerEvent(now, raw);
+        return;
+      }
       // The first boot sample was too high. Confirm this lower offline value
       // before applying it, rather than treating it as a live speed spike.
       candidateRaw = raw;
@@ -4291,6 +4286,10 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
         anchorsDirty = true;
         lastChange = now;
         ++rebaselineCount;
+        if (distance) {
+          odometerLogBaselineValid = false;
+          recordOdometerEvent(now, raw);
+        }
         if (!distance) {
           lastFuelCounterAcceptedMs = now;
           const fuel_calibration::Result result = fuel_calibration::invalidateInterval();
@@ -4313,6 +4312,7 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
   }
   if (raw == anchor) {
     if (!distance) lastFuelCounterAcceptedMs = now;
+    if (distance) recordOdometerEvent(now, raw);
     return;
   }
   if (raw < anchor) {
@@ -6928,7 +6928,7 @@ void loop() {
   now = millis();
   pollTouch(now);
   advanceKeyFlash(now);
-  recordStorageSample(now);
+  serviceStorageClock(now);
   if ((tripDirty || tripExtrasDirty || anchorsDirty) && !ota::installing() &&
       now - lastSaveMs > 60000) saveTrip();
   const bool tripFolder = currentPage == Page::TripEconomy ||
