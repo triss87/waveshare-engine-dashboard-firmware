@@ -26,6 +26,17 @@ struct ReadResult {
   uint16_t bytesRead;
 };
 
+// A manual trip start can use the ECM odometer and total fuel captured at a
+// whole-kilometre crossing. The lookup runs in the SD worker, not the UI loop.
+enum class LookupStatus : uint8_t {
+  Idle, Searching, Found, NotFound, MissingFuel, NotReady, IoError, TooOld
+};
+struct LookupResult {
+  LookupStatus status;
+  uint32_t odometerRaw;
+  uint32_t fuelRaw;
+};
+
 // One record for each observed integer-kilometre advance. Values are a snapshot
 // of the same raw ECM counters shown in Lifespan at that instant.
 struct OdometerEvent {
@@ -61,5 +72,11 @@ Stats stats();
 // Reads at most one fixed-size chunk under the same SD mutex as the writer.
 // The caller sends the returned bytes only after this function releases SD.
 ReadResult readOdometerChunk(uint32_t offset, uint8_t *output);
+// Search newest records first, reading no more than 5 MiB. Returns false if a
+// lookup is already running or the SD logger is not ready.
+bool requestLookup(uint32_t wholeKm);
+LookupResult lookupResult();
+// Discard any pending/result lookup. A later request may start immediately.
+void cancelLookup();
 
 } // namespace storage_log

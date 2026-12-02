@@ -48,13 +48,13 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.45.0";
+static constexpr char APP_VERSION[] = "0.46.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
   TyreManagement, TyreUnit, TyreDetail, TyreConfirm,
   Update, Storage, LogFiles,
-  Settings, FuelCorrection, RefuelPrompt, TyreSettings, ScreenLock, NumberEntry,
+  Settings, FuelCorrection, RefuelPrompt, TripResetChoice, TyreSettings, ScreenLock, NumberEntry,
   WifiScan, WifiKeyboard,
   Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm
 };
@@ -316,7 +316,7 @@ static bool fuelAutoMarkerReady = false;
 static bool fuelAutoRecoveryPending = false;
 enum class SettingsNotice : uint8_t { None, Saved, StorageError, TripSaveError };
 static SettingsNotice settingsNotice = SettingsNotice::None;
-enum class NumberTarget : uint8_t { None, TyreLife, FuelFactor, PumpLitres };
+enum class NumberTarget : uint8_t { None, TyreLife, FuelFactor, PumpLitres, StartOdometer };
 static NumberTarget numberTarget = NumberTarget::None;
 static Page numberReturnPage = Page::Settings;
 static uint8_t numberTyreGroup = 0;
@@ -333,6 +333,16 @@ static uint32_t refuelEndRaw = 0;
 static bool refuelRawReady = false;
 static char refuelNotice[64] = {};
 static char refuelFeedback[48] = {};
+enum class TripResetStage : uint8_t { Choose, Looking, Ready, Error };
+static TripResetStage tripResetStage = TripResetStage::Choose;
+static uint32_t tripResetRequestedKm = 0;
+static double tripResetEnteredKm = 0;
+static bool tripResetEnteredDecimal = false;
+static uint32_t tripResetStartRaw = 0;
+static uint32_t tripResetFuelRaw = 0;
+static char tripResetNotice[64] = {};
+static bool tripResetChanged = false;
+static bool tripResetNeedsFinalSave = false;
 static Preferences enginePrefs;
 static bool enginePrefsReady = false;
 struct LegacyTripData { uint32_t version; double km; double liters; };
@@ -938,11 +948,13 @@ static const char *pageTitle(Page page) {
     case Page::Settings: return "SETTINGS";
     case Page::FuelCorrection: return "FUEL CORRECTION";
     case Page::RefuelPrompt: return "REFUELLING TRIP RESET";
+    case Page::TripResetChoice: return "RESET TRIP";
     case Page::TyreSettings: return "TYRE LIFE SETTINGS";
     case Page::ScreenLock: return "SCREEN LOCK";
     case Page::NumberEntry: return numberTarget == NumberTarget::TyreLife ?
         "ENTER TYRE LIFE KM" : numberTarget == NumberTarget::FuelFactor ?
-        "ENTER FUEL FACTOR" : "ENTER PUMP LITRES";
+        "ENTER FUEL FACTOR" : numberTarget == NumberTarget::StartOdometer ?
+        "ENTER START ODOMETER" : "ENTER PUMP LITRES";
     case Page::WifiScan: return "SELECT WI-FI";
     case Page::WifiKeyboard: return wifiEnteringSsid ? "ENTER NETWORK NAME" : "ENTER WI-FI PASSWORD";
     case Page::Diagnostics: return "DIAGNOSTICS";
@@ -992,11 +1004,14 @@ static void drawHeader() {
                           currentPage == Page::Settings ? "CHOOSE A SETTINGS FOLDER" :
                           currentPage == Page::FuelCorrection ? "ADJUST TRIP FUEL CORRECTION" :
                           currentPage == Page::RefuelPrompt ? "ENTER PUMP LITRES OR SKIP THIS FILL" :
+                          currentPage == Page::TripResetChoice ? "CHOOSE THE TRIP START READING" :
                           currentPage == Page::TyreSettings ? "SET TYRE LIFE KM FOR EACH UNIT" :
                           currentPage == Page::ScreenLock ? "LOCK ON RESTART / PIN SETTINGS" :
                           currentPage == Page::NumberEntry ?
                           (numberTarget == NumberTarget::PumpLitres ?
                            "TYPE PUMP LITRES THEN REVIEW" :
+                           numberTarget == NumberTarget::StartOdometer ?
+                           "ENTER A WHOLE KM FROM THE SD LOG" :
                            "TYPE A VALUE AND TAP SAVE") :
                           currentPage == Page::WifiScan ? "CHOOSE A NETWORK OR ENTER ITS NAME" :
                           currentPage == Page::WifiKeyboard ? "TYPE ON THE LCD / THEN TAP NEXT OR CONNECT" :
@@ -1016,6 +1031,7 @@ static void drawHeader() {
                 currentPage == Page::UdaDetail ||
                 currentPage == Page::FuelCorrection ||
                 currentPage == Page::RefuelPrompt ||
+                currentPage == Page::TripResetChoice ||
                 currentPage == Page::TyreSettings ||
                 currentPage == Page::ScreenLock ||
                 currentPage == Page::NumberEntry ||
@@ -1243,6 +1259,54 @@ static void drawRefuelPromptStatic() {
   else drawText(42, 231, "SAME-LEVEL FULL REFILLS ONLY", 1, MUTED);
 }
 
+static void drawTripResetChoiceStatic() {
+  fillRect(20, 108, 760, 270, CARD);
+  char line[72];
+  if (tripResetStage == TripResetStage::Choose) {
+    drawText(42, 135, "WHERE SHOULD THIS TRIP START?", 2, WHITE);
+    drawText(42, 182, "ENTER ODO USES THE MATCHING LOGGED FUEL TOTAL", 1, MUTED);
+    if (selectedTrip == 0 && autoFuelCorrectionEnabled)
+      drawText(42, 214, "LOG START LEAVES REFILL CALIBRATION UNCHANGED", 1, MUTED);
+    drawSettingsButton(42, 262, 340, 58, "CURRENT ODO", CYAN);
+    drawSettingsButton(410, 262, 348, 58, "ENTER START ODO", GREEN);
+  } else if (tripResetStage == TripResetStage::Looking) {
+    snprintf(line, sizeof(line), "FINDING KM %lu IN THE SD LOG",
+             static_cast<unsigned long>(tripResetRequestedKm));
+    drawText(42, 140, line, 2, WHITE);
+    drawText(42, 188, "READING RECENT RECORDS / TRIP UNCHANGED", 1, MUTED);
+  } else if (tripResetStage == TripResetStage::Ready) {
+    snprintf(line, sizeof(line), "LOG START %.3f KM / %.3f L",
+             tripResetStartRaw * 0.005, tripResetFuelRaw * 0.001);
+    drawText(42, 128, line, 2, CYAN);
+    snprintf(line, sizeof(line), "ECM NOW %.3f KM / %.3f L",
+             cumulativeAnchors.distanceRaw * 0.005,
+             cumulativeAnchors.fuelRaw * 0.001);
+    drawText(42, 163, line, 2, WHITE);
+    if (cumulativeAnchors.distanceRaw >= tripResetStartRaw &&
+        cumulativeAnchors.fuelRaw >= tripResetFuelRaw) {
+      const double km = double(cumulativeAnchors.distanceRaw - tripResetStartRaw) * 0.005;
+      const double liters = double(cumulativeAnchors.fuelRaw - tripResetFuelRaw) *
+                            0.001 * (double(tripFuelFactorPpm) / 1000000.0);
+      snprintf(line, sizeof(line), "TRIP %.3f KM / %.3f L", km, liters);
+      drawText(42, 198, line, 2, GREEN);
+    } else drawText(42, 198, "ECM TOTALS MOVED BACK / DO NOT APPLY", 2, AMBER);
+    drawText(42, 233, "FUEL USES THE CURRENT CORRECTION FACTOR", 1, MUTED);
+    drawSettingsButton(42, 275, 340, 56, "HOLD TO APPLY",
+                       resetHoldMs ? AMBER : GREEN);
+    drawSettingsButton(410, 275, 348, 56, "CHANGE ODO", CYAN);
+  } else {
+    drawText(42, 135, tripResetNotice, 2, AMBER);
+    drawText(42, 182, tripResetChanged ?
+             "TRIP UPDATED / START ODO MAY BE HIDDEN" : "TRIP UNCHANGED",
+             2, MUTED);
+    drawSettingsButton(42, 262, 340, 58,
+                       tripResetNeedsFinalSave ? "RETRY SAVE" : "TRY ANOTHER KM", CYAN);
+    if (!tripResetNeedsFinalSave)
+      drawSettingsButton(410, 262, 348, 58, "CURRENT ODO", GREEN);
+  }
+  drawSettingsButton(410, 332, 348, 42, "CANCEL", MUTED);
+}
+
 static void drawNumberKey(int x, int y, int w, int h,
                           const char *label, uint16_t base) {
   const bool flashing = keyFlashMatches(KeyFlashKind::Number, x, y, w, h);
@@ -1262,6 +1326,8 @@ static void drawNumberEntryStatic() {
   const char *range = numberTarget == NumberTarget::TyreLife ?
       "10-1,000,000 KM" : numberTarget == NumberTarget::FuelFactor ?
       "0.90000-1.20000 / FIVE DECIMALS" :
+      numberTarget == NumberTarget::StartOdometer ?
+      "WHOLE KM OR LOGGED ODO / 3 DECIMALS" :
       "100.000-2500.000 L / FULL REFILL ONLY";
   drawText(42, 122, range, 2, CYAN);
   fillRoundRect(42, 150, 716, 43, 5, rgb565(39, 57, 82));
@@ -1287,7 +1353,8 @@ static void drawNumberEntryStatic() {
   drawNumberKey(516, 211, 242, 45, "CLEAR", AMBER);
   drawNumberKey(516, 266, 242, 45, "CANCEL", MUTED);
   drawNumberKey(516, 321, 242, 48,
-                numberTarget == NumberTarget::PumpLitres ? "REVIEW" : "SAVE", GREEN);
+                numberTarget == NumberTarget::PumpLitres ? "REVIEW" :
+                numberTarget == NumberTarget::StartOdometer ? "FIND LOG" : "SAVE", GREEN);
 }
 
 static void drawStorageStatic() {
@@ -2764,6 +2831,7 @@ static void drawPageStatic() {
   else if (currentPage == Page::FuelCorrection) drawFuelCorrectionStatic();
   else if (currentPage == Page::ScreenLock) drawScreenLockStatic();
   else if (currentPage == Page::RefuelPrompt) drawRefuelPromptStatic();
+  else if (currentPage == Page::TripResetChoice) drawTripResetChoiceStatic();
   else if (currentPage == Page::NumberEntry) drawNumberEntryStatic();
   else if (currentPage == Page::TyreSettings) drawTyreSettingsStatic();
   else if (currentPage == Page::WifiScan || currentPage == Page::WifiKeyboard) { /* Dynamic card below. */ }
@@ -5410,6 +5478,8 @@ static void appendTripLocationCharacter(char key) {
 static void openPage(Page page) {
   if (page == currentPage) return;
   Page previousPage = currentPage;
+  if (previousPage == Page::TripResetChoice)
+    storage_log::cancelLookup();
   const bool wasTyrePage = previousPage == Page::TyreManagement ||
       previousPage == Page::TyreUnit || previousPage == Page::TyreDetail ||
       previousPage == Page::TyreConfirm;
@@ -5441,7 +5511,8 @@ static void openPage(Page page) {
     tripFuelFactorDraftPpm = tripFuelFactorPpm;
     settingsNotice = SettingsNotice::None;
   }
-  if (page == Page::RefuelPrompt && previousPage == Page::TripDetail) {
+  if (page == Page::RefuelPrompt &&
+      (previousPage == Page::TripDetail || previousPage == Page::TripResetChoice)) {
     fuelProposalReady = false;
     refuelNotice[0] = '\0';
   }
@@ -5495,7 +5566,8 @@ static void openNumberEntry(NumberTarget target, uint8_t group = 0) {
   numberTyreGroup = group;
   numberNotice[0] = '\0';
   numberInput[0] = '\0';
-  numberReplaceOnDigit = target != NumberTarget::PumpLitres;
+  numberReplaceOnDigit = target != NumberTarget::PumpLitres &&
+                         target != NumberTarget::StartOdometer;
   if (target == NumberTarget::TyreLife)
     snprintf(numberInput, sizeof(numberInput), "%lu",
              static_cast<unsigned long>(tyre_state::lifeKm(group)));
@@ -5558,6 +5630,24 @@ static void saveNumberEntry() {
     const SettingsNotice result = settingsNotice;
     openPage(Page::FuelCorrection);
     settingsNotice = result;
+    return;
+  }
+  if (numberTarget == NumberTarget::StartOdometer) {
+    if (value >= double(0xFB000000UL) * 0.005) {
+      snprintf(numberNotice, sizeof(numberNotice), "ODOMETER OUT OF RANGE");
+      pageNeedsRedraw = true;
+      return;
+    }
+    tripResetRequestedKm = static_cast<uint32_t>(floor(value));
+    tripResetEnteredKm = value;
+    tripResetEnteredDecimal = strchr(numberInput, '.') != nullptr;
+    if (!storage_log::requestLookup(tripResetRequestedKm)) {
+      snprintf(numberNotice, sizeof(numberNotice), "SD LOG BUSY OR NOT READY");
+      pageNeedsRedraw = true;
+      return;
+    }
+    tripResetStage = TripResetStage::Looking;
+    openPage(Page::TripResetChoice);
     return;
   }
   if (numberTarget == NumberTarget::PumpLitres) {
@@ -5818,6 +5908,251 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
       finishRefuelApply(now);
     }
   } else if (upperLeft) openNumberEntry(NumberTarget::PumpLitres);
+}
+
+static void startCurrentTripReset(uint32_t now) {
+  if (selectedTrip == 0 && refuelProgress == RefuelProgress::ResetSave) {
+    finishRefuellingReset(now, refuelResetSuccess);
+    return;
+  }
+  if (selectedTrip == 0 && fuelAutoRecoveryPending) {
+    refuelProgress = RefuelProgress::FactorSave;
+    fuelProposal.suggestedPpm = fuel_calibration::snapshot().suggestedPpm;
+    openPage(Page::RefuelPrompt);
+    snprintf(refuelNotice, sizeof(refuelNotice),
+             "SAVED REFILL FACTOR NEEDS RETRY");
+    return;
+  }
+  if (selectedTrip == 0 && autoFuelCorrectionEnabled) {
+    if (!fuelAutoMarkerReady) {
+      openPage(Page::TripDetail);
+      resetLatched = true;
+      resetFeedbackMs = now;
+      snprintf(refuelFeedback, sizeof(refuelFeedback), "AUTO SAVE UNAVAILABLE");
+      pageNeedsRedraw = true;
+      return;
+    }
+    const bool ready = fuel_calibration::ready();
+    refuelRawReady = ready && freshCalibrationFuel(now);
+    refuelEndRaw = refuelRawReady ? cumulativeAnchors.fuelRaw : 0;
+    if (!refuelRawReady) {
+      refuelProgress = RefuelProgress::None;
+      openPage(Page::RefuelPrompt);
+      snprintf(refuelNotice, sizeof(refuelNotice), "%s", ready ?
+               "WAIT FOR A FRESH ECM TOTAL OR RESET WITHOUT AUTO" :
+               fuelCalibrationResultText(fuel_calibration::health()));
+      return;
+    }
+    const fuel_calibration::Snapshot calibration = fuel_calibration::snapshot();
+    if (!calibration.intervalActive) {
+      const fuel_calibration::Result result =
+          fuel_calibration::startAt(refuelEndRaw);
+      if (result == fuel_calibration::Result::Ok) {
+        refuelProgress = RefuelProgress::ResetSave;
+        refuelResetSuccess = "BASELINE SET / TRIP RESET";
+        finishRefuellingReset(now, refuelResetSuccess);
+      } else {
+        openPage(Page::TripDetail);
+        resetLatched = true;
+        resetFeedbackMs = now;
+        snprintf(refuelFeedback, sizeof(refuelFeedback), "%s",
+                 fuelCalibrationResultText(result));
+        pageNeedsRedraw = true;
+      }
+    } else {
+      refuelProgress = RefuelProgress::None;
+      openPage(Page::RefuelPrompt);
+    }
+    return;
+  }
+  openPage(Page::TripDetail);
+  resetTripCounter(selectedTrip, now);
+}
+
+static void pollTripResetLookup(uint32_t now) {
+  if (tripResetStage != TripResetStage::Looking) return;
+  const storage_log::LookupResult result = storage_log::lookupResult();
+  if (result.status == storage_log::LookupStatus::Searching) return;
+  tripResetStage = TripResetStage::Error;
+  switch (result.status) {
+    case storage_log::LookupStatus::Found:
+      if (tripResetEnteredDecimal &&
+          fabs(result.odometerRaw * 0.005 - tripResetEnteredKm) > 0.02)
+        snprintf(tripResetNotice, sizeof(tripResetNotice), "ODO DOES NOT MATCH LOG ROW");
+      else if (!lifespanDistanceFresh(now) || !lifespanFuelFresh(now))
+        snprintf(tripResetNotice, sizeof(tripResetNotice), "WAIT FOR FRESH ECM TOTALS");
+      else if (result.odometerRaw > cumulativeAnchors.distanceRaw ||
+               result.fuelRaw > cumulativeAnchors.fuelRaw)
+        snprintf(tripResetNotice, sizeof(tripResetNotice), "LOG START IS AFTER ECM TOTALS");
+      else {
+        tripResetStartRaw = result.odometerRaw;
+        tripResetFuelRaw = result.fuelRaw;
+        tripResetStage = TripResetStage::Ready;
+      }
+      break;
+    case storage_log::LookupStatus::MissingFuel:
+      snprintf(tripResetNotice, sizeof(tripResetNotice), "LOGGED FUEL IS MISSING");
+      break;
+    case storage_log::LookupStatus::TooOld:
+      snprintf(tripResetNotice, sizeof(tripResetNotice), "OUTSIDE RECENT 5 MIB OF LOG");
+      break;
+    case storage_log::LookupStatus::NotFound:
+      snprintf(tripResetNotice, sizeof(tripResetNotice), "KM NOT FOUND IN SD LOG");
+      break;
+    case storage_log::LookupStatus::NotReady:
+      snprintf(tripResetNotice, sizeof(tripResetNotice), "SD LOG NOT READY");
+      break;
+    default:
+      snprintf(tripResetNotice, sizeof(tripResetNotice), "SD LOG READ FAILED");
+      break;
+  }
+  pageNeedsRedraw = true;
+}
+
+static void applyHistoricalTripReset(uint32_t now) {
+  if (tripResetStage != TripResetStage::Ready || selectedTrip >= 3) return;
+  ignoreTouchUntilRelease = true;
+  if (!lifespanDistanceFresh(now) || !lifespanFuelFresh(now)) {
+    tripResetStage = TripResetStage::Error;
+    snprintf(tripResetNotice, sizeof(tripResetNotice), "WAIT FOR FRESH ECM TOTALS");
+    pageNeedsRedraw = true;
+    return;
+  }
+  if (tripResetStartRaw > cumulativeAnchors.distanceRaw ||
+      tripResetFuelRaw > cumulativeAnchors.fuelRaw) {
+    tripResetStage = TripResetStage::Error;
+    snprintf(tripResetNotice, sizeof(tripResetNotice), "ECM TOTALS MOVED BACKWARDS");
+    pageNeedsRedraw = true;
+    return;
+  }
+  const double km = double(cumulativeAnchors.distanceRaw - tripResetStartRaw) * 0.005;
+  const double liters = double(cumulativeAnchors.fuelRaw - tripResetFuelRaw) *
+                        0.001 * (double(tripFuelFactorPpm) / 1000000.0);
+  if (!isfinite(km) || !isfinite(liters) || km >= 10000000.0 ||
+      liters >= 10000000.0 || !saveTrip()) {
+    tripResetStage = TripResetStage::Error;
+    snprintf(tripResetNotice, sizeof(tripResetNotice), "TRIP SAVE FAILED / NO CHANGE");
+    pageNeedsRedraw = true;
+    return;
+  }
+  const TripData oldTrip = trip;
+  const TripExtras oldExtras = tripExtras;
+  const CumulativeAnchors oldAnchors = cumulativeAnchors;
+  const bool oldTripDirty = tripDirty;
+  const bool oldExtrasDirty = tripExtrasDirty;
+  const bool oldAnchorsDirty = anchorsDirty;
+  const uint8_t bit = 1U << selectedTrip;
+  if (selectedTrip == 0) {
+    trip.km = km;
+    trip.liters = liters;
+    tripDirty = true;
+  } else {
+    tripExtras.pointToPoint[selectedTrip - 1] = {km, liters};
+    tripExtrasDirty = true;
+  }
+  cumulativeAnchors.skipDistanceMask &= ~bit;
+  cumulativeAnchors.skipFuelMask &= ~bit;
+  // Commit the new trip with START ODO hidden. A power cut before both NVS
+  // records are saved cannot display a new start with old trip totals.
+  cumulativeAnchors.reserved |= bit;
+  anchorsDirty = true;
+  if (!saveTrip()) {
+    trip = oldTrip;
+    tripExtras = oldExtras;
+    cumulativeAnchors = oldAnchors;
+    tripDirty = oldTripDirty;
+    tripExtrasDirty = oldExtrasDirty;
+    anchorsDirty = oldAnchorsDirty;
+    tripResetStage = TripResetStage::Error;
+    snprintf(tripResetNotice, sizeof(tripResetNotice), "TRIP SAVE FAILED / NO CHANGE");
+    pageNeedsRedraw = true;
+    return;
+  }
+  const TripData newTrip = trip;
+  const TripExtras newExtras = tripExtras;
+  const CumulativeAnchors pendingAnchors = cumulativeAnchors;
+  TripStartRecord newStarts = tripStarts;
+  newStarts.raw[selectedTrip] = tripResetStartRaw;
+  newStarts.validMask |= bit;
+  if (!saveTripStarts(newStarts)) {
+    trip = oldTrip;
+    tripExtras = oldExtras;
+    cumulativeAnchors = oldAnchors;
+    tripDirty = true;
+    tripExtrasDirty = true;
+    anchorsDirty = true;
+    const bool restored = saveTrip();
+    if (!restored) {
+      trip = newTrip;
+      tripExtras = newExtras;
+      cumulativeAnchors = pendingAnchors;
+      tripResetChanged = true;
+    }
+    tripResetStage = TripResetStage::Error;
+    snprintf(tripResetNotice, sizeof(tripResetNotice), "%s", restored ?
+             "START SAVE FAILED / NO CHANGE" : "TRIP SAVE INCOMPLETE");
+    pageNeedsRedraw = true;
+    return;
+  }
+  tripStarts = newStarts;
+  cumulativeAnchors.reserved &= ~bit;
+  anchorsDirty = true;
+  if (!saveTrip()) {
+    tripResetChanged = true;
+    tripResetNeedsFinalSave = true;
+    tripResetStage = TripResetStage::Error;
+    snprintf(tripResetNotice, sizeof(tripResetNotice), "START SAVED / FINAL SAVE RETRY");
+    pageNeedsRedraw = true;
+    return;
+  }
+  openPage(Page::TripDetail);
+  resetLatched = true;
+  resetFeedbackMs = now;
+  snprintf(refuelFeedback, sizeof(refuelFeedback), "START ODO SET FROM LOG");
+  Serial.printf("Trip counter %u backdated to %.3f km using logged fuel %.3f L\n",
+                selectedTrip, tripResetStartRaw * 0.005, tripResetFuelRaw * 0.001);
+}
+
+static void pollTripResetChoiceTouch(const TouchPoint &point, bool touched,
+                                     uint32_t now) {
+  if (!touched) {
+    if (resetHoldMs) pageNeedsRedraw = true;
+    resetHoldMs = 0;
+    return;
+  }
+  if (inside(point, 410, 332, 348, 42)) {
+    openPage(Page::TripDetail);
+    return;
+  }
+  if (tripResetStage == TripResetStage::Looking) return;
+  if (tripResetStage == TripResetStage::Ready) {
+    if (inside(point, 410, 275, 348, 56)) openNumberEntry(NumberTarget::StartOdometer);
+    else if (inside(point, 42, 275, 340, 56)) {
+      if (!resetHoldMs) { resetHoldMs = now; pageNeedsRedraw = true; }
+      if (now - resetHoldMs >= 1500) applyHistoricalTripReset(now);
+    } else resetHoldMs = 0;
+    return;
+  }
+  if (tripResetStage == TripResetStage::Choose) {
+    if (inside(point, 42, 262, 340, 58)) startCurrentTripReset(now);
+    else if (inside(point, 410, 262, 348, 58))
+      openNumberEntry(NumberTarget::StartOdometer);
+  } else if (inside(point, 42, 262, 340, 58)) {
+    if (tripResetNeedsFinalSave) {
+      ignoreTouchUntilRelease = true;
+      if (saveTrip()) {
+        tripResetNeedsFinalSave = false;
+        openPage(Page::TripDetail);
+        resetLatched = true;
+        resetFeedbackMs = now;
+        snprintf(refuelFeedback, sizeof(refuelFeedback), "START ODO SET FROM LOG");
+      } else {
+        snprintf(tripResetNotice, sizeof(tripResetNotice), "FINAL SAVE STILL FAILED");
+        pageNeedsRedraw = true;
+      }
+    } else openNumberEntry(NumberTarget::StartOdometer);
+  } else if (!tripResetNeedsFinalSave && inside(point, 410, 262, 348, 58))
+    startCurrentTripReset(now);
 }
 
 static void toggleAutoFuelCorrection() {
@@ -6128,6 +6463,7 @@ static void pollTouch(uint32_t now) {
     else if (currentPage == Page::TripDetail) openPage(Page::TripEconomy);
     else if (currentPage == Page::NumberEntry) openPage(numberReturnPage);
     else if (currentPage == Page::RefuelPrompt) openPage(Page::TripDetail);
+    else if (currentPage == Page::TripResetChoice) openPage(Page::TripDetail);
     else if (currentPage == Page::FuelCorrection ||
              currentPage == Page::TyreSettings ||
              currentPage == Page::ScreenLock) openPage(Page::Settings);
@@ -6242,6 +6578,10 @@ static void pollTouch(uint32_t now) {
   }
   if (currentPage == Page::RefuelPrompt) {
     pollRefuelPromptTouch(point, touched, now);
+    return;
+  }
+  if (currentPage == Page::TripResetChoice) {
+    pollTripResetChoiceTouch(point, touched, now);
     return;
   }
   if (currentPage == Page::Storage) {
@@ -6431,61 +6771,16 @@ static void pollTouch(uint32_t now) {
     if (resetHit) {
       if (!resetHoldMs) resetHoldMs = now;
       if (!resetLatched && now - resetHoldMs >= 1500) {
-        if (selectedTrip == 0 && refuelProgress == RefuelProgress::ResetSave) {
-          finishRefuellingReset(now, refuelResetSuccess);
+        if (selectedTrip == 0 &&
+            (refuelProgress == RefuelProgress::ResetSave || fuelAutoRecoveryPending)) {
+          startCurrentTripReset(now);
           return;
         }
-        if (selectedTrip == 0 && fuelAutoRecoveryPending) {
-          refuelProgress = RefuelProgress::FactorSave;
-          fuelProposal.suggestedPpm = fuel_calibration::snapshot().suggestedPpm;
-          openPage(Page::RefuelPrompt);
-          snprintf(refuelNotice, sizeof(refuelNotice),
-                   "SAVED REFILL FACTOR NEEDS RETRY");
-          return;
-        }
-        if (selectedTrip == 0 && autoFuelCorrectionEnabled) {
-          if (!fuelAutoMarkerReady) {
-            resetLatched = true;
-            resetFeedbackMs = now;
-            snprintf(refuelFeedback, sizeof(refuelFeedback),
-                     "AUTO SAVE UNAVAILABLE");
-            pageNeedsRedraw = true;
-            return;
-          }
-          const bool ready = fuel_calibration::ready();
-          refuelRawReady = ready && freshCalibrationFuel(now);
-          refuelEndRaw = refuelRawReady ? cumulativeAnchors.fuelRaw : 0;
-          if (!refuelRawReady) {
-            refuelProgress = RefuelProgress::None;
-            openPage(Page::RefuelPrompt);
-            snprintf(refuelNotice, sizeof(refuelNotice), "%s", ready ?
-                     "WAIT FOR A FRESH ECM TOTAL OR RESET WITHOUT AUTO" :
-                     fuelCalibrationResultText(fuel_calibration::health()));
-            return;
-          }
-          const fuel_calibration::Snapshot calibration = fuel_calibration::snapshot();
-          if (!calibration.intervalActive) {
-            const fuel_calibration::Result result =
-                fuel_calibration::startAt(refuelEndRaw);
-            if (result == fuel_calibration::Result::Ok) {
-              refuelProgress = RefuelProgress::ResetSave;
-              refuelResetSuccess = "BASELINE SET / TRIP RESET";
-              finishRefuellingReset(now, refuelResetSuccess);
-            }
-            else {
-              resetLatched = true;
-              resetFeedbackMs = now;
-              snprintf(refuelFeedback, sizeof(refuelFeedback), "%s",
-                       fuelCalibrationResultText(result));
-              pageNeedsRedraw = true;
-            }
-          } else {
-            refuelProgress = RefuelProgress::None;
-            openPage(Page::RefuelPrompt);
-          }
-          return;
-        }
-        resetTripCounter(selectedTrip, now);
+        tripResetStage = TripResetStage::Choose;
+        tripResetNotice[0] = '\0';
+        tripResetChanged = false;
+        tripResetNeedsFinalSave = false;
+        openPage(Page::TripResetChoice);
       }
     } else {
       resetHoldMs = 0;
@@ -7233,6 +7528,7 @@ void loop() {
   }
   now = millis();
   pollTouch(now);
+  if (currentPage == Page::TripResetChoice) pollTripResetLookup(now);
   advanceKeyFlash(now);
   serviceStorageClock(now);
   if ((tripDirty || tripExtrasDirty || anchorsDirty) && !ota::installing() &&
@@ -7249,6 +7545,9 @@ void loop() {
       (currentPage == Page::Engine || currentPage == Page::Aftertreatment ||
        currentPage == Page::UdaDetail ||
        currentPage == Page::Diagnostics) ? 200 : 1000;
+  if (currentPage == Page::TripResetChoice &&
+      tripResetStage == TripResetStage::Ready && now - lastDrawMs >= 1000)
+    pageNeedsRedraw = true;
   if (lcd && pixels &&
       (pageNeedsRedraw || keyFlashDirty || now - lastDrawMs >= drawIntervalMs)) {
     lastDrawMs = now;

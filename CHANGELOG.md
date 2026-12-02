@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.46.0 — 2026-12-02
+
+- Ask whether a trip reset starts at the current ECM odometer or a logged earlier reading. The current choice retains the existing refuelling and automatic fuel-correction flow.
+- For an entered start, find the matching odometer and raw ECM total fuel snapshot in the SD binary log, review the recalculated trip distance and corrected fuel, then hold to apply. A missing or invalid log entry leaves the trip unchanged. Historical trip starts do not change the refuelling calibration interval.
+- Search recent log records in the SD writer task, reading at most 5 MiB in small chunks without changing Lifespan CAN polling or kilometre logging.
+
 ## 0.45.0 — 2026-12-02
 
 - Add a read-only local HTTP endpoint that returns at most 512 bytes of the SD odometer log per request. A PC tool assembles and validates the binary file without scanning the log folder or streaming the entire file in one LCD request.

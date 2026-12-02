@@ -18,6 +18,8 @@ namespace {
 
 constexpr uint32_t kQueueDepth = 128;
 constexpr uint32_t kOdometerFlushIntervalMs = 1000;
+constexpr uint32_t kMaxLookupScanBytes = 5U * 1024U * 1024U;
+constexpr uint16_t kLookupChunkBytes = 1024U; // Whole 16-byte records only.
 constexpr char kBinaryPath[] = "/logs/odometer-v1.bin";
 constexpr char kVfsBinaryPath[] = "/sdcard/logs/odometer-v1.bin";
 constexpr char kLegacyNamespace[] = "sdlog";
@@ -48,6 +50,23 @@ std::atomic<bool> isRunning{false};
 std::atomic<bool> stopRequested{false};
 portMUX_TYPE statsLock = portMUX_INITIALIZER_UNLOCKED;
 Stats counters = {};
+portMUX_TYPE lookupLock = portMUX_INITIALIZER_UNLOCKED;
+LookupResult currentLookup = {LookupStatus::Idle, 0, 0};
+uint32_t requestedLookupKm = 0;
+uint32_t lookupGeneration = 0;
+
+struct LookupScan {
+  bool active;
+  uint32_t wholeKm;
+  uint32_t generation;
+  uint32_t cursor; // One byte past the oldest record not yet inspected.
+  uint32_t scannedBytes;
+  uint32_t newerOdometerRaw;
+  uint32_t newerFuelRaw;
+  bool hasNewerOdometer;
+  bool hasNewerFuel;
+};
+LookupScan lookupScan = {};
 
 struct CardGuard {
   bool held;
@@ -55,6 +74,31 @@ struct CardGuard {
       : held(cardMutex && xSemaphoreTake(cardMutex, timeout) == pdTRUE) {}
   ~CardGuard() { if (held) xSemaphoreGive(cardMutex); }
 };
+
+bool pendingLookup(uint32_t &wholeKm, uint32_t &generation) {
+  portENTER_CRITICAL(&lookupLock);
+  const bool pending = currentLookup.status == LookupStatus::Searching;
+  if (pending) {
+    wholeKm = requestedLookupKm;
+    generation = lookupGeneration;
+  }
+  portEXIT_CRITICAL(&lookupLock);
+  return pending;
+}
+
+void finishLookup(uint32_t generation, LookupStatus status,
+                  uint32_t odometerRaw = 0,
+                  uint32_t fuelRaw = 0) {
+  lookupScan.active = false;
+  portENTER_CRITICAL(&lookupLock);
+  if (currentLookup.status == LookupStatus::Searching &&
+      lookupGeneration == generation) {
+    currentLookup.status = status;
+    currentLookup.odometerRaw = odometerRaw;
+    currentLookup.fuelRaw = fuelRaw;
+  }
+  portEXIT_CRITICAL(&lookupLock);
+}
 
 void countWritten(bool odometer = false) {
   portENTER_CRITICAL(&statsLock);
@@ -275,6 +319,124 @@ void writeOdometer(const OdometerEvent &event) {
   }
 }
 
+// Inspect one small block per worker iteration. The SD mutex is released
+// before decoding the records and before the next block, so HTTP reads and
+// other card users can make progress while a historical lookup runs.
+void processLookupStep() {
+  uint32_t wholeKm = 0;
+  uint32_t generation = 0;
+  if (!pendingLookup(wholeKm, generation)) {
+    lookupScan.active = false;
+    return;
+  }
+  if (stopRequested.load()) {
+    finishLookup(generation, LookupStatus::NotReady);
+    return;
+  }
+  if (!lookupScan.active || lookupScan.generation != generation) {
+    CardGuard card(pdMS_TO_TICKS(20));
+    if (!card.held) return;
+    // Include records the writer has completed since its last timed flush.
+    if (odometerFile) odometerFile.flush();
+    File reader = SD.open(kBinaryPath, FILE_READ);
+    if (!reader) {
+      finishLookup(generation, LookupStatus::IoError);
+      return;
+    }
+    const size_t size = reader.size();
+    uint8_t header[kBinaryHeaderBytes] = {};
+    const bool valid = size >= kBinaryHeaderBytes && size <= UINT32_MAX &&
+        (size - kBinaryHeaderBytes) % kBinaryRecordBytes == 0 &&
+        reader.read(header, sizeof(header)) == sizeof(header) &&
+        getLe32(header) == kBinaryMagic &&
+        getLe32(header + 4) == kBinaryVersion &&
+        getLe32(header + 8) == kBinaryRecordBytes &&
+        getLe32(header + 12) == 0;
+    reader.close();
+    if (!valid) {
+      finishLookup(generation, LookupStatus::IoError);
+      return;
+    }
+    lookupScan = {true, wholeKm, generation, static_cast<uint32_t>(size), 0, 0, 0,
+                  false, false};
+  }
+
+  if (lookupScan.cursor <= kBinaryHeaderBytes) {
+    finishLookup(generation, LookupStatus::NotFound);
+    return;
+  }
+  const uint32_t budget = kMaxLookupScanBytes - lookupScan.scannedBytes;
+  if (!budget) {
+    finishLookup(generation, LookupStatus::TooOld);
+    return;
+  }
+  const uint32_t available = lookupScan.cursor - kBinaryHeaderBytes;
+  uint32_t count = available < kLookupChunkBytes ? available : kLookupChunkBytes;
+  if (count > budget) count = budget;
+  const uint32_t offset = lookupScan.cursor - count;
+  static uint8_t records[kLookupChunkBytes];
+  {
+    CardGuard card(pdMS_TO_TICKS(20));
+    if (!card.held) return;
+    File reader = SD.open(kBinaryPath, FILE_READ);
+    if (!reader) {
+      finishLookup(generation, LookupStatus::IoError);
+      return;
+    }
+    const bool valid = reader.seek(offset) &&
+        reader.read(records, count) == static_cast<int>(count);
+    reader.close();
+    if (!valid) {
+      finishLookup(generation, LookupStatus::IoError);
+      return;
+    }
+  }
+  lookupScan.cursor = offset;
+  lookupScan.scannedBytes += count;
+  for (uint32_t pos = count; pos >= kBinaryRecordBytes;
+       pos -= kBinaryRecordBytes) {
+    const uint8_t *record = records + pos - kBinaryRecordBytes;
+    const uint32_t odometerRaw = getLe32(record + 4);
+    const uint32_t fuelRaw = getLe32(record + 8);
+    if (odometerRaw >= 0xFB000000UL ||
+        (fuelRaw != kMissingFuelRaw && fuelRaw >= 0xFB000000UL)) {
+      finishLookup(generation, LookupStatus::IoError);
+      return;
+    }
+    // A decreasing ECM lifetime counter starts a new epoch. A record from
+    // before that reset cannot be used as this trip's starting reference.
+    if ((lookupScan.hasNewerOdometer &&
+         odometerRaw > lookupScan.newerOdometerRaw) ||
+        (fuelRaw != kMissingFuelRaw && lookupScan.hasNewerFuel &&
+         fuelRaw > lookupScan.newerFuelRaw)) {
+      finishLookup(generation, LookupStatus::NotFound);
+      return;
+    }
+    lookupScan.newerOdometerRaw = odometerRaw;
+    lookupScan.hasNewerOdometer = true;
+    if (fuelRaw != kMissingFuelRaw) {
+      lookupScan.newerFuelRaw = fuelRaw;
+      lookupScan.hasNewerFuel = true;
+    }
+    const uint32_t recordKm = odometerRaw / 200U;
+    if (recordKm == lookupScan.wholeKm) {
+      if (fuelRaw == kMissingFuelRaw)
+        finishLookup(generation, LookupStatus::MissingFuel, odometerRaw);
+      else
+        finishLookup(generation, LookupStatus::Found, odometerRaw, fuelRaw);
+      return;
+    }
+    if (recordKm < lookupScan.wholeKm) {
+      finishLookup(generation, LookupStatus::NotFound);
+      return;
+    }
+  }
+  if (lookupScan.cursor <= kBinaryHeaderBytes)
+    finishLookup(generation, LookupStatus::NotFound);
+  else if (lookupScan.scannedBytes >= kMaxLookupScanBytes)
+    finishLookup(generation, LookupStatus::TooOld);
+}
+
 void writerTask(void *) {
   // Startup file creation, validation and the one-time old-log deletion run
   // here, off the CAN/UI loop. A failed card/NVS operation is retried without
@@ -296,8 +458,13 @@ void writerTask(void *) {
   OdometerEvent event;
   if (cleanupComplete) {
     while (!stopRequested.load() || uxQueueMessagesWaiting(sampleQueue) > 0) {
-      if (xQueueReceive(sampleQueue, &event, pdMS_TO_TICKS(100)) == pdTRUE)
+      uint32_t lookupKm = 0;
+      uint32_t lookupId = 0;
+      const TickType_t wait = pendingLookup(lookupKm, lookupId) ?
+          pdMS_TO_TICKS(1) : pdMS_TO_TICKS(100);
+      if (xQueueReceive(sampleQueue, &event, wait) == pdTRUE)
         writeOdometer(event);
+      if (!stopRequested.load()) processLookupStep();
       const uint32_t now = millis();
       if (odometerFile && now - lastFlushMs >= kOdometerFlushIntervalMs) {
         CardGuard card;
@@ -306,10 +473,15 @@ void writerTask(void *) {
           lastFlushMs = now;
         }
       }
+      if (pendingLookup(lookupKm, lookupId)) vTaskDelay(1);
     }
   } else {
     while (xQueueReceive(sampleQueue, &event, 0) == pdTRUE) countDropped(true);
   }
+  uint32_t lookupKm = 0;
+  uint32_t lookupId = 0;
+  if (pendingLookup(lookupKm, lookupId))
+    finishLookup(lookupId, LookupStatus::NotReady);
   {
     CardGuard card;
     if (card.held && odometerFile) {
@@ -337,6 +509,12 @@ bool begin() {
   stopRequested.store(false);
   setFileState(false, 0);
   setStartupComplete(false);
+  lookupScan.active = false;
+  portENTER_CRITICAL(&lookupLock);
+  ++lookupGeneration;
+  currentLookup = {LookupStatus::Idle, 0, 0};
+  requestedLookupKm = 0;
+  portEXIT_CRITICAL(&lookupLock);
   isRunning.store(true);
   if (xTaskCreate(writerTask, "sd_log", 8192, nullptr, 0, &workerHandle) != pdPASS) {
     isRunning.store(false);
@@ -361,6 +539,12 @@ bool stop(uint32_t timeoutMs) {
     return true;
   }
   stopRequested.store(true);
+  portENTER_CRITICAL(&lookupLock);
+  if (currentLookup.status == LookupStatus::Searching) {
+    ++lookupGeneration;
+    currentLookup = {LookupStatus::NotReady, 0, 0};
+  }
+  portEXIT_CRITICAL(&lookupLock);
   setStartupComplete(false);
   if (!workerStopped || xSemaphoreTake(workerStopped, pdMS_TO_TICKS(timeoutMs)) != pdTRUE)
     return false;
@@ -425,6 +609,51 @@ ReadResult readOdometerChunk(uint32_t offset, uint8_t *output) {
   }
   reader.close();
   return result;
+}
+
+bool requestLookup(uint32_t wholeKm) {
+  bool ready = false;
+  portENTER_CRITICAL(&statsLock);
+  ready = counters.fileReady && counters.startupComplete;
+  portEXIT_CRITICAL(&statsLock);
+  if (!isRunning.load() || stopRequested.load() || !ready) {
+    portENTER_CRITICAL(&lookupLock);
+    if (currentLookup.status != LookupStatus::Searching)
+      currentLookup = {LookupStatus::NotReady, 0, 0};
+    portEXIT_CRITICAL(&lookupLock);
+    return false;
+  }
+  portENTER_CRITICAL(&lookupLock);
+  if (currentLookup.status == LookupStatus::Searching) {
+    portEXIT_CRITICAL(&lookupLock);
+    return false;
+  }
+  // stop() sets its flag before taking lookupLock. Recheck here so a request
+  // cannot be accepted after the worker has begun shutting down.
+  if (!isRunning.load() || stopRequested.load()) {
+    currentLookup = {LookupStatus::NotReady, 0, 0};
+    portEXIT_CRITICAL(&lookupLock);
+    return false;
+  }
+  requestedLookupKm = wholeKm;
+  ++lookupGeneration;
+  currentLookup = {LookupStatus::Searching, 0, 0};
+  portEXIT_CRITICAL(&lookupLock);
+  return true;
+}
+
+LookupResult lookupResult() {
+  portENTER_CRITICAL(&lookupLock);
+  const LookupResult result = currentLookup;
+  portEXIT_CRITICAL(&lookupLock);
+  return result;
+}
+
+void cancelLookup() {
+  portENTER_CRITICAL(&lookupLock);
+  ++lookupGeneration;
+  currentLookup = {LookupStatus::Idle, 0, 0};
+  portEXIT_CRITICAL(&lookupLock);
 }
 
 } // namespace storage_log
