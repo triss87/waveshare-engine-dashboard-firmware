@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.43.0 — 2026-12-02
+
+- Replace CSV odometer logging with versioned fixed-size binary files: a 16-byte file header followed by one 16-byte record per observed whole-kilometre crossing. Each record holds the UTC time, raw LIFESPAN odometer, raw LIFESPAN total fuel or a missing-value marker, and uptime.
+- On the first successful SD mount after this update, remove the old `odometer-` and `drive-` CSV and `.part` logs from `/logs` before the binary writer starts. Leave the rest of the SD card alone. Decode the new records in STORAGE → LOGS with the existing touch flick controls.
+
 ## 0.42.0 — 2026-12-02
 
 - Make STORAGE → LOGS open an on-screen SD log browser. Tap a CSV or current `.part` file to inspect its header and rows; flick vertically to scroll through the file.

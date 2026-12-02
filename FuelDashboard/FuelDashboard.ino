@@ -47,7 +47,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.42.0";
+static constexpr char APP_VERSION[] = "0.43.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -61,9 +61,6 @@ static Page currentPage = Page::Home;
 static constexpr uint8_t LOG_LIST_ROWS = 6;
 static constexpr uint8_t LOG_VIEW_ROWS = 7;
 static constexpr uint16_t LOG_MAX_CACHED_FILES = 512;
-static constexpr uint16_t LOG_ODOMETER_CACHE_CAP = 384;
-static constexpr uint16_t LOG_OTHER_CACHE_CAP =
-    LOG_MAX_CACHED_FILES - LOG_ODOMETER_CACHE_CAP;
 static constexpr uint16_t LOG_MAX_SCANNED_ENTRIES = 1024;
 static constexpr int LOG_LIST_Y = 142;
 static constexpr int LOG_LIST_ROW_H = 43;
@@ -83,14 +80,11 @@ static bool logFileBusy = false;
 static bool logFileError = false;
 static bool logFileScanCapped = false;
 static char logViewerName[64] = {};
-static char logViewerHeader[256] = {};
-static char logViewerRows[LOG_VIEW_ROWS][256] = {};
-static bool logViewerClipped[LOG_VIEW_ROWS] = {};
+static char logViewerRows[LOG_VIEW_ROWS][96] = {};
 static uint8_t logViewerRowCount = 0;
-static uint32_t logViewerDataStart = 0;
-static uint32_t logViewerFileEnd = 0;
-static uint32_t logViewerTopOffset = 0;
-static uint32_t logViewerTailOffset = 0;
+static uint32_t logViewerRecordCount = 0;
+static uint32_t logViewerTopRecord = 0;
+static uint32_t logViewerTailRecord = 0;
 static bool logViewerBusy = false;
 static bool logViewerError = false;
 static bool logGestureActive = false;
@@ -1376,12 +1370,12 @@ static void drawLogFilesStatic() {
   fillRect(20, 108, 760, 308, CARD);
   char status[76];
   const storage_log::Stats stats = storage_log::stats();
-  snprintf(status, sizeof(status), "ODOMETER ROWS THIS BOOT %lu / DROPPED %lu",
+  snprintf(status, sizeof(status), "ODOMETER RECORDS THIS BOOT %lu / DROPPED %lu",
            static_cast<unsigned long>(stats.odometerWritten),
            static_cast<unsigned long>(stats.odometerDropped));
   drawText(39, 115, status, 1, MUTED);
   if (stats.odometerWritten == 0)
-    drawText(39, 127, "NO NEW ODOMETER ROW YET / NEXT WHOLE KM CREATES ONE", 1, AMBER);
+    drawText(39, 127, "NO NEW RECORD YET / NEXT WHOLE KM CREATES ONE", 1, AMBER);
   if (!sdMounted || !sdPathsReady)
     drawText(44, 210, "SD CARD UNAVAILABLE", 2, AMBER);
   else if (logFileBusy)
@@ -1389,7 +1383,7 @@ static void drawLogFilesStatic() {
   else if (logFileError)
     drawText(44, 210, "LOG FOLDER UNAVAILABLE", 2, AMBER);
   else if (!logFileRowCount) {
-    drawText(44, 195, "NO ODOMETER LOG YET", 2, WHITE);
+    drawText(44, 195, "NO BINARY ODOMETER LOG YET", 2, WHITE);
     drawText(44, 226, "NEXT WHOLE KM CREATES ONE", 2, MUTED);
   }
   for (uint8_t i = 0; i < logFileRowCount; ++i) {
@@ -1411,7 +1405,7 @@ static void drawLogFilesStatic() {
     drawText(742, y + 8, ">", 2, CYAN);
   }
   if (logFileScanCapped)
-    drawText(40, 405, "LIST LIMIT: 384 ODO / 128 OTHER / 1024 ENTRIES", 1, AMBER);
+    drawText(40, 405, "LIST LIMIT: 512 FILES / 1024 ENTRIES", 1, AMBER);
   drawLogButton(30, 155, "PREV", !logFileBusy && logFileOffset > 0);
   drawLogButton(255, 155, "REFRESH", sdMounted && !logFileBusy);
   drawLogButton(615, 155, "NEXT", !logFileBusy && logFileHasMore);
@@ -1420,49 +1414,26 @@ static void drawLogFilesStatic() {
 static void drawLogViewerStatic() {
   fillRect(20, 108, 760, 308, CARD);
   if (logViewerError) {
-    drawText(42, 203, "LOG FILE UNAVAILABLE", 2, AMBER);
+    drawText(42, 203, "BINARY LOG UNAVAILABLE", 2, AMBER);
     drawText(42, 232, "BACK, THEN REFRESH THE FILE LIST", 1, MUTED);
   } else if (logViewerBusy) {
     drawText(42, 203, "SD BUSY - TAP LATEST", 2, AMBER);
   } else {
-    const bool odometer = strncmp(logViewerName, "odometer-", 9) == 0;
-    if (odometer && strlen(logViewerHeader) <= 60)
-      drawText(38, 116, logViewerHeader, 2, CYAN);
-    else {
-      char first[121] = {};
-      snprintf(first, sizeof(first), "%s", logViewerHeader);
-      drawText(38, 114, first, 1, CYAN);
-      if (strlen(logViewerHeader) > 120) {
-        char second[121] = {};
-        snprintf(second, sizeof(second), "%s", logViewerHeader + 120);
-        drawText(38, 126, second, 1, CYAN);
-      }
-    }
+    drawText(38, 114, logViewerName, 1, MUTED);
+    drawText(38, 134, "UTC,ODOMETER KM,ECM TOTAL FUEL L,UPTIME MS", 1, CYAN);
     fillRect(32, 151, 736, 2, MUTED);
     if (!logViewerRowCount)
-      drawText(42, 221, "NO COMPLETE DATA LINES YET", 2, MUTED);
+      drawText(42, 221, "NO COMPLETE RECORDS YET", 2, MUTED);
     for (uint8_t i = 0; i < logViewerRowCount; ++i) {
       const int y = LOG_VIEW_Y + i * LOG_VIEW_ROW_H;
       fillRect(32, y, 736, 29, i & 1 ? BG : CARD);
-      if (odometer && strlen(logViewerRows[i]) <= 60) {
-        drawText(40, y + 7, logViewerRows[i], 2, WHITE);
-      } else {
-        char first[121] = {};
-        snprintf(first, sizeof(first), "%s", logViewerRows[i]);
-        drawText(40, y + 4, first, 1, WHITE);
-        if (strlen(logViewerRows[i]) > 120) {
-          char second[121] = {};
-          snprintf(second, sizeof(second), "%s", logViewerRows[i] + 120);
-          drawText(40, y + 16, second, 1, WHITE);
-        }
-        if (logViewerClipped[i] || strlen(logViewerRows[i]) > 240)
-          drawText(730, y + 17, ">", 1, AMBER);
-      }
+      drawText(40, y + 7, logViewerRows[i],
+               strlen(logViewerRows[i]) <= 60 ? 2 : 1, WHITE);
     }
   }
-  drawLogButton(30, 155, "OLDER", logViewerTopOffset > logViewerDataStart);
+  drawLogButton(30, 155, "OLDER", logViewerTopRecord > 0);
   drawLogButton(255, 155, "LATEST", sdMounted);
-  drawLogButton(615, 155, "NEWER", logViewerTopOffset < logViewerTailOffset);
+  drawLogButton(615, 155, "NEWER", logViewerTopRecord < logViewerTailRecord);
 }
 
 static void fillLogFileRowsFromCache() {
@@ -1477,8 +1448,8 @@ static void fillLogFileRowsFromCache() {
   pageNeedsRedraw = true;
 }
 
-// Directory enumeration runs off the CAN/UI loop. The active .part file is
-// pinned first; the remaining entries retain FAT directory order.
+// Directory enumeration runs off the CAN/UI loop. The active binary .part file
+// is pinned first; the remaining entries retain FAT directory order.
 static void logFileScanTask(void *) {
   bool locked = false;
   for (uint8_t attempt = 0; attempt < 100 && !locked; ++attempt) {
@@ -1502,10 +1473,9 @@ static void logFileScanTask(void *) {
     vTaskDelete(nullptr);
     return;
   }
-  uint16_t odometerCount = 0;
-  uint16_t otherCount = 0;
+  uint16_t fileCount = 0;
   if (active.length()) {
-    LogFileRow &row = logFileCache[odometerCount++];
+    LogFileRow &row = logFileCache[fileCount++];
     snprintf(row.name, sizeof(row.name), "%s", active.c_str());
     row.bytes = 0;
     row.active = true;
@@ -1523,28 +1493,21 @@ static void logFileScanTask(void *) {
     entry.close();
     const int slash = name.lastIndexOf('/');
     if (slash >= 0) name = name.substring(slash + 1);
-    if (!regular || (!name.endsWith(".csv") && !name.endsWith(".part")) ||
+    if (!regular || !name.startsWith("odometer-v1-") ||
+        (!name.endsWith(".bin") && !name.endsWith(".part")) ||
         name == active) continue;
-    const bool odometer = name.startsWith("odometer-");
-    uint16_t &groupCount = odometer ? odometerCount : otherCount;
-    const uint16_t capacity = odometer ? LOG_ODOMETER_CACHE_CAP :
-                                          LOG_OTHER_CACHE_CAP;
-    if (groupCount >= capacity) {
+    if (fileCount >= LOG_MAX_CACHED_FILES) {
       categoryCapped = true;
       continue;
     }
-    LogFileRow &row = logFileCache[odometer ? groupCount :
-                                  LOG_ODOMETER_CACHE_CAP + groupCount];
-    ++groupCount;
+    LogFileRow &row = logFileCache[fileCount++];
     snprintf(row.name, sizeof(row.name), "%s", name.c_str());
     row.bytes = bytes;
     row.active = false;
   }
   folder.close();
   storage_log::unlockCard();
-  memmove(&logFileCache[odometerCount], &logFileCache[LOG_ODOMETER_CACHE_CAP],
-          otherCount * sizeof(LogFileRow));
-  logFileCacheCount = odometerCount + otherCount;
+  logFileCacheCount = fileCount;
   logFileCacheCapped = categoryCapped || !reachedEnd;
   logScanState.store(LogScanState::Ready, std::memory_order_release);
   vTaskDelete(nullptr);
@@ -1588,67 +1551,19 @@ static void serviceLogFileScan() {
   }
 }
 
-static bool readLogCsvLine(File &file, char *out, size_t capacity,
-                           bool &clipped) {
-  size_t length = 0;
-  uint16_t consumed = 0;
-  clipped = false;
-  while (file.available() > 0 && consumed < 512) {
-    const int value = file.read();
-    if (value < 0) break;
-    ++consumed;
-    if (value == '\n') {
-      out[length] = '\0';
-      return true;
-    }
-    if (value == '\r') continue;
-    if (length + 1 < capacity) out[length++] = static_cast<char>(value);
-    else clipped = true;
-  }
-  out[length] = '\0';
-  return false; // Ignore incomplete rows in the active .part file.
+static uint32_t logLe32(const uint8_t *bytes) {
+  return uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8) |
+         (uint32_t(bytes[2]) << 16) | (uint32_t(bytes[3]) << 24);
 }
 
-static uint32_t previousLogLineStart(File &file, uint32_t from,
-                                     uint32_t floor, uint8_t lines) {
-  if (from <= floor) return floor;
-  uint32_t cursor = from;
-  uint8_t found = 0;
-  uint32_t scanned = 0;
-  uint8_t bytes[256];
-  while (cursor > floor && scanned < 8192) {
-    const uint32_t start = cursor - floor > sizeof(bytes) ?
-                           cursor - sizeof(bytes) : floor;
-    if (!file.seek(start)) break;
-    const int read = file.read(bytes, cursor - start);
-    if (read <= 0) break;
-    for (int i = read - 1; i >= 0; --i) {
-      const uint32_t position = start + static_cast<uint32_t>(i);
-      if (bytes[i] != '\n' || position == from - 1) continue;
-      if (++found == lines) return position + 1;
-    }
-    scanned += static_cast<uint32_t>(read);
-    cursor = start;
-  }
-  return floor;
-}
-
-static uint32_t lastCompleteLogEnd(File &file, uint32_t floor) {
-  uint32_t cursor = static_cast<uint32_t>(file.size());
-  uint32_t scanned = 0;
-  uint8_t bytes[256];
-  while (cursor > floor && scanned < 1024) {
-    const uint32_t start = cursor - floor > sizeof(bytes) ?
-                           cursor - sizeof(bytes) : floor;
-    if (!file.seek(start)) break;
-    const int read = file.read(bytes, cursor - start);
-    if (read <= 0) break;
-    for (int i = read - 1; i >= 0; --i)
-      if (bytes[i] == '\n') return start + static_cast<uint32_t>(i) + 1;
-    scanned += static_cast<uint32_t>(read);
-    cursor = start;
-  }
-  return floor;
+static bool readLogBinaryHeader(File &file) {
+  uint8_t header[storage_log::kBinaryHeaderBytes];
+  if (!file.seek(0) || file.read(header, sizeof(header)) != sizeof(header))
+    return false;
+  return logLe32(header) == storage_log::kBinaryMagic &&
+         logLe32(header + 4) == storage_log::kBinaryVersion &&
+         logLe32(header + 8) == storage_log::kBinaryRecordBytes &&
+         logLe32(header + 12) == 0;
 }
 
 static bool openLogViewerFile(File &file) {
@@ -1657,7 +1572,7 @@ static bool openLogViewerFile(File &file) {
   if (file) return true;
   String renamed = logViewerName;
   if (!renamed.endsWith(".part")) return false;
-  renamed.replace(".part", ".csv");
+  renamed.replace(".part", ".bin");
   const String renamedPath = String("/logs/") + renamed;
   file = SD.open(renamedPath.c_str(), FILE_READ);
   if (!file) return false;
@@ -1665,19 +1580,42 @@ static bool openLogViewerFile(File &file) {
   return true;
 }
 
-static void cacheLogViewerRows(File &file) {
+static bool cacheLogViewerRows(File &file) {
   logViewerRowCount = 0;
   memset(logViewerRows, 0, sizeof(logViewerRows));
-  memset(logViewerClipped, 0, sizeof(logViewerClipped));
-  if (!file.seek(logViewerTopOffset)) return;
-  while (logViewerRowCount < LOG_VIEW_ROWS &&
-         file.position() < logViewerFileEnd) {
-    bool clipped = false;
-    char *row = logViewerRows[logViewerRowCount];
-    if (!readLogCsvLine(file, row, sizeof(logViewerRows[0]), clipped)) break;
-    logViewerClipped[logViewerRowCount] = clipped;
+  uint32_t index = logViewerTopRecord;
+  while (logViewerRowCount < LOG_VIEW_ROWS && index < logViewerRecordCount) {
+    const uint32_t position = storage_log::kBinaryHeaderBytes +
+                              index * storage_log::kBinaryRecordBytes;
+    uint8_t record[storage_log::kBinaryRecordBytes];
+    if (!file.seek(position) || file.read(record, sizeof(record)) != sizeof(record))
+      return false;
+    const uint32_t utcSeconds = logLe32(record);
+    const uint32_t odometerRaw = logLe32(record + 4);
+    const uint32_t fuelRaw = logLe32(record + 8);
+    const uint32_t uptimeMs = logLe32(record + 12);
+    char timestamp[24] = "--";
+    if (utcSeconds) {
+      const time_t utc = static_cast<time_t>(utcSeconds);
+      struct tm utcParts;
+      if (gmtime_r(&utc, &utcParts))
+        strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &utcParts);
+    }
+    const uint64_t odometerMilliKm = uint64_t(odometerRaw) * 5U;
+    char fuel[24] = "--";
+    if (fuelRaw != storage_log::kMissingFuelRaw)
+      snprintf(fuel, sizeof(fuel), "%lu.%03lu",
+               static_cast<unsigned long>(fuelRaw / 1000U),
+               static_cast<unsigned long>(fuelRaw % 1000U));
+    snprintf(logViewerRows[logViewerRowCount], sizeof(logViewerRows[0]),
+             "%s,%lu.%03lu,%s,%lu", timestamp,
+             static_cast<unsigned long>(odometerMilliKm / 1000U),
+             static_cast<unsigned long>(odometerMilliKm % 1000U), fuel,
+             static_cast<unsigned long>(uptimeMs));
     ++logViewerRowCount;
+    ++index;
   }
+  return true;
 }
 
 static bool refreshLogViewerLatest() {
@@ -1699,21 +1637,21 @@ static bool refreshLogViewerLatest() {
     pageNeedsRedraw = true;
     return false;
   }
-  bool clipped = false;
-  const bool headerReady = readLogCsvLine(file, logViewerHeader,
-                                          sizeof(logViewerHeader), clipped);
-  logViewerDataStart = static_cast<uint32_t>(file.position());
-  logViewerFileEnd = headerReady ? lastCompleteLogEnd(file, logViewerDataStart) : 0;
-  logViewerTailOffset = previousLogLineStart(file, logViewerFileEnd,
-                                             logViewerDataStart, LOG_VIEW_ROWS);
-  logViewerTopOffset = logViewerTailOffset;
-  if (headerReady) cacheLogViewerRows(file);
+  const bool headerReady = readLogBinaryHeader(file);
+  const uint32_t fileBytes = static_cast<uint32_t>(file.size());
+  logViewerRecordCount = headerReady && fileBytes >= storage_log::kBinaryHeaderBytes ?
+      (fileBytes - storage_log::kBinaryHeaderBytes) /
+          storage_log::kBinaryRecordBytes : 0;
+  logViewerTailRecord = logViewerRecordCount > LOG_VIEW_ROWS ?
+      logViewerRecordCount - LOG_VIEW_ROWS : 0;
+  logViewerTopRecord = logViewerTailRecord;
+  const bool rowsReady = headerReady && cacheLogViewerRows(file);
   file.close();
   storage_log::unlockCard();
-  logViewerError = !headerReady;
+  logViewerError = !rowsReady;
   logViewerBusy = false;
   pageNeedsRedraw = true;
-  return headerReady;
+  return rowsReady;
 }
 
 static bool scrollLogViewer(int rows) {
@@ -1730,25 +1668,24 @@ static bool scrollLogViewer(int rows) {
     pageNeedsRedraw = true;
     return false;
   }
-  uint32_t next = logViewerTopOffset;
-  if (rows < 0) {
-    next = previousLogLineStart(file, next, logViewerDataStart,
-                                static_cast<uint8_t>(min(-rows, 14)));
-  } else if (file.seek(next)) {
-    for (int i = 0; i < min(rows, 14) && next < logViewerTailOffset; ++i) {
-      char discarded[2];
-      bool clipped = false;
-      if (!readLogCsvLine(file, discarded, sizeof(discarded), clipped)) break;
-      next = min(static_cast<uint32_t>(file.position()), logViewerTailOffset);
-    }
-  }
-  logViewerTopOffset = next;
-  cacheLogViewerRows(file);
+  const bool headerReady = readLogBinaryHeader(file);
+  const uint32_t fileBytes = static_cast<uint32_t>(file.size());
+  logViewerRecordCount = headerReady && fileBytes >= storage_log::kBinaryHeaderBytes ?
+      (fileBytes - storage_log::kBinaryHeaderBytes) /
+          storage_log::kBinaryRecordBytes : 0;
+  logViewerTailRecord = logViewerRecordCount > LOG_VIEW_ROWS ?
+      logViewerRecordCount - LOG_VIEW_ROWS : 0;
+  int64_t next = static_cast<int64_t>(logViewerTopRecord) + rows;
+  if (next < 0) next = 0;
+  if (next > logViewerTailRecord) next = logViewerTailRecord;
+  logViewerTopRecord = static_cast<uint32_t>(next);
+  const bool rowsReady = headerReady && cacheLogViewerRows(file);
   file.close();
   storage_log::unlockCard();
+  logViewerError = !rowsReady;
   logViewerBusy = false;
   pageNeedsRedraw = true;
-  return true;
+  return rowsReady;
 }
 
 static void drawTripStatic() {
@@ -3859,6 +3796,7 @@ static void sendStorageDiagnostics() {
            "\"logger_running\":%s,\"log_written\":%lu,"
            "\"log_dropped\":%lu,\"log_write_failures\":%lu,"
            "\"odometer_rows\":%lu,\"odometer_dropped\":%lu,"
+           "\"legacy_logs_removed\":%lu,\"legacy_removal_failures\":%lu,"
            "\"clock_valid\":%s}",
            APP_VERSION, sdSelectOk ? "true" : "false",
            sdMounted ? "true" : "false", sdPathsReady ? "true" : "false",
@@ -3871,6 +3809,8 @@ static void sendStorageDiagnostics() {
            static_cast<unsigned long>(logStats.writeFailures),
            static_cast<unsigned long>(logStats.odometerWritten),
            static_cast<unsigned long>(logStats.odometerDropped),
+           static_cast<unsigned long>(logStats.removedLegacyFiles),
+           static_cast<unsigned long>(logStats.legacyRemovalFailures),
            time(nullptr) >= 1700000000LL ? "true" : "false");
   diagnosticServer.sendHeader("Cache-Control", "no-store");
   diagnosticServer.send(200, "application/json", body);

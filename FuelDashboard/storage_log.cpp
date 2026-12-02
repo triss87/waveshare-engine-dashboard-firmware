@@ -1,6 +1,7 @@
 #include "storage_log.h"
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <SD.h>
 #include <esp_random.h>
 #include <freertos/FreeRTOS.h>
@@ -11,7 +12,6 @@
 #include <atomic>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
 namespace storage_log {
 namespace {
@@ -20,8 +20,16 @@ constexpr uint32_t kQueueDepth = 128;
 constexpr uint32_t kSegmentDurationMs = 15U * 60U * 1000U;
 constexpr size_t kSegmentMaxBytes = 8U * 1024U * 1024U;
 constexpr uint32_t kOdometerFlushIntervalMs = 1000;
-constexpr char kOdometerCsvHeader[] =
-    "timestamp_utc,odometer_km,ecm_total_fuel_l,uptime_ms\n";
+constexpr char kBinaryPrefix[] = "odometer-v1-";
+constexpr char kLegacyNamespace[] = "sdlog";
+constexpr char kLegacyMarker[] = "format";
+
+void putLe32(uint8_t *out, uint32_t value) {
+  out[0] = static_cast<uint8_t>(value);
+  out[1] = static_cast<uint8_t>(value >> 8);
+  out[2] = static_cast<uint8_t>(value >> 16);
+  out[3] = static_cast<uint8_t>(value >> 24);
+}
 
 QueueHandle_t sampleQueue = nullptr;
 SemaphoreHandle_t workerStopped = nullptr;
@@ -58,6 +66,18 @@ void countFailure() {
   portEXIT_CRITICAL(&statsLock);
 }
 
+void countLegacyRemoved() {
+  portENTER_CRITICAL(&statsLock);
+  ++counters.removedLegacyFiles;
+  portEXIT_CRITICAL(&statsLock);
+}
+
+void countLegacyFailure() {
+  portENTER_CRITICAL(&statsLock);
+  ++counters.legacyRemovalFailures;
+  portEXIT_CRITICAL(&statsLock);
+}
+
 void setActiveFile(const char *path, bool odometer = false) {
   portENTER_CRITICAL(&statsLock);
   char *target = odometer ? counters.activeOdometerFile : counters.activeFile;
@@ -65,6 +85,83 @@ void setActiveFile(const char *path, bool odometer = false) {
                                       sizeof(counters.activeFile);
   snprintf(target, capacity, "%s", path);
   portEXIT_CRITICAL(&statsLock);
+}
+
+bool isLegacyLog(const String &name) {
+  if (name.startsWith(kBinaryPrefix)) return false;
+  if (!name.startsWith("odometer-") && !name.startsWith("drive-"))
+    return false;
+  return name.endsWith(".csv") || name.endsWith(".part");
+}
+
+// Run once, before the new writer can create an ODO1 .part file. Collect a
+// bounded batch, close every directory/file handle, then remove the batch.
+// Re-scan until none remain so FAT directory compaction cannot skip entries.
+bool removeLegacyLogs() {
+  CardGuard card;
+  if (!card.held) { countLegacyFailure(); return false; }
+  constexpr size_t kBatchSize = 16;
+  char paths[kBatchSize][64];
+  while (true) {
+    size_t count = 0;
+    File folder = SD.open("/logs");
+    if (!folder || !folder.isDirectory()) {
+      if (folder) folder.close();
+      countLegacyFailure();
+      return false;
+    }
+    File entry = folder.openNextFile();
+    while (entry) {
+      String name = entry.name();
+      const bool regular = !entry.isDirectory();
+      entry.close();
+      const int slash = name.lastIndexOf('/');
+      if (slash >= 0) name = name.substring(slash + 1);
+      if (regular && isLegacyLog(name)) {
+        const int length = snprintf(paths[count], sizeof(paths[count]),
+                                    "/logs/%s", name.c_str());
+        if (length < 0 || static_cast<size_t>(length) >= sizeof(paths[count])) {
+          folder.close();
+          countLegacyFailure();
+          return false;
+        }
+        if (++count == kBatchSize) break;
+      }
+      entry = folder.openNextFile();
+    }
+    folder.close();
+    if (SD.cardType() == CARD_NONE) { countLegacyFailure(); return false; }
+    if (!count) return true;
+    for (size_t i = 0; i < count; ++i) {
+      if (!SD.remove(paths[i])) { countLegacyFailure(); return false; }
+      countLegacyRemoved();
+    }
+    vTaskDelay(1); // Large legacy folders must not starve the idle watchdog.
+  }
+}
+
+bool clearLegacyLogsOnce() {
+  Preferences preferences;
+  if (!preferences.begin(kLegacyNamespace, false)) {
+    countLegacyFailure();
+    return false;
+  }
+  if (preferences.getUInt(kLegacyMarker, 0) == kBinaryVersion) {
+    preferences.end();
+    return true;
+  }
+  if (!removeLegacyLogs()) {
+    preferences.end();
+    return false;
+  }
+  // Verify persistence before the writer starts. A failed marker write must
+  // never allow a new .part file that the next boot could mistake for legacy.
+  const bool marked =
+      preferences.putUInt(kLegacyMarker, kBinaryVersion) == sizeof(uint32_t) &&
+      preferences.getUInt(kLegacyMarker, 0) == kBinaryVersion;
+  preferences.end();
+  if (!marked) countLegacyFailure();
+  return marked;
 }
 
 void recoverInterruptedSegments() {
@@ -76,8 +173,7 @@ void recoverInterruptedSegments() {
     countFailure();
     return;
   }
-  // An interrupted final row can be ignored by the cloud importer. A .part
-  // file from an earlier boot is otherwise complete enough to upload.
+  // A short final record after power loss is ignored by the viewer/importer.
   File entry = folder.openNextFile();
   while (entry) {
     String name = entry.name();
@@ -85,10 +181,9 @@ void recoverInterruptedSegments() {
     entry.close();
     const int slash = name.lastIndexOf('/');
     if (slash >= 0) name = name.substring(slash + 1);
-    if (regular && (name.startsWith("drive-") ||
-                    name.startsWith("odometer-")) && name.endsWith(".part")) {
+    if (regular && name.startsWith(kBinaryPrefix) && name.endsWith(".part")) {
       const String from = String("/logs/") + name;
-      const String to = from.substring(0, from.length() - 5) + ".csv";
+      const String to = from.substring(0, from.length() - 5) + ".bin";
       if (!SD.exists(to.c_str()) && SD.rename(from.c_str(), to.c_str())) {
         portENTER_CRITICAL(&statsLock);
         ++counters.recoveredSegments;
@@ -106,7 +201,6 @@ struct Segment {
   File file;
   char partPath[64] = {};
   const char *prefix = nullptr;
-  const char *header = nullptr;
   bool odometer = false;
   uint32_t bootId = 0;
   uint32_t index = 0;
@@ -120,7 +214,7 @@ bool closeSegment(Segment &segment) {
   segment.file.flush();
   segment.file.close();
   String finalPath(segment.partPath);
-  finalPath.replace(".part", ".csv");
+  finalPath.replace(".part", ".bin");
   const bool renamed = SD.rename(segment.partPath, finalPath.c_str());
   if (!renamed) countFailure();
   segment.partPath[0] = '\0';
@@ -130,28 +224,48 @@ bool closeSegment(Segment &segment) {
 }
 
 bool openSegment(Segment &segment) {
-  snprintf(segment.partPath, sizeof(segment.partPath),
-           "/logs/%s-%08lX-%04lu.part", segment.prefix,
-           static_cast<unsigned long>(segment.bootId),
-           static_cast<unsigned long>(segment.index++));
+  bool freshPath = false;
+  for (uint8_t attempt = 0; attempt < 16; ++attempt) {
+    snprintf(segment.partPath, sizeof(segment.partPath),
+             "/logs/%s-%08lX-%04lu.part", segment.prefix,
+             static_cast<unsigned long>(segment.bootId),
+             static_cast<unsigned long>(segment.index++));
+    String finalPath(segment.partPath);
+    finalPath.replace(".part", ".bin");
+    if (!SD.exists(segment.partPath) && !SD.exists(finalPath.c_str())) {
+      freshPath = true;
+      break;
+    }
+  }
+  if (!freshPath) {
+    countFailure();
+    segment.partPath[0] = '\0';
+    return false;
+  }
   segment.file = SD.open(segment.partPath, FILE_APPEND);
   if (!segment.file) {
     countFailure();
     segment.partPath[0] = '\0';
     return false;
   }
-  segment.bytes = segment.file.size();
-  if (segment.bytes == 0) {
-    const size_t headerBytes = strlen(segment.header);
-    if (segment.file.write(reinterpret_cast<const uint8_t *>(segment.header),
-                           headerBytes) != headerBytes) {
-      countFailure();
-      segment.file.close();
-      segment.partPath[0] = '\0';
-      return false;
-    }
-    segment.bytes = headerBytes;
+  if (segment.file.size() != 0) {
+    countFailure();
+    segment.file.close();
+    segment.partPath[0] = '\0';
+    return false;
   }
+  uint8_t header[kBinaryHeaderBytes] = {};
+  putLe32(header, kBinaryMagic);
+  putLe32(header + 4, kBinaryVersion);
+  putLe32(header + 8, kBinaryRecordBytes);
+  if (segment.file.write(header, sizeof(header)) != sizeof(header)) {
+    countFailure();
+    segment.file.close();
+    SD.remove(segment.partPath);
+    segment.partPath[0] = '\0';
+    return false;
+  }
+  segment.bytes = sizeof(header);
   segment.openedMs = millis();
   segment.lastFlushMs = segment.openedMs;
   setActiveFile(segment.partPath, segment.odometer);
@@ -171,23 +285,12 @@ void writeOdometer(Segment &segment, const OdometerEvent &event) {
     countDropped(true);
     return;
   }
-  char timestamp[24] = {};
-  if (event.utcSeconds >= 1700000000UL) {
-    const time_t utc = static_cast<time_t>(event.utcSeconds);
-    struct tm tmUtc;
-    if (gmtime_r(&utc, &tmUtc))
-      strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &tmUtc);
-  }
-  char fuel[24] = {};
-  if (event.fuelValid)
-    snprintf(fuel, sizeof(fuel), "%.3f", event.fuelRaw * 0.001);
-  char row[128];
-  const int length = snprintf(row, sizeof(row), "%s,%.3f,%s,%lu\n",
-                              timestamp, event.odometerRaw * 0.005, fuel,
-                              static_cast<unsigned long>(event.uptimeMs));
-  if (length <= 0 || static_cast<size_t>(length) >= sizeof(row) ||
-      segment.file.write(reinterpret_cast<const uint8_t *>(row),
-                         static_cast<size_t>(length)) != static_cast<size_t>(length)) {
+  uint8_t record[kBinaryRecordBytes];
+  putLe32(record, event.utcSeconds);
+  putLe32(record + 4, event.odometerRaw);
+  putLe32(record + 8, event.fuelValid ? event.fuelRaw : kMissingFuelRaw);
+  putLe32(record + 12, event.uptimeMs);
+  if (segment.file.write(record, sizeof(record)) != sizeof(record)) {
     countFailure();
     countDropped(true);
     segment.file.close();
@@ -195,7 +298,7 @@ void writeOdometer(Segment &segment, const OdometerEvent &event) {
     setActiveFile("", true);
     return;
   }
-  segment.bytes += static_cast<size_t>(length);
+  segment.bytes += sizeof(record);
   countWritten(true);
   if (now - segment.lastFlushMs >= kOdometerFlushIntervalMs) {
     segment.file.flush();
@@ -208,8 +311,7 @@ void writerTask(void *) {
   const uint32_t bootId = esp_random();
   Segment odometerSegment;
   odometerSegment.bootId = bootId;
-  odometerSegment.prefix = "odometer";
-  odometerSegment.header = kOdometerCsvHeader;
+  odometerSegment.prefix = "odometer-v1";
   odometerSegment.odometer = true;
   OdometerEvent event;
   while (true) {
@@ -251,6 +353,7 @@ bool begin() {
     if (!card.held || SD.cardType() == CARD_NONE || !SD.exists("/logs"))
       return false;
   }
+  if (!clearLegacyLogsOnce()) return false;
   if (!sampleQueue) sampleQueue = xQueueCreate(kQueueDepth, sizeof(OdometerEvent));
   if (!workerStopped) workerStopped = xSemaphoreCreateBinary();
   if (!sampleQueue || !workerStopped) return false;
