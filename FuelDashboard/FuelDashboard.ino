@@ -48,7 +48,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.46.0";
+static constexpr char APP_VERSION[] = "0.47.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -135,6 +135,10 @@ static constexpr uint32_t ENGINE_SLOW_REQUEST_MS = 1000;
 static constexpr uint32_t STALE_MS = 1600;
 static constexpr uint8_t MAX_ENGINE_WINDOWS = 6;
 static constexpr uint8_t ENGINE_PICKER_PAGE_SIZE = 12;
+static constexpr int ENGINE_PICKER_NAV_Y = 340;
+static constexpr int ENGINE_PICKER_NAV_H = 120;
+static constexpr int ENGINE_PICKER_NAV_W = 235;
+static constexpr int ENGINE_PICKER_NEXT_X = 545;
 static constexpr uint8_t MAX_DIAG_NODES = 12;
 static constexpr uint8_t MAX_DIAG_DTC = 32;
 static constexpr uint8_t MAX_DIAG_TP = 4;
@@ -552,7 +556,8 @@ static char wifiPassword[64] = {};
 static char wifiInputError[48] = {};
 static uint32_t lastDrawMs = 0;
 static uint32_t lastTripCardsDrawMs = 0;
-static uint32_t lastFooterDrawMs = 0;
+static uint32_t lastDefAccumDrawMs = 0;
+static int8_t lastCanDotState = -1;
 static uint32_t lastSerialMs = 0;
 static float fuelLph = 0;
 static float speedKmH = 0;
@@ -582,6 +587,7 @@ static const uint16_t WHITE = rgb565(242, 247, 253);
 static const uint16_t MUTED = rgb565(158, 176, 199);
 static const uint16_t CYAN = rgb565(51, 209, 223);
 static const uint16_t GREEN = rgb565(99, 221, 153);
+static const uint16_t RED = rgb565(237, 77, 75);
 static const uint16_t AMBER = rgb565(255, 188, 72);
 static const uint16_t TYRE_MATING_EDGE = rgb565(85, 110, 127);
 static const uint16_t TYRE_MATING_METAL = rgb565(158, 178, 191);
@@ -614,6 +620,14 @@ static void fillRoundRect(int x, int y, int w, int h, int radius, uint16_t color
       ++inset;
     fillRect(x + inset, y + row, w - 2 * inset, 1, color);
     fillRect(x + inset, y + h - row - 1, w - 2 * inset, 1, color);
+  }
+}
+
+static void fillCircle(int cx, int cy, int radius, uint16_t color) {
+  for (int dy = -radius; dy <= radius; ++dy) {
+    int dx = radius;
+    while (dx * dx + dy * dy > radius * radius) --dx;
+    fillRect(cx - dx, cy + dy, 2 * dx + 1, 1, color);
   }
 }
 
@@ -970,9 +984,32 @@ static bool tyreToolbarPage() {
          currentPage == Page::TyreDetail;
 }
 
+static bool canTrafficFresh(uint32_t now) {
+  return canReady && canState == TWAI_STATE_RUNNING && canLastRxMs &&
+         now - canLastRxMs <= 3000;
+}
+
+static bool canDotVisible() {
+  return !(tyreToolbarPage() && tyrePickMode != TyrePickMode::None);
+}
+
+static void drawCanDot(uint32_t now) {
+  if (!canDotVisible()) {
+    lastCanDotState = -1;
+    return;
+  }
+  const int x = min(469, 36 + static_cast<int>(strlen(pageTitle(currentPage))) * 18);
+  fillRect(x - 10, 20, 21, 21, BG);
+  fillCircle(x, 30, 9, MUTED);
+  const bool receiving = canTrafficFresh(now);
+  fillCircle(x, 30, 7, receiving ? GREEN : RED);
+  lastCanDotState = receiving ? 1 : 0;
+}
+
 static void drawHeader() {
   const bool selectingTyres = tyreToolbarPage() && tyrePickMode != TyrePickMode::None;
   if (!selectingTyres) drawText(24, 19, pageTitle(currentPage), 3, WHITE);
+  drawCanDot(millis());
   const char *subtitle = currentPage == Page::Home ?
                          (homePage == 0 ? "SELECT AN AREA / PAGE 1 OF 2" :
                           "MORE AREAS / PAGE 2 OF 2") :
@@ -1063,7 +1100,9 @@ static constexpr int HOME_TILE_Y[2] = {102, 235};
 static constexpr int HOME_TILE_W = 370;
 static constexpr int HOME_TILE_H = 120;
 static constexpr int HOME_NAV_Y = 360;
-static constexpr int HOME_NAV_H = 34;
+static constexpr int HOME_NAV_H = 100;
+static constexpr int HOME_NAV_W = 235;
+static constexpr int HOME_NEXT_X = 545;
 static constexpr int STORAGE_RECHECK_X = 560;
 static constexpr int STORAGE_RECHECK_Y = 339;
 static constexpr int STORAGE_RECHECK_W = 200;
@@ -1090,11 +1129,19 @@ static void drawHomeStatic() {
     drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1], "STORAGE", "SD / FILES / LOGS", AMBER);
     drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1], "SETTINGS", "FUEL / TYRE OPTIONS", WHITE);
   }
-  fillRect(20, HOME_NAV_Y, 160, HOME_NAV_H, homePage == 0 ? CARD : CYAN);
-  fillRect(620, HOME_NAV_Y, 160, HOME_NAV_H, homePage == 1 ? CARD : CYAN);
-  drawText(36, HOME_NAV_Y + 8, "< PREV", 2, homePage == 0 ? MUTED : BG);
-  drawText(655, HOME_NAV_Y + 8, "NEXT >", 2, homePage == 1 ? MUTED : BG);
-  drawText(340, HOME_NAV_Y + 8, homePage == 0 ? "PAGE 1 / 2" : "PAGE 2 / 2", 2, WHITE);
+  fillRoundRect(20, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H, 9,
+                homePage == 0 ? CARD : CYAN);
+  fillRoundRect(23, HOME_NAV_Y + 3, HOME_NAV_W - 6, HOME_NAV_H - 6, 7, BG);
+  fillRoundRect(HOME_NEXT_X, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H, 9,
+                homePage == 1 ? CARD : CYAN);
+  fillRoundRect(HOME_NEXT_X + 3, HOME_NAV_Y + 3,
+                HOME_NAV_W - 6, HOME_NAV_H - 6, 7, BG);
+  drawText(83, HOME_NAV_Y + 39, "< PREV", 3,
+           homePage == 0 ? MUTED : CYAN);
+  drawText(609, HOME_NAV_Y + 39, "NEXT >", 3,
+           homePage == 1 ? MUTED : CYAN);
+  drawText(340, HOME_NAV_Y + 43,
+           homePage == 0 ? "PAGE 1 / 2" : "PAGE 2 / 2", 2, WHITE);
 }
 
 static void formatTripFuelFactor(uint32_t ppm, char *out, size_t size) {
@@ -1680,6 +1727,16 @@ static void drawAftertreatmentStatic() {
   drawText(428, 309, "MODE ONLY / NOT MEASURED FLOW", 1, MUTED);
   drawText(428, 359, "TAP FOR ALL STATUS", 1, MUTED);
   drawText(20, 379, "UDA RATE IS AN ESTIMATE, NOT MEASURED FLOW", 1, MUTED);
+  fillRoundRect(20, 399, 760, 74, 7, CARD);
+  drawText(38, 409, "DEF ESTIMATED USED", 2, GREEN);
+  drawText(488, 410, "FROM UDA RATE / RESET ABOVE", 1, MUTED);
+}
+
+static void drawDefAccumulatedLive() {
+  char buf[40];
+  fillRect(38, 434, 430, 32, CARD);
+  snprintf(buf, sizeof(buf), "%.3f L", trip.defEstimatedLiters);
+  drawText(38, 435, buf, 4, WHITE);
 }
 
 static void drawUdaDetailStatic() {
@@ -1741,17 +1798,26 @@ static void drawEnginePickerStatic() {
     drawText(x + 16, y + 6, PARAMS[param].label, 2, WHITE);
     drawText(x + 16, y + 30, PARAMS[param].unit, 2, MUTED);
   }
-  fillRect(20, 336, 160, 42, enginePickerPage ? CYAN : CARD);
-  drawText(48, 345, "< PREV", 2, enginePickerPage ? BG : MUTED);
-  fillRect(620, 336, 160, 42,
-           enginePickerPage + 1 < ENGINE_PICKER_PAGE_COUNT ? CYAN : CARD);
-  drawText(643, 345, "NEXT >", 2,
-           enginePickerPage + 1 < ENGINE_PICKER_PAGE_COUNT ? BG : MUTED);
+  const bool hasPrev = enginePickerPage > 0;
+  const bool hasNext = enginePickerPage + 1 < ENGINE_PICKER_PAGE_COUNT;
+  fillRoundRect(20, ENGINE_PICKER_NAV_Y, ENGINE_PICKER_NAV_W,
+                ENGINE_PICKER_NAV_H, 9, hasPrev ? CYAN : CARD);
+  fillRoundRect(23, ENGINE_PICKER_NAV_Y + 3, ENGINE_PICKER_NAV_W - 6,
+                ENGINE_PICKER_NAV_H - 6, 7, BG);
+  drawText(83, ENGINE_PICKER_NAV_Y + 49, "< PREV", 3,
+           hasPrev ? CYAN : MUTED);
+  fillRoundRect(ENGINE_PICKER_NEXT_X, ENGINE_PICKER_NAV_Y, ENGINE_PICKER_NAV_W,
+                ENGINE_PICKER_NAV_H, 9, hasNext ? CYAN : CARD);
+  fillRoundRect(ENGINE_PICKER_NEXT_X + 3, ENGINE_PICKER_NAV_Y + 3,
+                ENGINE_PICKER_NAV_W - 6, ENGINE_PICKER_NAV_H - 6, 7, BG);
+  drawText(609, ENGINE_PICKER_NAV_Y + 49, "NEXT >", 3,
+           hasNext ? CYAN : MUTED);
   char pageLabel[20];
   snprintf(pageLabel, sizeof(pageLabel), "PAGE %u / %u",
            static_cast<unsigned>(enginePickerPage + 1),
            static_cast<unsigned>(ENGINE_PICKER_PAGE_COUNT));
-  drawText(327, 345, pageLabel, 2, WHITE);
+  drawText((W - static_cast<int>(strlen(pageLabel)) * 12) / 2,
+           ENGINE_PICKER_NAV_Y + 53, pageLabel, 2, WHITE);
 }
 
 static uint8_t diagViewIndex(DiagView view) { return static_cast<uint8_t>(view); }
@@ -2841,12 +2907,6 @@ static void drawPageStatic() {
   else if (currentPage == Page::TyreConfirm) drawTyreConfirmStatic();
   if (currentPage == Page::TyreManagement || currentPage == Page::TyreUnit ||
       currentPage == Page::TyreDetail) drawTyreActionBar();
-  if (currentPage != Page::TyreManagement && currentPage != Page::TyreUnit &&
-      currentPage != Page::TyreDetail && currentPage != Page::TyreConfirm &&
-      currentPage != Page::TyreSettings && currentPage != Page::ScreenLock &&
-      currentPage != Page::LogFiles)
-    fillRect(20, currentPage == Page::Home ? 396 : 388,
-             760, 2, rgb565(50, 66, 87));
 }
 
 static void drawTripLive(uint32_t now) {
@@ -3056,34 +3116,6 @@ static void drawEngineLive(uint32_t now) {
   }
 }
 
-static void drawFooter(uint32_t now) {
-  fillRect(20, 399, 760, 74, BG);
-  if (currentPage == Page::TyreManagement || currentPage == Page::TyreUnit ||
-      currentPage == Page::TyreDetail || currentPage == Page::TyreConfirm ||
-      currentPage == Page::TyreSettings || currentPage == Page::NumberEntry ||
-      currentPage == Page::RefuelPrompt) return;
-  char buf[32];
-  bool fuelFresh = lastFuelCounterValidMs &&
-                   (now - lastFuelCounterValidMs <= CUMULATIVE_FRESH_MS);
-  bool distanceFresh = lastDistanceValidMs &&
-                       (now - lastDistanceValidMs <= CUMULATIVE_FRESH_MS);
-  if (sourceConflict) drawText(24, 403, "SOURCE F8 IN USE - PASSIVE ONLY", 2, AMBER);
-  else if (!canReady) drawText(24, 403, "DATA LINK FAILED", 2, AMBER);
-  else if (canState == TWAI_STATE_BUS_OFF || canState == TWAI_STATE_RECOVERING)
-    drawText(24, 403, "DATA LINK RECOVERING", 2, AMBER);
-  else if (canState == TWAI_STATE_STOPPED) drawText(24, 403, "DATA LINK RESTARTING", 2, AMBER);
-  else if (!ecmSeen || now - lastEcmMs > 3000) drawText(24, 403, "WAITING FOR ENGINE DATA", 2, AMBER);
-  else if (!distanceFresh) drawText(24, 403, "WAITING FOR ODOMETER DATA", 2, AMBER);
-  else if (!fuelFresh) drawText(24, 403, "WAITING FOR TOTAL FUEL DATA", 2, AMBER);
-  else drawText(24, 403, "LIVE DATA", 2, GREEN);
-  snprintf(buf, sizeof(buf), "TRIP %.2f KM", trip.km);
-  drawText(24, 442, buf, 2, MUTED);
-  snprintf(buf, sizeof(buf), "FUEL %.2f L", trip.liters);
-  drawText(270, 442, buf, 2, MUTED);
-  snprintf(buf, sizeof(buf), "DEF %.3f L", trip.defEstimatedLiters);
-  drawText(520, 442, buf, 2, MUTED);
-}
-
 static bool flushRows(int y, int height) {
   if (!lcd || !pixels || !scaledRows || y < 0 || height < 1 || y + height > H)
     return false;
@@ -3226,6 +3258,15 @@ static void drawLive() {
   if (fullRedraw) {
     drawPageStatic();
   }
+  const bool canDotDue = canDotVisible() &&
+                         lastCanDotState != (canTrafficFresh(now) ? 1 : 0);
+  if (canDotDue) drawCanDot(now);
+  const bool defAccumDue = currentPage == Page::Aftertreatment &&
+                           (fullRedraw || now - lastDefAccumDrawMs >= 1000);
+  if (defAccumDue) {
+    drawDefAccumulatedLive();
+    lastDefAccumDrawMs = now;
+  }
   if (currentPage == Page::TripEconomy) {
     if (tripCardsDue) {
       drawTripLive(now);
@@ -3241,21 +3282,6 @@ static void drawLive() {
   else if (currentPage == Page::WifiScan) drawWifiScanLive();
   else if (currentPage == Page::WifiKeyboard) drawWifiKeyboardLive();
   bool diagPainted = currentPage == Page::Diagnostics && drawDiagLive(now, fullRedraw);
-  const bool tyrePage = currentPage == Page::TyreManagement ||
-                        currentPage == Page::TyreUnit ||
-                        currentPage == Page::TyreDetail ||
-                        currentPage == Page::TyreConfirm ||
-                        currentPage == Page::TyreSettings ||
-                        currentPage == Page::ScreenLock ||
-                        currentPage == Page::NumberEntry ||
-                        currentPage == Page::RefuelPrompt ||
-                        currentPage == Page::LogFiles;
-  bool footerDue = !tyrePage &&
-                   (fullRedraw || now - lastFooterDrawMs >= 1000);
-  if (footerDue) {
-    drawFooter(now);
-    lastFooterDrawMs = now;
-  }
   if (fullRedraw) {
     if (flushRows(0, H)) {
       pageNeedsRedraw = false;
@@ -3282,6 +3308,7 @@ static void drawLive() {
   } else if (currentPage == Page::Aftertreatment) {
     flushRows(155, 78);    // Top-row readings and freshness.
     flushRows(279, 92);    // Bottom-row reading, UDA status and DEF reset.
+    if (defAccumDue) flushRows(399, 74);
   } else if (currentPage == Page::UdaDetail) {
     flushRows(112, 21);    // UDA mode.
     flushRows(182, 204);   // Status fields, DM1 and raw bytes.
@@ -3305,7 +3332,7 @@ static void drawLive() {
              currentPage == Page::WifiKeyboard) {
     flushRows(110, 265);
   }
-  if (footerDue) flushRows(399, 74);
+  if (canDotDue) flushRows(20, 21);
 }
 
 static void sendCanDiagnostics() {
@@ -6506,12 +6533,13 @@ static void pollTouch(uint32_t now) {
   }
   if (currentPage == Page::Home) {
     if (!touched) return;
-    if (inside(point, 20, HOME_NAV_Y, 160, HOME_NAV_H) && homePage == 1) {
+    if (inside(point, 20, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H) && homePage == 1) {
       homePage = 0;
       pageNeedsRedraw = true;
       ignoreTouchUntilRelease = true;
       Serial.println("Home page 1 of 2");
-    } else if (inside(point, 620, HOME_NAV_Y, 160, HOME_NAV_H) && homePage == 0) {
+    } else if (inside(point, HOME_NEXT_X, HOME_NAV_Y, HOME_NAV_W,
+                      HOME_NAV_H) && homePage == 0) {
       homePage = 1;
       pageNeedsRedraw = true;
       ignoreTouchUntilRelease = true;
@@ -6991,13 +7019,15 @@ static void pollTouch(uint32_t now) {
   }
   if (currentPage == Page::EnginePicker) {
     if (!touched) return;
-    if (inside(point, 20, 336, 160, 42) && enginePickerPage) {
+    if (inside(point, 20, ENGINE_PICKER_NAV_Y, ENGINE_PICKER_NAV_W,
+               ENGINE_PICKER_NAV_H) && enginePickerPage) {
       --enginePickerPage;
       pageNeedsRedraw = true;
       ignoreTouchUntilRelease = true;
       return;
     }
-    if (inside(point, 620, 336, 160, 42) &&
+    if (inside(point, ENGINE_PICKER_NEXT_X, ENGINE_PICKER_NAV_Y,
+               ENGINE_PICKER_NAV_W, ENGINE_PICKER_NAV_H) &&
         enginePickerPage + 1 < ENGINE_PICKER_PAGE_COUNT) {
       ++enginePickerPage;
       pageNeedsRedraw = true;

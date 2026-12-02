@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.47.0 — 2026-12-03
+
+- Enlarge PREV and NEXT buttons and touch targets on both Home pages and in the engine parameter picker, using the space freed by the shared footer.
+- Remove the shared LIVE DATA, Trip, Fuel, and DEF footer. Show a green dot beside each visible page title when CAN frames are arriving and a red dot when the CAN controller or traffic is unavailable.
+- Show the existing accumulated DEF estimate in a dedicated Aftertreatment gauge. Keep the existing hold-to-reset control and identify the total as an estimate derived from UDA rate messages.
+
 ## 0.46.0 — 2026-12-02
 
 - Ask whether a trip reset starts at the current ECM odometer or a logged earlier reading. The current choice retains the existing refuelling and automatic fuel-correction flow.
