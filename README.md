@@ -2,9 +2,9 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.43.1**. This build retains the complete 7B v0.40.0 feature set on the original 800×480 LCD and appends one fixed-size binary odometer record per whole kilometre to a single SD file. STORAGE → LOGS shows that file and its status without scanning log entries. SD mounting runs after display startup in a background task, and an interrupted check pauses automatic mounting on the next boot. It skips the whole-card free-space scan and reports reset diagnostics over Wi-Fi. It retains the original board's display configuration, CAN selector, 8 MB partition layout, and separate Wi-Fi update feed. See `releases/v0.43.1/TEST_RECORD.md` for build and on-device verification.
+Current firmware version: **v0.44.0**. This build retains the original 800×480 LCD's v0.43.1 SD odometer log and adds a saved START ODO beneath FUEL on each resettable Trip & Economy card. The value is captured from the accepted ECM odometer when that counter begins accumulating after reset. Existing trips have no saved starting reading and show `--` until reset. Lifespan continues to show the live ECM total. See `releases/v0.44.0/TEST_RECORD.md` for build and on-device verification.
 
-The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.43.1 release record take precedence for the present interface.
+The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.44.0 release record take precedence for the present interface.
 
 ## SD odometer log
 

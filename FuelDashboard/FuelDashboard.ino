@@ -48,7 +48,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.43.1";
+static constexpr char APP_VERSION[] = "0.44.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -353,6 +353,17 @@ static bool tripExtrasDirty = false;
 // Saved separately so older firmware can still read TripExtras and cumtrip.
 struct TripNames { uint32_t version; char name[3][25]; };
 static TripNames tripNames = {1};
+// A separate key preserves the legacy trip/cumtrip byte layouts. Older trips
+// have no trustworthy start odometer until their next reset.
+struct TripStartRecord {
+  uint32_t version;
+  uint32_t raw[3]; // Refuelling Trip, Point to Point 1, Point to Point 2.
+  uint8_t validMask;
+  uint8_t reserved[3];
+};
+static TripStartRecord tripStarts = {1};
+static constexpr uint8_t TRIP_START_MASK = 0x07;
+static bool tripStartOdometer(uint8_t index, double &km);
 // One NVS value contains every trip total and its matching ECM raw anchors.
 // Saving the totals and anchors together prevents a reboot from counting the
 // same cumulative increment a second time. The two legacy keys are mirrored
@@ -363,7 +374,7 @@ struct CumulativeAnchors {
   uint8_t validMask; // Bit 0: FEC1; bit 1: FD09.
   uint8_t skipDistanceMask; // One bit per trip, set by an independent reset.
   uint8_t skipFuelMask;
-  uint8_t reserved;
+  uint8_t reserved; // Bits 0..2: trip start is pending the next distance sample.
 };
 struct CumulativeTripSnapshot {
   uint32_t version;
@@ -1367,6 +1378,24 @@ static void tripValues(uint8_t index, double &km, double &liters) {
   const TripCounter &counter = tripExtras.pointToPoint[index - 1];
   km = counter.km;
   liters = counter.liters;
+}
+
+// Expose only starts that still describe the saved trip distance. In addition
+// to normal reset/pending validation, this hides a stale separate NVS record
+// if an older firmware image changed the legacy trip during an OTA rollback.
+static bool tripStartOdometer(uint8_t index, double &km) {
+  if (index >= 3) return false;
+  const uint8_t bit = 1U << index;
+  if (!(cumulativeAnchors.validMask & 1) ||
+      (cumulativeAnchors.reserved & bit) ||
+      !(tripStarts.validMask & bit)) return false;
+  const uint32_t raw = tripStarts.raw[index];
+  if (raw >= 0xFB000000UL || cumulativeAnchors.distanceRaw < raw) return false;
+  const double tripKm = index == 0 ? trip.km : tripExtras.pointToPoint[index - 1].km;
+  const double odometerDelta = double(cumulativeAnchors.distanceRaw - raw) * 0.005;
+  if (!isfinite(tripKm) || fabs(tripKm - odometerDelta) > 0.02) return false;
+  km = double(raw) * 0.005;
+  return true;
 }
 
 static bool lifespanDistanceFresh(uint32_t now) {
@@ -2775,6 +2804,14 @@ static void drawTripLive(uint32_t now) {
       snprintf(buf, sizeof(buf), "%.2f KM/L", km / liters);
     else snprintf(buf, sizeof(buf), "-- KM/L");
     drawText(x + 18, y + 94, buf, 2, MUTED);
+    if (i < 3) {
+      double startKm = 0;
+      drawText(x + 200, y + 93, "START ODO", 1, MUTED);
+      if (tripStartOdometer(i, startKm))
+        snprintf(buf, sizeof(buf), "%.3f KM", startKm);
+      else snprintf(buf, sizeof(buf), "-- KM");
+      drawText(x + 200, y + 105, buf, 2, WHITE);
+    }
   }
 }
 
@@ -4320,6 +4357,41 @@ static uint32_t readLe32(const uint8_t *data) {
          (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
 }
 
+static bool saveTripStarts(const TripStartRecord &record) {
+  return tripPrefsReady &&
+         prefs.putBytes("tripStarts", &record, sizeof(record)) == sizeof(record);
+}
+
+// The composite trip snapshot marks resets as pending. Only a validated ECM
+// distance sample that consumes the skip can establish the true start raw.
+// Write this separate record first; pending still hides it after a power cut.
+static uint8_t capturePendingTripStarts(uint32_t raw) {
+  // Capture only while this counter is consuming its one reset skip. If the
+  // separate NVS write fails, the skip still ends and the trip keeps counting;
+  // pending then leaves START ODO unknown rather than inventing a later start.
+  const uint8_t pending = cumulativeAnchors.reserved &
+                          cumulativeAnchors.skipDistanceMask & TRIP_START_MASK;
+  if (!pending) return 0;
+  TripStartRecord updated = tripStarts;
+  updated.version = 1;
+  for (uint8_t index = 0; index < 3; ++index) {
+    const uint8_t bit = 1U << index;
+    if (!(pending & bit)) continue;
+    updated.raw[index] = raw;
+    updated.validMask |= bit;
+  }
+  if (!saveTripStarts(updated)) {
+    Serial.println("Trip start odometer save failed; capture remains pending");
+    return 0;
+  }
+  tripStarts = updated;
+  cumulativeAnchors.reserved &= ~pending;
+  anchorsDirty = true;
+  return pending;
+}
+
+static bool saveTrip();
+
 static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
   const uint8_t validBit = distance ? 1 : 2;
   const double scale = distance ? 0.005 : 0.001;
@@ -4350,12 +4422,14 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
     // First ever sample is only a baseline. Existing v0.14.0 trip values survive.
     anchor = raw;
     cumulativeAnchors.validMask |= validBit;
+    const uint8_t capturedStarts = distance ? capturePendingTripStarts(raw) : 0;
     skipMask = 0;
     anchorsDirty = true;
     seenThisBoot = true;
     lastChange = now;
     if (!distance) lastFuelCounterAcceptedMs = now;
     if (distance) recordOdometerEvent(now, raw);
+    if (capturedStarts) saveTrip();
     Serial.printf("%s cumulative baseline raw=%lu\n", distance ? "FEC1" : "FD09",
                   static_cast<unsigned long>(raw));
     return;
@@ -4411,7 +4485,18 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
           double(raw - anchor) * scale > (distance ? 100000.0 : 100000.0)) {
         // A sustained decrease or extraordinary forward jump suggests an ECM
         // counter reset/replacement. Keep the trip, but start a new anchor.
+        // The old start positions belong to the previous ECM odometer scale.
+        // Clear their separate record before saving a new distance anchor.
+        // If NVS rejects this write, the read invariant still hides old starts.
+        if (distance && tripStarts.validMask) {
+          TripStartRecord invalidated = tripStarts;
+          invalidated.validMask = 0;
+          if (!saveTripStarts(invalidated))
+            Serial.println("Trip start odometer invalidate failed; display will validate anchor");
+          tripStarts = invalidated;
+        }
         anchor = raw;
+        const uint8_t capturedStarts = distance ? capturePendingTripStarts(raw) : 0;
         skipMask = 0;
         anchorsDirty = true;
         lastChange = now;
@@ -4419,6 +4504,7 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
         if (distance) {
           odometerLogBaselineValid = false;
           recordOdometerEvent(now, raw);
+          if (capturedStarts) saveTrip();
         }
         if (!distance) {
           lastFuelCounterAcceptedMs = now;
@@ -4487,6 +4573,7 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
     if (distance) tripExtras.longTerm.km += tripDelta;
     else tripExtras.longTerm.liters += tripDelta;
   }
+  const uint8_t capturedStarts = distance ? capturePendingTripStarts(raw) : 0;
   skipMask = 0;
   anchor = raw;
   lastChange = now;
@@ -4496,6 +4583,7 @@ static void applyCumulativeSample(bool distance, uint32_t raw, uint32_t now) {
   tripDirty = true;
   tripExtrasDirty = true;
   anchorsDirty = true;
+  if (capturedStarts) saveTrip();
 }
 
 static void receiveCan() {
@@ -4848,6 +4936,15 @@ static bool validTripExtras(const TripExtras &saved) {
             memchr(saved.from[i], '\0', sizeof(saved.from[i])) &&
             memchr(saved.to[i], '\0', sizeof(saved.to[i]));
   return valid;
+}
+
+static bool validTripStarts(const TripStartRecord &saved) {
+  if (saved.version != 1 || (saved.validMask & ~TRIP_START_MASK)) return false;
+  for (uint8_t index = 0; index < 3; ++index) {
+    if ((saved.validMask & (1U << index)) && saved.raw[index] >= 0xFB000000UL)
+      return false;
+  }
+  return true;
 }
 
 static bool validCumulativeSnapshot(const CumulativeTripSnapshot &saved) {
@@ -5522,6 +5619,10 @@ static bool resetTripCounter(uint8_t index, uint32_t now,
   // this counter; the other trip counters continue accumulating normally.
   cumulativeAnchors.skipDistanceMask |= 1 << index;
   cumulativeAnchors.skipFuelMask |= 1 << index;
+  // This flag and the zeroed counter commit together in cumtrip. The old
+  // separate start value stays hidden until a fresh accepted distance sample
+  // gives this reset an exact ECM odometer reference.
+  cumulativeAnchors.reserved |= 1 << index;
   anchorsDirty = true;
   if (!saveTrip()) {
     trip = priorTrip;
@@ -6897,6 +6998,21 @@ void setup() {
       tripDirty = true;
       tripExtrasDirty = true;
       anchorsDirty = true;
+    } else {
+      // The old reserved byte was unused. Preserve all trip totals even if an
+      // older image left unrelated bits there, and normalize only these flags.
+      const uint8_t pending = cumulativeAnchors.reserved & TRIP_START_MASK;
+      if (cumulativeAnchors.reserved != pending) {
+        cumulativeAnchors.reserved = pending;
+        anchorsDirty = true;
+      }
+      if (prefs.getBytesLength("tripStarts") == sizeof(tripStarts)) {
+        TripStartRecord saved = {};
+        if (prefs.getBytes("tripStarts", &saved, sizeof(saved)) == sizeof(saved) &&
+            validTripStarts(saved)) {
+          tripStarts = saved;
+        }
+      }
     }
   }
   if (!tyre_state::begin())

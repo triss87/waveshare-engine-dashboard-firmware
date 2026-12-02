@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.44.0 — 2026-12-02
+
+- Show each resettable trip counter's saved starting ECM odometer beneath FUEL in Trip & Economy. Capture it at the first accepted odometer sample used after that counter resets, preserving the existing trip accumulation and footer layout.
+- Do not invent starting readings for trips created by earlier firmware. They show `--` until independently reset; Lifespan continues to show the ECM's live lifetime odometer.
+
 ## 0.43.1 — 2026-12-02
 
 - Move SD mount and RECHECK into a low-priority task after the display and HTTP startup; a stalled card no longer blocks the dashboard loop. An interrupted SD check pauses automatic mounting on the next boot until RECHECK is tapped.
