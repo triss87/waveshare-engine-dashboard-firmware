@@ -51,7 +51,8 @@ Stats counters = {};
 
 struct CardGuard {
   bool held;
-  CardGuard() : held(cardMutex && xSemaphoreTake(cardMutex, portMAX_DELAY) == pdTRUE) {}
+  explicit CardGuard(TickType_t timeout = portMAX_DELAY)
+      : held(cardMutex && xSemaphoreTake(cardMutex, timeout) == pdTRUE) {}
   ~CardGuard() { if (held) xSemaphoreGive(cardMutex); }
 };
 
@@ -378,6 +379,52 @@ Stats stats() {
   copy.queued = sampleQueue ? uxQueueMessagesWaiting(sampleQueue) : 0;
   copy.running = isRunning.load();
   return copy;
+}
+
+ReadResult readOdometerChunk(uint32_t offset, uint8_t *output) {
+  ReadResult result = {ReadStatus::NotReady, 0, 0};
+  if (!output || !isRunning.load() || stopRequested.load()) return result;
+  {
+    portENTER_CRITICAL(&statsLock);
+    const bool ready = counters.fileReady;
+    portEXIT_CRITICAL(&statsLock);
+    if (!ready) return result;
+  }
+  // A busy writer or mount must not hold the CAN/UI loop waiting for the card.
+  CardGuard card(pdMS_TO_TICKS(20));
+  if (!card.held) {
+    result.status = ReadStatus::Busy;
+    return result;
+  }
+  if (stopRequested.load()) return result;
+  // The writer flushes each second. Read the current on-card snapshot without
+  // forcing an SD write from the HTTP/CAN loop. Callers use the first size as
+  // their download limit while new records may be appended.
+  File reader = SD.open(kBinaryPath, FILE_READ);
+  if (!reader) {
+    result.status = ReadStatus::IoError;
+    return result;
+  }
+  const size_t size = reader.size();
+  if (size < kBinaryHeaderBytes || size > UINT32_MAX) {
+    result.status = ReadStatus::IoError;
+  } else {
+    result.fileBytes = static_cast<uint32_t>(size);
+    if (offset >= result.fileBytes) {
+      result.status = ReadStatus::OutOfRange;
+    } else if (!reader.seek(offset)) {
+      result.status = ReadStatus::IoError;
+    } else {
+      const uint32_t remaining = result.fileBytes - offset;
+      const uint16_t count = static_cast<uint16_t>(remaining < kDownloadChunkBytes ?
+                                                  remaining : kDownloadChunkBytes);
+      const int read = reader.read(output, count);
+      result.bytesRead = read > 0 ? static_cast<uint16_t>(read) : 0;
+      result.status = result.bytesRead == count ? ReadStatus::Ok : ReadStatus::IoError;
+    }
+  }
+  reader.close();
+  return result;
 }
 
 } // namespace storage_log

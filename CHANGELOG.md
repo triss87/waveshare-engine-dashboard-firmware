@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.45.0 — 2026-12-02
+
+- Add a read-only local HTTP endpoint that returns at most 512 bytes of the SD odometer log per request. A PC tool assembles and validates the binary file without scanning the log folder or streaming the entire file in one LCD request.
+- Keep the existing whole-kilometre logger and CAN polling unchanged.
+
 ## 0.44.0 — 2026-12-02
 
 - Show each resettable trip counter's saved starting ECM odometer beneath FUEL in Trip & Economy. Capture it at the first accepted odometer sample used after that counter resets, preserving the existing trip accumulation and footer layout.

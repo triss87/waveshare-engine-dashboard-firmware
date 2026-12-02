@@ -16,6 +16,15 @@ constexpr uint32_t kBinaryVersion = 1U;
 constexpr uint32_t kBinaryHeaderBytes = 16U;
 constexpr uint32_t kBinaryRecordBytes = 16U;
 constexpr uint32_t kMissingFuelRaw = UINT32_MAX;
+// Bound each HTTP read so CAN service is not held up by a whole-file transfer.
+constexpr uint16_t kDownloadChunkBytes = 512U;
+
+enum class ReadStatus : uint8_t { Ok, NotReady, Busy, OutOfRange, IoError };
+struct ReadResult {
+  ReadStatus status;
+  uint32_t fileBytes;
+  uint16_t bytesRead;
+};
 
 // One record for each observed integer-kilometre advance. Values are a snapshot
 // of the same raw ECM counters shown in Lifespan at that instant.
@@ -49,5 +58,8 @@ bool submitOdometer(const OdometerEvent &event);
 // Flushes and closes the active file. Only unmount SD after this succeeds.
 bool stop(uint32_t timeoutMs = 5000);
 Stats stats();
+// Reads at most one fixed-size chunk under the same SD mutex as the writer.
+// The caller sends the returned bytes only after this function releases SD.
+ReadResult readOdometerChunk(uint32_t offset, uint8_t *output);
 
 } // namespace storage_log

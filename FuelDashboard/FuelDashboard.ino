@@ -48,7 +48,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.44.0";
+static constexpr char APP_VERSION[] = "0.45.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -3515,6 +3515,52 @@ static void sendStorageDiagnostics() {
            time(nullptr) >= 1700000000LL ? "true" : "false");
   diagnosticServer.sendHeader("Cache-Control", "no-store");
   diagnosticServer.send(200, "application/json", body);
+}
+
+// Transfer one bounded chunk per request. The SD read finishes and releases
+// the logger mutex before Wi-Fi sends any bytes, so a slow client cannot hold
+// up the odometer writer. The PC downloader uses the first X-Log-Size as its
+// snapshot length while the logger may append later records.
+static void sendOdometerLogChunk() {
+  uint32_t offset = 0;
+  if (diagnosticServer.hasArg("offset")) {
+    const String value = diagnosticServer.arg("offset");
+    bool valid = value.length() > 0 && value.length() <= 10;
+    for (size_t i = 0; valid && i < value.length(); ++i) {
+      const char ch = value[i];
+      if (ch < '0' || ch > '9') { valid = false; break; }
+      const uint32_t digit = static_cast<uint32_t>(ch - '0');
+      if (offset > (UINT32_MAX - digit) / 10U) { valid = false; break; }
+      offset = offset * 10U + digit;
+    }
+    if (!valid) {
+      diagnosticServer.sendHeader("Cache-Control", "no-store");
+      diagnosticServer.send(400, "application/json", "{\"error\":\"invalid offset\"}");
+      return;
+    }
+  }
+  static uint8_t chunk[storage_log::kDownloadChunkBytes];
+  const storage_log::ReadResult read = storage_log::readOdometerChunk(offset, chunk);
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  if (read.status == storage_log::ReadStatus::NotReady ||
+      read.status == storage_log::ReadStatus::Busy) {
+    diagnosticServer.sendHeader("Retry-After", "1");
+    diagnosticServer.send(503, "application/json", "{\"error\":\"log unavailable or busy\"}");
+    return;
+  }
+  if (read.status == storage_log::ReadStatus::IoError) {
+    diagnosticServer.send(500, "application/json", "{\"error\":\"log read failed\"}");
+    return;
+  }
+  diagnosticServer.sendHeader("X-Log-Size", String(read.fileBytes));
+  if (read.status == storage_log::ReadStatus::OutOfRange) {
+    diagnosticServer.send(416, "application/json", "{\"error\":\"offset past end\"}");
+    return;
+  }
+  diagnosticServer.sendHeader("X-Log-Offset", String(offset));
+  diagnosticServer.setContentLength(read.bytesRead);
+  diagnosticServer.send(200, "application/octet-stream", "");
+  diagnosticServer.sendContent(reinterpret_cast<const char *>(chunk), read.bytesRead);
 }
 
 static bool ensureSdDirectory(const char *path) {
@@ -7093,6 +7139,7 @@ void setup() {
   diagnosticServer.on("/diag/raw", HTTP_GET, sendRawCanDiagnostics);
   diagnosticServer.on("/diag/expander", HTTP_GET, sendExpanderDiagnostics);
   diagnosticServer.on("/diag/storage", HTTP_GET, sendStorageDiagnostics);
+  diagnosticServer.on("/diag/log/odometer", HTTP_GET, sendOdometerLogChunk);
   diagnosticServer.on("/diag/select-can", HTTP_POST, reassertCanSelector);
   diagnosticServer.on("/diag/reset-can", HTTP_POST, resetCanController);
   // Bind before any SD work when saved Wi-Fi has started its network stack.

@@ -2,9 +2,9 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.44.0**. This build retains the original 800×480 LCD's v0.43.1 SD odometer log and adds a saved START ODO beneath FUEL on each resettable Trip & Economy card. The value is captured from the accepted ECM odometer when that counter begins accumulating after reset. Existing trips have no saved starting reading and show `--` until reset. Lifespan continues to show the live ECM total. See `releases/v0.44.0/TEST_RECORD.md` for build and on-device verification.
+Current firmware version: **v0.45.0**. This build retains the original 800×480 LCD's SD odometer log and saved START ODO beneath FUEL on each resettable Trip & Economy card. It adds a bounded local Wi-Fi download for the odometer log. Existing trips have no saved starting reading and show `--` until reset. Lifespan continues to show the live ECM total. See `releases/v0.45.0/TEST_RECORD.md` for build and on-device verification.
 
-The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.44.0 release record take precedence for the present interface.
+The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.45.0 release record take precedence for the present interface.
 
 ## SD odometer log
 
@@ -14,6 +14,8 @@ The byte layout for importers is specified in `releases/v0.43.1/BINARY_FORMAT.md
 If the SD card is inserted after an update, tap STORAGE → RECHECK to mount it and start the one-time cleanup and logger.
 
 From STORAGE, tap LOGS to see the single `odometer-v1.bin` file and its cached status. It exists as soon as the SD card mounts, before the first kilometre entry. The LCD does not inspect its contents on this page. Entries remain fixed-size binary records for later import.
+
+To download the log over the LCD's local Wi-Fi, run `python tools/download_odometer.py --host <LCD-IP> --output <output.bin>` on a computer on the same network. The tool reads `GET /diag/log/odometer?offset=N` in 512-byte chunks, validates the ODO1 header, and saves a snapshot of the file. The endpoint does not provide internet access or authentication; use it only on a trusted local network.
 
 Home has two pages of four folders. Page 1 contains **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Page 2 contains **Update**, **Tyre Management**, **Storage**, and **Settings**. Trip & Economy has Refuelling Trip, two Point to Point counters, and Lifespan; Engine has configurable live windows. Aftertreatment has NOx, DEF, and UDA status readings. Diagnostics displays faults, saved scan History, and a deliberate clear menu. The house icon returns to Home; nested pages show a back arrow. The Zzz icon dims the backlight, and the next touch wakes it. CAN monitoring and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
 
