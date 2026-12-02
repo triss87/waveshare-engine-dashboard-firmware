@@ -34,6 +34,10 @@ struct Stats {
 bool begin();
 // Nonblocking; returns false if logging is stopped or its bounded queue is full.
 bool submitOdometer(const OdometerEvent &event);
+// Nonblocking card lock for a bounded on-screen file read. Open, read and
+// close each File while holding it; never retain an open .part file afterward.
+bool tryLockCard();
+void unlockCard();
 // Flushes and closes the active file. Only unmount SD after this succeeds.
 bool stop(uint32_t timeoutMs = 5000);
 Stats stats();

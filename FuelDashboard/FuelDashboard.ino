@@ -16,6 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include "font5x7.h"
 #include "ota_update.h"
 #include "storage_log.h"
@@ -44,17 +47,59 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.41.1";
+static constexpr char APP_VERSION[] = "0.42.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
   TyreManagement, TyreUnit, TyreDetail, TyreConfirm,
-  Update, Storage,
+  Update, Storage, LogFiles, LogViewer,
   Settings, FuelCorrection, RefuelPrompt, TyreSettings, ScreenLock, NumberEntry,
   WifiScan, WifiKeyboard,
   Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm
 };
 static Page currentPage = Page::Home;
+static constexpr uint8_t LOG_LIST_ROWS = 6;
+static constexpr uint8_t LOG_VIEW_ROWS = 7;
+static constexpr uint16_t LOG_MAX_CACHED_FILES = 512;
+static constexpr uint16_t LOG_ODOMETER_CACHE_CAP = 384;
+static constexpr uint16_t LOG_OTHER_CACHE_CAP =
+    LOG_MAX_CACHED_FILES - LOG_ODOMETER_CACHE_CAP;
+static constexpr uint16_t LOG_MAX_SCANNED_ENTRIES = 1024;
+static constexpr int LOG_LIST_Y = 142;
+static constexpr int LOG_LIST_ROW_H = 43;
+static constexpr int LOG_VIEW_Y = 165;
+static constexpr int LOG_VIEW_ROW_H = 31;
+struct LogFileRow { char name[64]; uint32_t bytes; bool active; };
+static LogFileRow logFileRows[LOG_LIST_ROWS] = {};
+static LogFileRow logFileCache[LOG_MAX_CACHED_FILES] = {};
+enum class LogScanState : uint8_t { Idle, Loading, Ready, Failed };
+static std::atomic<LogScanState> logScanState{LogScanState::Idle};
+static uint16_t logFileCacheCount = 0;
+static bool logFileCacheCapped = false;
+static uint8_t logFileRowCount = 0;
+static uint32_t logFileOffset = 0;
+static bool logFileHasMore = false;
+static bool logFileBusy = false;
+static bool logFileError = false;
+static bool logFileScanCapped = false;
+static char logViewerName[64] = {};
+static char logViewerHeader[256] = {};
+static char logViewerRows[LOG_VIEW_ROWS][256] = {};
+static bool logViewerClipped[LOG_VIEW_ROWS] = {};
+static uint8_t logViewerRowCount = 0;
+static uint32_t logViewerDataStart = 0;
+static uint32_t logViewerFileEnd = 0;
+static uint32_t logViewerTopOffset = 0;
+static uint32_t logViewerTailOffset = 0;
+static bool logViewerBusy = false;
+static bool logViewerError = false;
+static bool logGestureActive = false;
+static bool logGestureMoved = false;
+static int logGestureStartY = 0;
+static int logGestureLastY = 0;
+static int logGestureCarryY = 0;
+static uint32_t logGestureStartMs = 0;
+static uint32_t logGestureLastScrollMs = 0;
 static uint8_t homePage = 0; // Two pages of four equal Home slots.
 static uint8_t selectedTyre = 1; // Stable number used by each tyre's own folder.
 static uint8_t selectedTyreUnit = 0; // Prime mover, trailer 1, dolly, trailer 2.
@@ -916,6 +961,8 @@ static const char *pageTitle(Page page) {
     case Page::TyreConfirm: return "CONFIRM TYRE CHANGE";
     case Page::Update: return "WIRELESS UPDATE";
     case Page::Storage: return "STORAGE";
+    case Page::LogFiles: return "LOGS";
+    case Page::LogViewer: return "LOG VIEWER";
     case Page::Settings: return "SETTINGS";
     case Page::FuelCorrection: return "FUEL CORRECTION";
     case Page::RefuelPrompt: return "REFUELLING TRIP RESET";
@@ -969,6 +1016,8 @@ static void drawHeader() {
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
                           currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
                           currentPage == Page::Storage ? "SD CARD SPACE / FILE CATEGORIES" :
+                          currentPage == Page::LogFiles ? "TAP A FILE / FLICK TO SCROLL" :
+                          currentPage == Page::LogViewer ? logViewerName :
                           currentPage == Page::Settings ? "CHOOSE A SETTINGS FOLDER" :
                           currentPage == Page::FuelCorrection ? "ADJUST TRIP FUEL CORRECTION" :
                           currentPage == Page::RefuelPrompt ? "ENTER PUMP LITRES OR SKIP THIS FILL" :
@@ -1005,6 +1054,8 @@ static void drawHeader() {
                 currentPage == Page::WifiScan || currentPage == Page::WifiKeyboard ||
                 currentPage == Page::TyreUnit ||
                 currentPage == Page::TyreDetail ||
+                currentPage == Page::LogFiles ||
+                currentPage == Page::LogViewer ||
                 currentPage == Page::DiagnosticsHistoryDetail ||
                 currentPage == Page::DiagnosticsClear ||
                 currentPage == Page::DiagnosticsConfirm;
@@ -1297,9 +1348,11 @@ static void drawStorageStatic() {
   static const char *const paths[4] = {"/logs", "/images", "/videos", "/sync"};
   for (int i = 0; i < 4; ++i) {
     const int x = 40 + i * 180;
-    fillRect(x, 275, 160, 54, BG);
+    fillRect(x, 275, 160, 54, i == 0 && sdMounted ? CYAN : BG);
+    if (i == 0 && sdMounted) fillRect(x + 2, 277, 156, 50, BG);
     drawText(x + 12, 285, names[i], 2, sdMounted ? CYAN : MUTED);
     drawText(x + 12, 312, paths[i], 1, MUTED);
+    if (i == 0 && sdMounted) drawText(x + 132, 285, ">", 2, CYAN);
   }
   const storage_log::Stats logStats = storage_log::stats();
   snprintf(line, sizeof(line), "SPACE AT LAST CHECK / LOG %s / DROPPED %lu",
@@ -1310,6 +1363,392 @@ static void drawStorageStatic() {
            STORAGE_RECHECK_W, STORAGE_RECHECK_H, CYAN);
   drawText(STORAGE_RECHECK_X + 57, STORAGE_RECHECK_Y + 10,
            "RECHECK", 2, BG);
+}
+
+static void drawLogButton(int x, int w, const char *label, bool enabled) {
+  fillRect(x, 424, w, 40, enabled ? CYAN : MUTED);
+  fillRect(x + 2, 426, w - 4, 36, CARD);
+  drawText(x + (w - static_cast<int>(strlen(label)) * 12) / 2,
+           436, label, 2, enabled ? WHITE : MUTED);
+}
+
+static void drawLogFilesStatic() {
+  fillRect(20, 108, 760, 308, CARD);
+  char status[76];
+  const storage_log::Stats stats = storage_log::stats();
+  snprintf(status, sizeof(status), "ODOMETER ROWS THIS BOOT %lu / DROPPED %lu",
+           static_cast<unsigned long>(stats.odometerWritten),
+           static_cast<unsigned long>(stats.odometerDropped));
+  drawText(39, 115, status, 1, MUTED);
+  if (stats.odometerWritten == 0)
+    drawText(39, 127, "NO NEW ODOMETER ROW YET / NEXT WHOLE KM CREATES ONE", 1, AMBER);
+  if (!sdMounted || !sdPathsReady)
+    drawText(44, 210, "SD CARD UNAVAILABLE", 2, AMBER);
+  else if (logFileBusy)
+    drawText(44, 210, "SCANNING LOG FOLDER...", 2, AMBER);
+  else if (logFileError)
+    drawText(44, 210, "LOG FOLDER UNAVAILABLE", 2, AMBER);
+  else if (!logFileRowCount) {
+    drawText(44, 195, "NO ODOMETER LOG YET", 2, WHITE);
+    drawText(44, 226, "NEXT WHOLE KM CREATES ONE", 2, MUTED);
+  }
+  for (uint8_t i = 0; i < logFileRowCount; ++i) {
+    const int y = LOG_LIST_Y + i * LOG_LIST_ROW_H;
+    fillRect(36, y, 728, 40, BG);
+    char shown[44];
+    snprintf(shown, sizeof(shown), "%s", logFileRows[i].name);
+    if (strlen(shown) > 39) {
+      shown[36] = '.'; shown[37] = '.'; shown[38] = '.'; shown[39] = '\0';
+    }
+    drawText(50, y + 8, shown, 2, WHITE);
+    if (logFileRows[i].active) drawText(520, y + 10, "LIVE", 1, GREEN);
+    else {
+      char size[24];
+      snprintf(size, sizeof(size), "%lu KB",
+               static_cast<unsigned long>((logFileRows[i].bytes + 1023U) / 1024U));
+      drawText(635, y + 10, size, 1, MUTED);
+    }
+    drawText(742, y + 8, ">", 2, CYAN);
+  }
+  if (logFileScanCapped)
+    drawText(40, 405, "LIST LIMIT: 384 ODO / 128 OTHER / 1024 ENTRIES", 1, AMBER);
+  drawLogButton(30, 155, "PREV", !logFileBusy && logFileOffset > 0);
+  drawLogButton(255, 155, "REFRESH", sdMounted && !logFileBusy);
+  drawLogButton(615, 155, "NEXT", !logFileBusy && logFileHasMore);
+}
+
+static void drawLogViewerStatic() {
+  fillRect(20, 108, 760, 308, CARD);
+  if (logViewerError) {
+    drawText(42, 203, "LOG FILE UNAVAILABLE", 2, AMBER);
+    drawText(42, 232, "BACK, THEN REFRESH THE FILE LIST", 1, MUTED);
+  } else if (logViewerBusy) {
+    drawText(42, 203, "SD BUSY - TAP LATEST", 2, AMBER);
+  } else {
+    const bool odometer = strncmp(logViewerName, "odometer-", 9) == 0;
+    if (odometer && strlen(logViewerHeader) <= 60)
+      drawText(38, 116, logViewerHeader, 2, CYAN);
+    else {
+      char first[121] = {};
+      snprintf(first, sizeof(first), "%s", logViewerHeader);
+      drawText(38, 114, first, 1, CYAN);
+      if (strlen(logViewerHeader) > 120) {
+        char second[121] = {};
+        snprintf(second, sizeof(second), "%s", logViewerHeader + 120);
+        drawText(38, 126, second, 1, CYAN);
+      }
+    }
+    fillRect(32, 151, 736, 2, MUTED);
+    if (!logViewerRowCount)
+      drawText(42, 221, "NO COMPLETE DATA LINES YET", 2, MUTED);
+    for (uint8_t i = 0; i < logViewerRowCount; ++i) {
+      const int y = LOG_VIEW_Y + i * LOG_VIEW_ROW_H;
+      fillRect(32, y, 736, 29, i & 1 ? BG : CARD);
+      if (odometer && strlen(logViewerRows[i]) <= 60) {
+        drawText(40, y + 7, logViewerRows[i], 2, WHITE);
+      } else {
+        char first[121] = {};
+        snprintf(first, sizeof(first), "%s", logViewerRows[i]);
+        drawText(40, y + 4, first, 1, WHITE);
+        if (strlen(logViewerRows[i]) > 120) {
+          char second[121] = {};
+          snprintf(second, sizeof(second), "%s", logViewerRows[i] + 120);
+          drawText(40, y + 16, second, 1, WHITE);
+        }
+        if (logViewerClipped[i] || strlen(logViewerRows[i]) > 240)
+          drawText(730, y + 17, ">", 1, AMBER);
+      }
+    }
+  }
+  drawLogButton(30, 155, "OLDER", logViewerTopOffset > logViewerDataStart);
+  drawLogButton(255, 155, "LATEST", sdMounted);
+  drawLogButton(615, 155, "NEWER", logViewerTopOffset < logViewerTailOffset);
+}
+
+static void fillLogFileRowsFromCache() {
+  const uint32_t lastStart = logFileCacheCount > LOG_LIST_ROWS ?
+                             logFileCacheCount - LOG_LIST_ROWS : 0;
+  if (logFileOffset > lastStart) logFileOffset = lastStart;
+  logFileRowCount = 0;
+  for (uint32_t index = logFileOffset;
+       index < logFileCacheCount && logFileRowCount < LOG_LIST_ROWS; ++index)
+    logFileRows[logFileRowCount++] = logFileCache[index];
+  logFileHasMore = logFileOffset + LOG_LIST_ROWS < logFileCacheCount;
+  pageNeedsRedraw = true;
+}
+
+// Directory enumeration runs off the CAN/UI loop. The active .part file is
+// pinned first; the remaining entries retain FAT directory order.
+static void logFileScanTask(void *) {
+  bool locked = false;
+  for (uint8_t attempt = 0; attempt < 100 && !locked; ++attempt) {
+    locked = storage_log::tryLockCard();
+    if (!locked) vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  if (!locked) {
+    logScanState.store(LogScanState::Failed, std::memory_order_release);
+    vTaskDelete(nullptr);
+    return;
+  }
+  const storage_log::Stats stats = storage_log::stats();
+  String active = stats.activeOdometerFile;
+  const int activeSlash = active.lastIndexOf('/');
+  if (activeSlash >= 0) active = active.substring(activeSlash + 1);
+  File folder = SD.open("/logs");
+  if (!folder || !folder.isDirectory()) {
+    if (folder) folder.close();
+    storage_log::unlockCard();
+    logScanState.store(LogScanState::Failed, std::memory_order_release);
+    vTaskDelete(nullptr);
+    return;
+  }
+  uint16_t odometerCount = 0;
+  uint16_t otherCount = 0;
+  if (active.length()) {
+    LogFileRow &row = logFileCache[odometerCount++];
+    snprintf(row.name, sizeof(row.name), "%s", active.c_str());
+    row.bytes = 0;
+    row.active = true;
+  }
+  uint16_t examined = 0;
+  bool reachedEnd = false;
+  bool categoryCapped = false;
+  while (examined < LOG_MAX_SCANNED_ENTRIES) {
+    File entry = folder.openNextFile();
+    if (!entry) { reachedEnd = true; break; }
+    ++examined;
+    const bool regular = !entry.isDirectory();
+    const uint32_t bytes = static_cast<uint32_t>(entry.size());
+    String name = entry.name();
+    entry.close();
+    const int slash = name.lastIndexOf('/');
+    if (slash >= 0) name = name.substring(slash + 1);
+    if (!regular || (!name.endsWith(".csv") && !name.endsWith(".part")) ||
+        name == active) continue;
+    const bool odometer = name.startsWith("odometer-");
+    uint16_t &groupCount = odometer ? odometerCount : otherCount;
+    const uint16_t capacity = odometer ? LOG_ODOMETER_CACHE_CAP :
+                                          LOG_OTHER_CACHE_CAP;
+    if (groupCount >= capacity) {
+      categoryCapped = true;
+      continue;
+    }
+    LogFileRow &row = logFileCache[odometer ? groupCount :
+                                  LOG_ODOMETER_CACHE_CAP + groupCount];
+    ++groupCount;
+    snprintf(row.name, sizeof(row.name), "%s", name.c_str());
+    row.bytes = bytes;
+    row.active = false;
+  }
+  folder.close();
+  storage_log::unlockCard();
+  memmove(&logFileCache[odometerCount], &logFileCache[LOG_ODOMETER_CACHE_CAP],
+          otherCount * sizeof(LogFileRow));
+  logFileCacheCount = odometerCount + otherCount;
+  logFileCacheCapped = categoryCapped || !reachedEnd;
+  logScanState.store(LogScanState::Ready, std::memory_order_release);
+  vTaskDelete(nullptr);
+}
+
+static bool refreshLogFileRows() {
+  if (!sdMounted || !sdPathsReady) {
+    logFileRowCount = 0;
+    logFileBusy = false;
+    logFileError = true;
+    pageNeedsRedraw = true;
+    return false;
+  }
+  if (logScanState.load(std::memory_order_acquire) == LogScanState::Loading)
+    return false;
+  logFileRowCount = 0;
+  logFileHasMore = false;
+  logFileScanCapped = false;
+  logFileBusy = true;
+  logFileError = false;
+  logScanState.store(LogScanState::Loading, std::memory_order_release);
+  if (xTaskCreate(logFileScanTask, "sd_list", 8192, nullptr, 0, nullptr) != pdPASS)
+    logScanState.store(LogScanState::Failed, std::memory_order_release);
+  pageNeedsRedraw = true;
+  return true;
+}
+
+static void serviceLogFileScan() {
+  if (!logFileBusy) return;
+  const LogScanState state = logScanState.load(std::memory_order_acquire);
+  if (state == LogScanState::Ready) {
+    logFileBusy = false;
+    logFileError = false;
+    logFileScanCapped = logFileCacheCapped;
+    fillLogFileRowsFromCache();
+  } else if (state == LogScanState::Failed) {
+    logFileBusy = false;
+    logFileError = true;
+    logFileRowCount = 0;
+    pageNeedsRedraw = true;
+  }
+}
+
+static bool readLogCsvLine(File &file, char *out, size_t capacity,
+                           bool &clipped) {
+  size_t length = 0;
+  uint16_t consumed = 0;
+  clipped = false;
+  while (file.available() > 0 && consumed < 512) {
+    const int value = file.read();
+    if (value < 0) break;
+    ++consumed;
+    if (value == '\n') {
+      out[length] = '\0';
+      return true;
+    }
+    if (value == '\r') continue;
+    if (length + 1 < capacity) out[length++] = static_cast<char>(value);
+    else clipped = true;
+  }
+  out[length] = '\0';
+  return false; // Ignore incomplete rows in the active .part file.
+}
+
+static uint32_t previousLogLineStart(File &file, uint32_t from,
+                                     uint32_t floor, uint8_t lines) {
+  if (from <= floor) return floor;
+  uint32_t cursor = from;
+  uint8_t found = 0;
+  uint32_t scanned = 0;
+  uint8_t bytes[256];
+  while (cursor > floor && scanned < 8192) {
+    const uint32_t start = cursor - floor > sizeof(bytes) ?
+                           cursor - sizeof(bytes) : floor;
+    if (!file.seek(start)) break;
+    const int read = file.read(bytes, cursor - start);
+    if (read <= 0) break;
+    for (int i = read - 1; i >= 0; --i) {
+      const uint32_t position = start + static_cast<uint32_t>(i);
+      if (bytes[i] != '\n' || position == from - 1) continue;
+      if (++found == lines) return position + 1;
+    }
+    scanned += static_cast<uint32_t>(read);
+    cursor = start;
+  }
+  return floor;
+}
+
+static uint32_t lastCompleteLogEnd(File &file, uint32_t floor) {
+  uint32_t cursor = static_cast<uint32_t>(file.size());
+  uint32_t scanned = 0;
+  uint8_t bytes[256];
+  while (cursor > floor && scanned < 1024) {
+    const uint32_t start = cursor - floor > sizeof(bytes) ?
+                           cursor - sizeof(bytes) : floor;
+    if (!file.seek(start)) break;
+    const int read = file.read(bytes, cursor - start);
+    if (read <= 0) break;
+    for (int i = read - 1; i >= 0; --i)
+      if (bytes[i] == '\n') return start + static_cast<uint32_t>(i) + 1;
+    scanned += static_cast<uint32_t>(read);
+    cursor = start;
+  }
+  return floor;
+}
+
+static bool openLogViewerFile(File &file) {
+  const String path = String("/logs/") + logViewerName;
+  file = SD.open(path.c_str(), FILE_READ);
+  if (file) return true;
+  String renamed = logViewerName;
+  if (!renamed.endsWith(".part")) return false;
+  renamed.replace(".part", ".csv");
+  const String renamedPath = String("/logs/") + renamed;
+  file = SD.open(renamedPath.c_str(), FILE_READ);
+  if (!file) return false;
+  snprintf(logViewerName, sizeof(logViewerName), "%s", renamed.c_str());
+  return true;
+}
+
+static void cacheLogViewerRows(File &file) {
+  logViewerRowCount = 0;
+  memset(logViewerRows, 0, sizeof(logViewerRows));
+  memset(logViewerClipped, 0, sizeof(logViewerClipped));
+  if (!file.seek(logViewerTopOffset)) return;
+  while (logViewerRowCount < LOG_VIEW_ROWS &&
+         file.position() < logViewerFileEnd) {
+    bool clipped = false;
+    char *row = logViewerRows[logViewerRowCount];
+    if (!readLogCsvLine(file, row, sizeof(logViewerRows[0]), clipped)) break;
+    logViewerClipped[logViewerRowCount] = clipped;
+    ++logViewerRowCount;
+  }
+}
+
+static bool refreshLogViewerLatest() {
+  if (!sdMounted || !sdPathsReady) {
+    logViewerError = true;
+    pageNeedsRedraw = true;
+    return false;
+  }
+  if (!storage_log::tryLockCard()) {
+    logViewerBusy = true;
+    pageNeedsRedraw = true;
+    return false;
+  }
+  File file;
+  if (!openLogViewerFile(file)) {
+    storage_log::unlockCard();
+    logViewerError = true;
+    logViewerBusy = false;
+    pageNeedsRedraw = true;
+    return false;
+  }
+  bool clipped = false;
+  const bool headerReady = readLogCsvLine(file, logViewerHeader,
+                                          sizeof(logViewerHeader), clipped);
+  logViewerDataStart = static_cast<uint32_t>(file.position());
+  logViewerFileEnd = headerReady ? lastCompleteLogEnd(file, logViewerDataStart) : 0;
+  logViewerTailOffset = previousLogLineStart(file, logViewerFileEnd,
+                                             logViewerDataStart, LOG_VIEW_ROWS);
+  logViewerTopOffset = logViewerTailOffset;
+  if (headerReady) cacheLogViewerRows(file);
+  file.close();
+  storage_log::unlockCard();
+  logViewerError = !headerReady;
+  logViewerBusy = false;
+  pageNeedsRedraw = true;
+  return headerReady;
+}
+
+static bool scrollLogViewer(int rows) {
+  if (!rows || logViewerError) return false;
+  if (!storage_log::tryLockCard()) {
+    logViewerBusy = true;
+    pageNeedsRedraw = true;
+    return false;
+  }
+  File file;
+  if (!openLogViewerFile(file)) {
+    storage_log::unlockCard();
+    logViewerError = true;
+    pageNeedsRedraw = true;
+    return false;
+  }
+  uint32_t next = logViewerTopOffset;
+  if (rows < 0) {
+    next = previousLogLineStart(file, next, logViewerDataStart,
+                                static_cast<uint8_t>(min(-rows, 14)));
+  } else if (file.seek(next)) {
+    for (int i = 0; i < min(rows, 14) && next < logViewerTailOffset; ++i) {
+      char discarded[2];
+      bool clipped = false;
+      if (!readLogCsvLine(file, discarded, sizeof(discarded), clipped)) break;
+      next = min(static_cast<uint32_t>(file.position()), logViewerTailOffset);
+    }
+  }
+  logViewerTopOffset = next;
+  cacheLogViewerRows(file);
+  file.close();
+  storage_log::unlockCard();
+  logViewerBusy = false;
+  pageNeedsRedraw = true;
+  return true;
 }
 
 static void drawTripStatic() {
@@ -2699,6 +3138,8 @@ static void drawPageStatic() {
   else if (currentPage == Page::DiagnosticsConfirm) drawClearConfirmStatic();
   else if (currentPage == Page::Update) { /* Dynamic card below. */ }
   else if (currentPage == Page::Storage) drawStorageStatic();
+  else if (currentPage == Page::LogFiles) drawLogFilesStatic();
+  else if (currentPage == Page::LogViewer) drawLogViewerStatic();
   else if (currentPage == Page::Settings) drawSettingsHubStatic();
   else if (currentPage == Page::FuelCorrection) drawFuelCorrectionStatic();
   else if (currentPage == Page::ScreenLock) drawScreenLockStatic();
@@ -2714,7 +3155,8 @@ static void drawPageStatic() {
       currentPage == Page::TyreDetail) drawTyreActionBar();
   if (currentPage != Page::TyreManagement && currentPage != Page::TyreUnit &&
       currentPage != Page::TyreDetail && currentPage != Page::TyreConfirm &&
-      currentPage != Page::TyreSettings && currentPage != Page::ScreenLock)
+      currentPage != Page::TyreSettings && currentPage != Page::ScreenLock &&
+      currentPage != Page::LogFiles && currentPage != Page::LogViewer)
     fillRect(20, currentPage == Page::Home ? 396 : 388,
              760, 2, rgb565(50, 66, 87));
 }
@@ -3110,7 +3552,9 @@ static void drawLive() {
                         currentPage == Page::TyreSettings ||
                         currentPage == Page::ScreenLock ||
                         currentPage == Page::NumberEntry ||
-                        currentPage == Page::RefuelPrompt;
+                        currentPage == Page::RefuelPrompt ||
+                        currentPage == Page::LogFiles ||
+                        currentPage == Page::LogViewer;
   bool footerDue = !tyrePage &&
                    (fullRedraw || now - lastFooterDrawMs >= 1000);
   if (footerDue) {
@@ -5163,6 +5607,7 @@ static void openPage(Page page) {
   if (previousPage == Page::RefuelPrompt && page != Page::NumberEntry)
     fuelProposalReady = false;
   currentPage = page;
+  logGestureActive = false;
   tyreConfirmHoldMs = 0;
   if (page == Page::FuelCorrection) {
     tripFuelFactorDraftPpm = tripFuelFactorPpm;
@@ -5751,6 +6196,133 @@ static void handleTyreAxleTap(uint8_t axle) {
   ignoreTouchUntilRelease = true;
 }
 
+static bool shiftLogFileRows(int rows) {
+  if (!rows || logFileBusy || logFileError) return false;
+  int64_t target = static_cast<int64_t>(logFileOffset) + rows;
+  if (target < 0) target = 0;
+  const uint32_t lastStart = logFileCacheCount > LOG_LIST_ROWS ?
+                             logFileCacheCount - LOG_LIST_ROWS : 0;
+  if (target > lastStart) target = lastStart;
+  if (static_cast<uint32_t>(target) == logFileOffset) return false;
+  logFileOffset = static_cast<uint32_t>(target);
+  fillLogFileRowsFromCache();
+  return true;
+}
+
+static void pollLogFilesTouch(const TouchPoint &point, bool touched,
+                              uint32_t now) {
+  if (touched && !logGestureActive && inside(point, 30, 424, 155, 40)) {
+    shiftLogFileRows(-LOG_LIST_ROWS);
+    ignoreTouchUntilRelease = true;
+    return;
+  }
+  if (touched && !logGestureActive && inside(point, 255, 424, 155, 40)) {
+    refreshLogFileRows();
+    ignoreTouchUntilRelease = true;
+    return;
+  }
+  if (touched && !logGestureActive && inside(point, 615, 424, 155, 40)) {
+    shiftLogFileRows(LOG_LIST_ROWS);
+    ignoreTouchUntilRelease = true;
+    return;
+  }
+  if (touched) {
+    if (!logGestureActive) {
+      if (!inside(point, 36, LOG_LIST_Y, 728,
+                  LOG_LIST_ROWS * LOG_LIST_ROW_H)) return;
+      logGestureActive = true;
+      logGestureMoved = false;
+      logGestureStartY = point.y;
+      logGestureLastY = point.y;
+      logGestureCarryY = 0;
+      logGestureStartMs = now;
+      logGestureLastScrollMs = now;
+      return;
+    }
+    logGestureCarryY += point.y - logGestureLastY;
+    logGestureLastY = point.y;
+    if (abs(point.y - logGestureStartY) > 12) logGestureMoved = true;
+    if (logGestureMoved && abs(logGestureCarryY) >= LOG_LIST_ROW_H &&
+        now - logGestureLastScrollMs >= 80) {
+      const int dragRows = logGestureCarryY / LOG_LIST_ROW_H;
+      if (shiftLogFileRows(-dragRows))
+        logGestureCarryY -= dragRows * LOG_LIST_ROW_H;
+      logGestureLastScrollMs = now;
+    }
+    return;
+  }
+  if (!logGestureActive) return;
+  const int travel = logGestureLastY - logGestureStartY;
+  const uint32_t duration = now - logGestureStartMs;
+  const bool moved = logGestureMoved;
+  const int tapY = logGestureStartY;
+  logGestureActive = false;
+  if (!moved) {
+    const int row = (tapY - LOG_LIST_Y) / LOG_LIST_ROW_H;
+    if (tapY >= LOG_LIST_Y && row >= 0 && row < logFileRowCount) {
+      snprintf(logViewerName, sizeof(logViewerName), "%s", logFileRows[row].name);
+      refreshLogViewerLatest();
+      openPage(Page::LogViewer);
+    }
+  } else if (duration < 350 && abs(travel) > 45) {
+    const int extra = min(6, max(1, abs(travel) / 35));
+    shiftLogFileRows(travel < 0 ? extra : -extra);
+  }
+}
+
+static void pollLogViewerTouch(const TouchPoint &point, bool touched,
+                               uint32_t now) {
+  if (touched && !logGestureActive && inside(point, 30, 424, 155, 40)) {
+    scrollLogViewer(-LOG_VIEW_ROWS);
+    ignoreTouchUntilRelease = true;
+    return;
+  }
+  if (touched && !logGestureActive && inside(point, 255, 424, 155, 40)) {
+    refreshLogViewerLatest();
+    ignoreTouchUntilRelease = true;
+    return;
+  }
+  if (touched && !logGestureActive && inside(point, 615, 424, 155, 40)) {
+    scrollLogViewer(LOG_VIEW_ROWS);
+    ignoreTouchUntilRelease = true;
+    return;
+  }
+  if (touched) {
+    if (!logGestureActive) {
+      if (!inside(point, 32, LOG_VIEW_Y, 736,
+                  LOG_VIEW_ROWS * LOG_VIEW_ROW_H)) return;
+      logGestureActive = true;
+      logGestureMoved = false;
+      logGestureStartY = point.y;
+      logGestureLastY = point.y;
+      logGestureCarryY = 0;
+      logGestureStartMs = now;
+      logGestureLastScrollMs = now;
+      return;
+    }
+    logGestureCarryY += point.y - logGestureLastY;
+    logGestureLastY = point.y;
+    if (abs(point.y - logGestureStartY) > 12) logGestureMoved = true;
+    if (logGestureMoved && abs(logGestureCarryY) >= LOG_VIEW_ROW_H &&
+        now - logGestureLastScrollMs >= 80) {
+      const int dragRows = logGestureCarryY / LOG_VIEW_ROW_H;
+      if (scrollLogViewer(-dragRows))
+        logGestureCarryY -= dragRows * LOG_VIEW_ROW_H;
+      logGestureLastScrollMs = now;
+    }
+    return;
+  }
+  if (!logGestureActive) return;
+  const int travel = logGestureLastY - logGestureStartY;
+  const uint32_t duration = now - logGestureStartMs;
+  const bool moved = logGestureMoved;
+  logGestureActive = false;
+  if (moved && duration < 350 && abs(travel) > 45) {
+    const int extra = min(10, max(1, abs(travel) / 25));
+    scrollLogViewer(travel < 0 ? extra : -extra);
+  }
+}
+
 static void pollTouch(uint32_t now) {
   if (!touch || now - lastTouchPollMs < 40) return;
   lastTouchPollMs = now;
@@ -5810,7 +6382,10 @@ static void pollTouch(uint32_t now) {
     handleTyreToolbar(0);
     return;
   }
-  bool dimHit = touched && !tyreToolbarPage() && inside(point, 620, 15, 160, 70);
+  const bool logTouchDrag = logGestureActive &&
+      (currentPage == Page::LogFiles || currentPage == Page::LogViewer);
+  bool dimHit = touched && !logTouchDrag && !tyreToolbarPage() &&
+      inside(point, 620, 15, 160, 70);
   if (dimHit && backlight) {
     clearPinInput();
     pinNotice = PinNotice::None;
@@ -5835,7 +6410,7 @@ static void pollTouch(uint32_t now) {
     pollPinTouch(point, touched, now);
     return;
   }
-  if (touched && currentPage != Page::Home &&
+  if (touched && !logTouchDrag && currentPage != Page::Home &&
       !(tyreToolbarPage() && tyrePickMode != TyrePickMode::None) &&
       inside(point, 490, 15, 118, 70)) {
     if (currentPage == Page::Update && ota::installing()) return;
@@ -5846,6 +6421,11 @@ static void pollTouch(uint32_t now) {
       else if (clearJob.phase != ClearPhase::ReadyToSend &&
                clearJob.phase != ClearPhase::WaitingAck) openPage(Page::Diagnostics);
     } else if (currentPage == Page::TripLocationKeyboard) openPage(Page::TripDetail);
+    else if (currentPage == Page::LogViewer) {
+      refreshLogFileRows();
+      openPage(Page::LogFiles);
+    }
+    else if (currentPage == Page::LogFiles) openPage(Page::Storage);
     else if (currentPage == Page::TripDetail) openPage(Page::TripEconomy);
     else if (currentPage == Page::NumberEntry) openPage(numberReturnPage);
     else if (currentPage == Page::RefuelPrompt) openPage(Page::TripDetail);
@@ -5966,8 +6546,20 @@ static void pollTouch(uint32_t now) {
     return;
   }
   if (currentPage == Page::Storage) {
+    if (touched && inside(point, 40, 275, 160, 54)) {
+      logFileOffset = 0;
+      refreshLogFileRows();
+      openPage(Page::LogFiles);
+      return;
+    }
     if (touched && inside(point, STORAGE_RECHECK_X, STORAGE_RECHECK_Y,
                           STORAGE_RECHECK_W, STORAGE_RECHECK_H)) {
+      if (logScanState.load(std::memory_order_acquire) == LogScanState::Loading) {
+        sdRecheckBusy = true;
+        pageNeedsRedraw = true;
+        ignoreTouchUntilRelease = true;
+        return;
+      }
       if (sdMounted && !storage_log::stop(5000)) {
         sdRecheckBusy = true;
         pageNeedsRedraw = true;
@@ -5986,6 +6578,14 @@ static void pollTouch(uint32_t now) {
       pageNeedsRedraw = true;
       ignoreTouchUntilRelease = true;
     }
+    return;
+  }
+  if (currentPage == Page::LogFiles) {
+    pollLogFilesTouch(point, touched, now);
+    return;
+  }
+  if (currentPage == Page::LogViewer) {
+    pollLogViewerTouch(point, touched, now);
     return;
   }
   if (touched && tyreToolbarPage() && tyrePickMode != TyrePickMode::None) {
@@ -6927,6 +7527,7 @@ void loop() {
   }
   now = millis();
   pollTouch(now);
+  serviceLogFileScan();
   advanceKeyFlash(now);
   serviceStorageClock(now);
   if ((tripDirty || tripExtrasDirty || anchorsDirty) && !ota::installing() &&

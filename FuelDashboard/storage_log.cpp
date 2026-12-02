@@ -25,11 +25,18 @@ constexpr char kOdometerCsvHeader[] =
 
 QueueHandle_t sampleQueue = nullptr;
 SemaphoreHandle_t workerStopped = nullptr;
+SemaphoreHandle_t cardMutex = nullptr;
 TaskHandle_t workerHandle = nullptr;
 std::atomic<bool> isRunning{false};
 std::atomic<bool> stopRequested{false};
 portMUX_TYPE statsLock = portMUX_INITIALIZER_UNLOCKED;
 Stats counters = {};
+
+struct CardGuard {
+  bool held;
+  CardGuard() : held(cardMutex && xSemaphoreTake(cardMutex, portMAX_DELAY) == pdTRUE) {}
+  ~CardGuard() { if (held) xSemaphoreGive(cardMutex); }
+};
 
 void countWritten(bool odometer = false) {
   portENTER_CRITICAL(&statsLock);
@@ -61,6 +68,8 @@ void setActiveFile(const char *path, bool odometer = false) {
 }
 
 void recoverInterruptedSegments() {
+  CardGuard card;
+  if (!card.held) { countFailure(); return; }
   File folder = SD.open("/logs");
   if (!folder || !folder.isDirectory()) {
     if (folder) folder.close();
@@ -150,6 +159,8 @@ bool openSegment(Segment &segment) {
 }
 
 void writeOdometer(Segment &segment, const OdometerEvent &event) {
+  CardGuard card;
+  if (!card.held) { countDropped(true); return; }
   const uint32_t now = millis();
   if (segment.file &&
       (segment.bytes >= kSegmentMaxBytes ||
@@ -207,15 +218,23 @@ void writerTask(void *) {
     const uint32_t now = millis();
     if (odometerSegment.file &&
         now - odometerSegment.lastFlushMs >= kOdometerFlushIntervalMs) {
-      odometerSegment.file.flush();
-      odometerSegment.lastFlushMs = now;
+      CardGuard card;
+      if (card.held) {
+        odometerSegment.file.flush();
+        odometerSegment.lastFlushMs = now;
+      }
     }
     if (odometerSegment.file &&
-        now - odometerSegment.openedMs >= kSegmentDurationMs)
-      closeSegment(odometerSegment);
+        now - odometerSegment.openedMs >= kSegmentDurationMs) {
+      CardGuard card;
+      if (card.held) closeSegment(odometerSegment);
+    }
     if (stopRequested.load() && uxQueueMessagesWaiting(sampleQueue) == 0) break;
   }
-  closeSegment(odometerSegment);
+  {
+    CardGuard card;
+    if (card.held) closeSegment(odometerSegment);
+  }
   xSemaphoreGive(workerStopped);
   isRunning.store(false);
   vTaskDelete(nullptr);
@@ -225,7 +244,13 @@ void writerTask(void *) {
 
 bool begin() {
   if (isRunning.load()) return true;
-  if (SD.cardType() == CARD_NONE || !SD.exists("/logs")) return false;
+  if (!cardMutex) cardMutex = xSemaphoreCreateMutex();
+  if (!cardMutex) return false;
+  {
+    CardGuard card;
+    if (!card.held || SD.cardType() == CARD_NONE || !SD.exists("/logs"))
+      return false;
+  }
   if (!sampleQueue) sampleQueue = xQueueCreate(kQueueDepth, sizeof(OdometerEvent));
   if (!workerStopped) workerStopped = xSemaphoreCreateBinary();
   if (!sampleQueue || !workerStopped) return false;
@@ -250,6 +275,15 @@ bool submitOdometer(const OdometerEvent &event) {
     return false;
   }
   return true;
+}
+
+bool tryLockCard() {
+  if (!cardMutex) cardMutex = xSemaphoreCreateMutex();
+  return cardMutex && xSemaphoreTake(cardMutex, 0) == pdTRUE;
+}
+
+void unlockCard() {
+  if (cardMutex) xSemaphoreGive(cardMutex);
 }
 
 bool stop(uint32_t timeoutMs) {

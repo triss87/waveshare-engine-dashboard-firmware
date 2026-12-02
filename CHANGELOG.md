@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.42.0 — 2026-12-02
+
+- Make STORAGE → LOGS open an on-screen SD log browser. Tap a CSV or current `.part` file to inspect its header and rows; flick vertically to scroll through the file.
+- Coordinate bounded browser reads with the background SD writer, and release each file handle before the writer can rotate a log segment. Keep the kilometre logger and CAN polling behavior unchanged.
+
 ## 0.41.1 — 2026-12-02
 
 - On the 800×480 LCD, write one odometer CSV row only when the validated ECM odometer enters the next whole kilometre. Snapshot the full high-resolution odometer and the same uncorrected total fuel currently shown in LIFESPAN. The first valid reading after boot establishes the starting kilometre; no intermediate readings are invented.
