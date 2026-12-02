@@ -1,0 +1,8 @@
+# v0.43.1 verification for the 800×480 LCD
+
+- Reproduced on installed v0.42.0: HTTP timed out twice while the SD card had mounted, followed by LCD reboots. On one reboot HTTP and CAN recovered while SD failed to mount. The exact reset cause was unavailable in v0.42.0.
+- On installed v0.43.0, HTTP initially refused connections while Wi-Fi still answered pings. It later responded with the card mounted but reported four SD write failures. With the card removed, `/diag/storage` responded with `sd_mounted=false`, `logger_running=false`, and uptime over 171 seconds. This points to the SD startup path, but does not by itself distinguish a filesystem stall from a power fault.
+- Source review: removed `SD.totalBytes()` and `SD.usedBytes()` calls. Arduino ESP32 core 3.2.0 implements both with FatFS `f_getfree()`, which can block on a large FAT32 volume. The screen no longer reports an unverified free-space value.
+- Source review: moved SD mount and RECHECK to one low-priority task after display startup, with a persisted interrupted-check latch. Added reset reason, internal heap, mount duration and SD recovery state to the read-only diagnostic endpoint. The logger creates one file on mount and LOGS displays cached status without directory or entry scans. Kept the v0.43.0 binary record layout, CAN and whole-kilometre trigger unchanged.
+- Build: Arduino CLI and the isolated ESP32-S3 3.2.0 core passed with 1,885,486 sketch bytes and 91,540 global RAM bytes. App image is 1,885,632 bytes, within the 3,342,336-byte OTA slot. `esptool image-info` identifies a valid ESP32-S3, 8 MB DIO image with a valid checksum and hash. SHA-256 is recorded in `MANIFEST.md`.
+- On-device OTA installation and SD/HTTP stability test: pending.

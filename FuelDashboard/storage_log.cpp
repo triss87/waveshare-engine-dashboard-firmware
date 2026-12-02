@@ -3,7 +3,6 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <SD.h>
-#include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
@@ -12,17 +11,18 @@
 #include <atomic>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 namespace storage_log {
 namespace {
 
 constexpr uint32_t kQueueDepth = 128;
-constexpr uint32_t kSegmentDurationMs = 15U * 60U * 1000U;
-constexpr size_t kSegmentMaxBytes = 8U * 1024U * 1024U;
 constexpr uint32_t kOdometerFlushIntervalMs = 1000;
-constexpr char kBinaryPrefix[] = "odometer-v1-";
+constexpr char kBinaryPath[] = "/logs/odometer-v1.bin";
+constexpr char kVfsBinaryPath[] = "/sdcard/logs/odometer-v1.bin";
 constexpr char kLegacyNamespace[] = "sdlog";
 constexpr char kLegacyMarker[] = "format";
+constexpr uint32_t kCurrentLogFormat = 2U; // v1 was the segmented binary writer.
 
 void putLe32(uint8_t *out, uint32_t value) {
   out[0] = static_cast<uint8_t>(value);
@@ -31,10 +31,19 @@ void putLe32(uint8_t *out, uint32_t value) {
   out[3] = static_cast<uint8_t>(value >> 24);
 }
 
+uint32_t getLe32(const uint8_t *data) {
+  return static_cast<uint32_t>(data[0]) |
+         (static_cast<uint32_t>(data[1]) << 8) |
+         (static_cast<uint32_t>(data[2]) << 16) |
+         (static_cast<uint32_t>(data[3]) << 24);
+}
+
 QueueHandle_t sampleQueue = nullptr;
 SemaphoreHandle_t workerStopped = nullptr;
 SemaphoreHandle_t cardMutex = nullptr;
 TaskHandle_t workerHandle = nullptr;
+File odometerFile;
+uint32_t lastFlushMs = 0;
 std::atomic<bool> isRunning{false};
 std::atomic<bool> stopRequested{false};
 portMUX_TYPE statsLock = portMUX_INITIALIZER_UNLOCKED;
@@ -78,24 +87,32 @@ void countLegacyFailure() {
   portEXIT_CRITICAL(&statsLock);
 }
 
-void setActiveFile(const char *path, bool odometer = false) {
+void setFileState(bool ready, uint32_t bytes) {
   portENTER_CRITICAL(&statsLock);
-  char *target = odometer ? counters.activeOdometerFile : counters.activeFile;
-  const size_t capacity = odometer ? sizeof(counters.activeOdometerFile) :
-                                      sizeof(counters.activeFile);
-  snprintf(target, capacity, "%s", path);
+  counters.fileReady = ready;
+  counters.fileBytes = bytes;
+  if (!ready) counters.startupComplete = false;
+  portEXIT_CRITICAL(&statsLock);
+}
+
+void setStartupComplete(bool complete) {
+  portENTER_CRITICAL(&statsLock);
+  counters.startupComplete = complete && !stopRequested.load();
   portEXIT_CRITICAL(&statsLock);
 }
 
 bool isLegacyLog(const String &name) {
-  if (name.startsWith(kBinaryPrefix)) return false;
-  if (!name.startsWith("odometer-") && !name.startsWith("drive-"))
-    return false;
-  return name.endsWith(".csv") || name.endsWith(".part");
+  if (name == "odometer-v1.bin") return false;
+  const bool oldCsv =
+      (name.startsWith("odometer-") || name.startsWith("drive-")) &&
+      (name.endsWith(".csv") || name.endsWith(".part"));
+  const bool segmentedBinary = name.startsWith("odometer-v1-") &&
+      (name.endsWith(".bin") || name.endsWith(".part"));
+  return oldCsv || segmentedBinary;
 }
 
-// Run once, before the new writer can create an ODO1 .part file. Collect a
-// bounded batch, close every directory/file handle, then remove the batch.
+// Run once in the writer task. The persistent odometer-v1.bin file is already
+// open and is excluded. Collect a bounded batch, close handles, then remove.
 // Re-scan until none remain so FAT directory compaction cannot skip entries.
 bool removeLegacyLogs() {
   CardGuard card;
@@ -104,6 +121,7 @@ bool removeLegacyLogs() {
   char paths[kBatchSize][64];
   while (true) {
     size_t count = 0;
+    uint32_t scanned = 0;
     File folder = SD.open("/logs");
     if (!folder || !folder.isDirectory()) {
       if (folder) folder.close();
@@ -115,6 +133,7 @@ bool removeLegacyLogs() {
       String name = entry.name();
       const bool regular = !entry.isDirectory();
       entry.close();
+      if ((++scanned & 15U) == 0) vTaskDelay(1);
       const int slash = name.lastIndexOf('/');
       if (slash >= 0) name = name.substring(slash + 1);
       if (regular && isLegacyLog(name)) {
@@ -146,7 +165,7 @@ bool clearLegacyLogsOnce() {
     countLegacyFailure();
     return false;
   }
-  if (preferences.getUInt(kLegacyMarker, 0) == kBinaryVersion) {
+  if (preferences.getUInt(kLegacyMarker, 0) == kCurrentLogFormat) {
     preferences.end();
     return true;
   }
@@ -154,189 +173,150 @@ bool clearLegacyLogsOnce() {
     preferences.end();
     return false;
   }
-  // Verify persistence before the writer starts. A failed marker write must
-  // never allow a new .part file that the next boot could mistake for legacy.
+  // Verify persistence before queued odometer records are appended.
   const bool marked =
-      preferences.putUInt(kLegacyMarker, kBinaryVersion) == sizeof(uint32_t) &&
-      preferences.getUInt(kLegacyMarker, 0) == kBinaryVersion;
+      preferences.putUInt(kLegacyMarker, kCurrentLogFormat) == sizeof(uint32_t) &&
+      preferences.getUInt(kLegacyMarker, 0) == kCurrentLogFormat;
   preferences.end();
   if (!marked) countLegacyFailure();
   return marked;
 }
 
-void recoverInterruptedSegments() {
-  CardGuard card;
-  if (!card.held) { countFailure(); return; }
-  File folder = SD.open("/logs");
-  if (!folder || !folder.isDirectory()) {
-    if (folder) folder.close();
-    countFailure();
-    return;
+// The normal FAT VFS is mounted at /sdcard by mountSdStorage(). If power left
+// a partial 16-byte tail, trim only that tail. Failure leaves the file intact
+// and refuses appends; existing complete records remain readable.
+bool validateOrCreateFile() {
+  if (!SD.exists(kBinaryPath)) {
+    File created = SD.open(kBinaryPath, FILE_WRITE);
+    if (!created) { countFailure(); return false; }
+    uint8_t header[kBinaryHeaderBytes] = {};
+    putLe32(header, kBinaryMagic);
+    putLe32(header + 4, kBinaryVersion);
+    putLe32(header + 8, kBinaryRecordBytes);
+    const bool wrote = created.write(header, sizeof(header)) == sizeof(header);
+    created.flush();
+    created.close();
+    if (!wrote) { countFailure(); return false; }
   }
-  // A short final record after power loss is ignored by the viewer/importer.
-  File entry = folder.openNextFile();
-  while (entry) {
-    String name = entry.name();
-    const bool regular = !entry.isDirectory();
-    entry.close();
-    const int slash = name.lastIndexOf('/');
-    if (slash >= 0) name = name.substring(slash + 1);
-    if (regular && name.startsWith(kBinaryPrefix) && name.endsWith(".part")) {
-      const String from = String("/logs/") + name;
-      const String to = from.substring(0, from.length() - 5) + ".bin";
-      if (!SD.exists(to.c_str()) && SD.rename(from.c_str(), to.c_str())) {
-        portENTER_CRITICAL(&statsLock);
-        ++counters.recoveredSegments;
-        portEXIT_CRITICAL(&statsLock);
-      } else {
-        countFailure();
-      }
+  File existing = SD.open(kBinaryPath, FILE_READ);
+  if (!existing) { countFailure(); return false; }
+  const size_t fileSize = existing.size();
+  uint8_t header[kBinaryHeaderBytes];
+  const bool valid = fileSize >= kBinaryHeaderBytes &&
+      existing.read(header, sizeof(header)) == sizeof(header) &&
+      getLe32(header) == kBinaryMagic &&
+      getLe32(header + 4) == kBinaryVersion &&
+      getLe32(header + 8) == kBinaryRecordBytes &&
+      getLe32(header + 12) == 0;
+  existing.close();
+  if (!valid || fileSize > UINT32_MAX) { countFailure(); return false; }
+  const uint32_t completeBytes = static_cast<uint32_t>(fileSize) -
+      (static_cast<uint32_t>(fileSize) - kBinaryHeaderBytes) % kBinaryRecordBytes;
+  if (completeBytes != fileSize) {
+    if (::truncate(kVfsBinaryPath, completeBytes) != 0) {
+      countFailure();
+      return false;
     }
-    entry = folder.openNextFile();
+    File check = SD.open(kBinaryPath, FILE_READ);
+    const bool aligned = check && check.size() == completeBytes;
+    if (check) check.close();
+    if (!aligned) { countFailure(); return false; }
   }
-  folder.close();
-}
-
-struct Segment {
-  File file;
-  char partPath[64] = {};
-  const char *prefix = nullptr;
-  bool odometer = false;
-  uint32_t bootId = 0;
-  uint32_t index = 0;
-  uint32_t openedMs = 0;
-  uint32_t lastFlushMs = 0;
-  size_t bytes = 0;
-};
-
-bool closeSegment(Segment &segment) {
-  if (!segment.file) return true;
-  segment.file.flush();
-  segment.file.close();
-  String finalPath(segment.partPath);
-  finalPath.replace(".part", ".bin");
-  const bool renamed = SD.rename(segment.partPath, finalPath.c_str());
-  if (!renamed) countFailure();
-  segment.partPath[0] = '\0';
-  segment.bytes = 0;
-  setActiveFile("", segment.odometer);
-  return renamed;
-}
-
-bool openSegment(Segment &segment) {
-  bool freshPath = false;
-  for (uint8_t attempt = 0; attempt < 16; ++attempt) {
-    snprintf(segment.partPath, sizeof(segment.partPath),
-             "/logs/%s-%08lX-%04lu.part", segment.prefix,
-             static_cast<unsigned long>(segment.bootId),
-             static_cast<unsigned long>(segment.index++));
-    String finalPath(segment.partPath);
-    finalPath.replace(".part", ".bin");
-    if (!SD.exists(segment.partPath) && !SD.exists(finalPath.c_str())) {
-      freshPath = true;
-      break;
-    }
-  }
-  if (!freshPath) {
-    countFailure();
-    segment.partPath[0] = '\0';
-    return false;
-  }
-  segment.file = SD.open(segment.partPath, FILE_APPEND);
-  if (!segment.file) {
-    countFailure();
-    segment.partPath[0] = '\0';
-    return false;
-  }
-  if (segment.file.size() != 0) {
-    countFailure();
-    segment.file.close();
-    segment.partPath[0] = '\0';
-    return false;
-  }
-  uint8_t header[kBinaryHeaderBytes] = {};
-  putLe32(header, kBinaryMagic);
-  putLe32(header + 4, kBinaryVersion);
-  putLe32(header + 8, kBinaryRecordBytes);
-  if (segment.file.write(header, sizeof(header)) != sizeof(header)) {
-    countFailure();
-    segment.file.close();
-    SD.remove(segment.partPath);
-    segment.partPath[0] = '\0';
-    return false;
-  }
-  segment.bytes = sizeof(header);
-  segment.openedMs = millis();
-  segment.lastFlushMs = segment.openedMs;
-  setActiveFile(segment.partPath, segment.odometer);
   return true;
 }
 
-void writeOdometer(Segment &segment, const OdometerEvent &event) {
+bool openPersistentFile() {
+  if (odometerFile) return true;
+  if (!validateOrCreateFile()) return false;
+  odometerFile = SD.open(kBinaryPath, FILE_APPEND);
+  if (!odometerFile) { countFailure(); return false; }
+  const size_t bytes = odometerFile.size();
+  if (bytes > UINT32_MAX || bytes < kBinaryHeaderBytes ||
+      (bytes - kBinaryHeaderBytes) % kBinaryRecordBytes != 0) {
+    countFailure();
+    odometerFile.close();
+    return false;
+  }
+  setFileState(true, static_cast<uint32_t>(bytes));
+  lastFlushMs = millis();
+  return true;
+}
+
+void writeOdometer(const OdometerEvent &event) {
   CardGuard card;
   if (!card.held) { countDropped(true); return; }
   const uint32_t now = millis();
-  if (segment.file &&
-      (segment.bytes >= kSegmentMaxBytes ||
-       now - segment.openedMs >= kSegmentDurationMs)) {
-    closeSegment(segment);
-  }
-  if (!segment.file && !openSegment(segment)) {
+  if (!odometerFile && !openPersistentFile()) {
     countDropped(true);
     return;
   }
+  // This function is called only after legacy cleanup succeeded.
+  if (!stopRequested.load()) setStartupComplete(true);
   uint8_t record[kBinaryRecordBytes];
   putLe32(record, event.utcSeconds);
   putLe32(record + 4, event.odometerRaw);
   putLe32(record + 8, event.fuelValid ? event.fuelRaw : kMissingFuelRaw);
   putLe32(record + 12, event.uptimeMs);
-  if (segment.file.write(record, sizeof(record)) != sizeof(record)) {
+  if (odometerFile.write(record, sizeof(record)) != sizeof(record)) {
     countFailure();
     countDropped(true);
-    segment.file.close();
-    segment.partPath[0] = '\0';
-    setActiveFile("", true);
+    odometerFile.close();
+    setFileState(false, 0);
     return;
   }
-  segment.bytes += sizeof(record);
+  portENTER_CRITICAL(&statsLock);
+  counters.fileBytes += sizeof(record);
+  portEXIT_CRITICAL(&statsLock);
   countWritten(true);
-  if (now - segment.lastFlushMs >= kOdometerFlushIntervalMs) {
-    segment.file.flush();
-    segment.lastFlushMs = now;
+  if (now - lastFlushMs >= kOdometerFlushIntervalMs) {
+    odometerFile.flush();
+    lastFlushMs = now;
   }
 }
 
 void writerTask(void *) {
-  recoverInterruptedSegments();
-  const uint32_t bootId = esp_random();
-  Segment odometerSegment;
-  odometerSegment.bootId = bootId;
-  odometerSegment.prefix = "odometer-v1";
-  odometerSegment.odometer = true;
-  OdometerEvent event;
-  while (true) {
-    if (xQueueReceive(sampleQueue, &event, pdMS_TO_TICKS(100)) == pdTRUE)
-      writeOdometer(odometerSegment, event);
-    const uint32_t now = millis();
-    if (odometerSegment.file &&
-        now - odometerSegment.lastFlushMs >= kOdometerFlushIntervalMs) {
+  // Startup file creation, validation and the one-time old-log deletion run
+  // here, off the CAN/UI loop. A failed card/NVS operation is retried without
+  // holding up HTTP or creating any new log records.
+  while (!stopRequested.load()) {
+    {
       CardGuard card;
-      if (card.held) {
-        odometerSegment.file.flush();
-        odometerSegment.lastFlushMs = now;
+      if (card.held && openPersistentFile()) break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+  bool cleanupComplete = false;
+  while (!stopRequested.load() && !cleanupComplete) {
+    cleanupComplete = clearLegacyLogsOnce();
+    if (!cleanupComplete) vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+  if (cleanupComplete && odometerFile && !stopRequested.load())
+    setStartupComplete(true);
+  OdometerEvent event;
+  if (cleanupComplete) {
+    while (!stopRequested.load() || uxQueueMessagesWaiting(sampleQueue) > 0) {
+      if (xQueueReceive(sampleQueue, &event, pdMS_TO_TICKS(100)) == pdTRUE)
+        writeOdometer(event);
+      const uint32_t now = millis();
+      if (odometerFile && now - lastFlushMs >= kOdometerFlushIntervalMs) {
+        CardGuard card;
+        if (card.held) {
+          odometerFile.flush();
+          lastFlushMs = now;
+        }
       }
     }
-    if (odometerSegment.file &&
-        now - odometerSegment.openedMs >= kSegmentDurationMs) {
-      CardGuard card;
-      if (card.held) closeSegment(odometerSegment);
-    }
-    if (stopRequested.load() && uxQueueMessagesWaiting(sampleQueue) == 0) break;
+  } else {
+    while (xQueueReceive(sampleQueue, &event, 0) == pdTRUE) countDropped(true);
   }
   {
     CardGuard card;
-    if (card.held) closeSegment(odometerSegment);
+    if (card.held && odometerFile) {
+      odometerFile.flush();
+      odometerFile.close();
+    }
   }
+  setStartupComplete(false);
   xSemaphoreGive(workerStopped);
   isRunning.store(false);
   vTaskDelete(nullptr);
@@ -348,22 +328,16 @@ bool begin() {
   if (isRunning.load()) return true;
   if (!cardMutex) cardMutex = xSemaphoreCreateMutex();
   if (!cardMutex) return false;
-  {
-    CardGuard card;
-    if (!card.held || SD.cardType() == CARD_NONE || !SD.exists("/logs"))
-      return false;
-  }
-  if (!clearLegacyLogsOnce()) return false;
   if (!sampleQueue) sampleQueue = xQueueCreate(kQueueDepth, sizeof(OdometerEvent));
   if (!workerStopped) workerStopped = xSemaphoreCreateBinary();
   if (!sampleQueue || !workerStopped) return false;
   xQueueReset(sampleQueue);
   xSemaphoreTake(workerStopped, 0);
   stopRequested.store(false);
-  setActiveFile("");
-  setActiveFile("", true);
+  setFileState(false, 0);
+  setStartupComplete(false);
   isRunning.store(true);
-  if (xTaskCreate(writerTask, "sd_log", 8192, nullptr, 1, &workerHandle) != pdPASS) {
+  if (xTaskCreate(writerTask, "sd_log", 8192, nullptr, 0, &workerHandle) != pdPASS) {
     isRunning.store(false);
     workerHandle = nullptr;
     return false;
@@ -380,18 +354,13 @@ bool submitOdometer(const OdometerEvent &event) {
   return true;
 }
 
-bool tryLockCard() {
-  if (!cardMutex) cardMutex = xSemaphoreCreateMutex();
-  return cardMutex && xSemaphoreTake(cardMutex, 0) == pdTRUE;
-}
-
-void unlockCard() {
-  if (cardMutex) xSemaphoreGive(cardMutex);
-}
-
 bool stop(uint32_t timeoutMs) {
-  if (!isRunning.load()) return true;
+  if (!isRunning.load()) {
+    setStartupComplete(false);
+    return true;
+  }
   stopRequested.store(true);
+  setStartupComplete(false);
   if (!workerStopped || xSemaphoreTake(workerStopped, pdMS_TO_TICKS(timeoutMs)) != pdTRUE)
     return false;
   // The task signals after its file is closed, then clears the running flag.

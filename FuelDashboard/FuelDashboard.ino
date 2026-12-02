@@ -5,6 +5,7 @@
 #include <esp_io_expander.hpp>
 #include <esp_heap_caps.h>
 #include <esp_random.h>
+#include <esp_system.h>
 #include <Preferences.h>
 #include <SD.h>
 #include <SPI.h>
@@ -47,53 +48,17 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.43.0";
+static constexpr char APP_VERSION[] = "0.43.1";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
   TyreManagement, TyreUnit, TyreDetail, TyreConfirm,
-  Update, Storage, LogFiles, LogViewer,
+  Update, Storage, LogFiles,
   Settings, FuelCorrection, RefuelPrompt, TyreSettings, ScreenLock, NumberEntry,
   WifiScan, WifiKeyboard,
   Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm
 };
 static Page currentPage = Page::Home;
-static constexpr uint8_t LOG_LIST_ROWS = 6;
-static constexpr uint8_t LOG_VIEW_ROWS = 7;
-static constexpr uint16_t LOG_MAX_CACHED_FILES = 512;
-static constexpr uint16_t LOG_MAX_SCANNED_ENTRIES = 1024;
-static constexpr int LOG_LIST_Y = 142;
-static constexpr int LOG_LIST_ROW_H = 43;
-static constexpr int LOG_VIEW_Y = 165;
-static constexpr int LOG_VIEW_ROW_H = 31;
-struct LogFileRow { char name[64]; uint32_t bytes; bool active; };
-static LogFileRow logFileRows[LOG_LIST_ROWS] = {};
-static LogFileRow logFileCache[LOG_MAX_CACHED_FILES] = {};
-enum class LogScanState : uint8_t { Idle, Loading, Ready, Failed };
-static std::atomic<LogScanState> logScanState{LogScanState::Idle};
-static uint16_t logFileCacheCount = 0;
-static bool logFileCacheCapped = false;
-static uint8_t logFileRowCount = 0;
-static uint32_t logFileOffset = 0;
-static bool logFileHasMore = false;
-static bool logFileBusy = false;
-static bool logFileError = false;
-static bool logFileScanCapped = false;
-static char logViewerName[64] = {};
-static char logViewerRows[LOG_VIEW_ROWS][96] = {};
-static uint8_t logViewerRowCount = 0;
-static uint32_t logViewerRecordCount = 0;
-static uint32_t logViewerTopRecord = 0;
-static uint32_t logViewerTailRecord = 0;
-static bool logViewerBusy = false;
-static bool logViewerError = false;
-static bool logGestureActive = false;
-static bool logGestureMoved = false;
-static int logGestureStartY = 0;
-static int logGestureLastY = 0;
-static int logGestureCarryY = 0;
-static uint32_t logGestureStartMs = 0;
-static uint32_t logGestureLastScrollMs = 0;
 static uint8_t homePage = 0; // Two pages of four equal Home slots.
 static uint8_t selectedTyre = 1; // Stable number used by each tyre's own folder.
 static uint8_t selectedTyreUnit = 0; // Prime mover, trailer 1, dolly, trailer 2.
@@ -453,13 +418,16 @@ static uint32_t canLastRxMs = 0;
 static uint32_t canLastId = 0;
 static WebServer diagnosticServer(80);
 static bool diagnosticServerStarted = false;
-static bool sdSelectOk = false;
-static bool sdMounted = false;
-static bool sdPathsReady = false;
-static uint64_t sdCapacityBytes = 0;
-static uint64_t sdFilesystemBytes = 0;
-static uint64_t sdUsedBytesCached = 0;
-static bool sdRecheckBusy = false;
+static esp_reset_reason_t bootResetReason = ESP_RST_UNKNOWN;
+static std::atomic<bool> sdSelectOk{false};
+static std::atomic<bool> sdMounted{false};
+static std::atomic<bool> sdPathsReady{false};
+static std::atomic<bool> sdMountBusy{false};
+static std::atomic<bool> sdMountSafeMode{false};
+static std::atomic<bool> sdRecheckBusy{false};
+static std::atomic<uint32_t> lastSdMountMs{0};
+static std::atomic<uint64_t> sdCapacityBytes{0};
+static TaskHandle_t sdMountTaskHandle = nullptr;
 static uint32_t lastStorageClockCheckMs = 0;
 static uint32_t lastStorageStartAttemptMs = 0;
 static bool storageClockSyncStarted = false;
@@ -956,7 +924,6 @@ static const char *pageTitle(Page page) {
     case Page::Update: return "WIRELESS UPDATE";
     case Page::Storage: return "STORAGE";
     case Page::LogFiles: return "LOGS";
-    case Page::LogViewer: return "LOG VIEWER";
     case Page::Settings: return "SETTINGS";
     case Page::FuelCorrection: return "FUEL CORRECTION";
     case Page::RefuelPrompt: return "REFUELLING TRIP RESET";
@@ -1010,8 +977,7 @@ static void drawHeader() {
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
                           currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
                           currentPage == Page::Storage ? "SD CARD SPACE / FILE CATEGORIES" :
-                          currentPage == Page::LogFiles ? "TAP A FILE / FLICK TO SCROLL" :
-                          currentPage == Page::LogViewer ? logViewerName :
+                          currentPage == Page::LogFiles ? "ODOMETER AND FUEL LOG" :
                           currentPage == Page::Settings ? "CHOOSE A SETTINGS FOLDER" :
                           currentPage == Page::FuelCorrection ? "ADJUST TRIP FUEL CORRECTION" :
                           currentPage == Page::RefuelPrompt ? "ENTER PUMP LITRES OR SKIP THIS FILL" :
@@ -1049,7 +1015,6 @@ static void drawHeader() {
                 currentPage == Page::TyreUnit ||
                 currentPage == Page::TyreDetail ||
                 currentPage == Page::LogFiles ||
-                currentPage == Page::LogViewer ||
                 currentPage == Page::DiagnosticsHistoryDetail ||
                 currentPage == Page::DiagnosticsClear ||
                 currentPage == Page::DiagnosticsConfirm;
@@ -1322,20 +1287,20 @@ static void drawStorageStatic() {
 
   char line[48];
   if (sdMounted) {
-    const uint64_t total = sdFilesystemBytes ? sdFilesystemBytes : sdCapacityBytes;
-    const uint64_t freeBytes = total > sdUsedBytesCached ?
-                               total - sdUsedBytesCached : 0;
-    snprintf(line, sizeof(line), "TOTAL %.1f GB", total / 1000000000.0);
+    snprintf(line, sizeof(line), "CAPACITY %.1f GB",
+             sdCapacityBytes.load() / 1000000000.0);
     drawText(40, 199, line, 2, WHITE);
-    snprintf(line, sizeof(line), "FREE %.1f GB", freeBytes / 1000000000.0);
-    drawText(410, 199, line, 2, WHITE);
-    drawText(40, 237, sdRecheckBusy ? "WRITER BUSY - TRY AGAIN" :
-             (sdPathsReady ? "FOLDERS PRESENT" : "FOLDER SETUP INCOMPLETE"),
-             2, sdPathsReady && !sdRecheckBusy ? GREEN : AMBER);
+    drawText(410, 199, "FREE NOT SCANNED", 2, MUTED);
+    drawText(40, 237, sdMountBusy ? "CHECKING SD CARD" :
+             (sdRecheckBusy ? "WRITER BUSY - TRY AGAIN" :
+             (sdPathsReady ? "FOLDERS PRESENT" : "FOLDER SETUP INCOMPLETE")),
+             2, sdPathsReady && !sdRecheckBusy && !sdMountBusy ? GREEN : AMBER);
   } else {
     drawText(40, 199, "INSERT FAT32 / MBR CARD", 2, WHITE);
-    drawText(40, 237, sdSelectOk ? "TAP RECHECK AFTER INSERTING" :
-             "SD INTERFACE UNAVAILABLE", 2, AMBER);
+    drawText(40, 237, sdMountSafeMode ? "SD CHECK PAUSED AFTER RESET" :
+             (sdMountBusy ? "CHECKING SD CARD" :
+             (sdSelectOk ? "TAP RECHECK AFTER INSERTING" :
+             "SD INTERFACE UNAVAILABLE")), 2, AMBER);
   }
 
   static const char *const names[4] = {"LOGS", "IMAGES", "VIDEOS", "SYNC"};
@@ -1349,7 +1314,7 @@ static void drawStorageStatic() {
     if (i == 0 && sdMounted) drawText(x + 132, 285, ">", 2, CYAN);
   }
   const storage_log::Stats logStats = storage_log::stats();
-  snprintf(line, sizeof(line), "SPACE AT LAST CHECK / LOG %s / DROPPED %lu",
+  snprintf(line, sizeof(line), "LOG %s / DROPPED %lu",
            logStats.running ? "ON" : "OFF",
            static_cast<unsigned long>(logStats.dropped));
   drawText(40, 352, line, 1, MUTED);
@@ -1359,333 +1324,23 @@ static void drawStorageStatic() {
            "RECHECK", 2, BG);
 }
 
-static void drawLogButton(int x, int w, const char *label, bool enabled) {
-  fillRect(x, 424, w, 40, enabled ? CYAN : MUTED);
-  fillRect(x + 2, 426, w - 4, 36, CARD);
-  drawText(x + (w - static_cast<int>(strlen(label)) * 12) / 2,
-           436, label, 2, enabled ? WHITE : MUTED);
-}
-
 static void drawLogFilesStatic() {
   fillRect(20, 108, 760, 308, CARD);
-  char status[76];
   const storage_log::Stats stats = storage_log::stats();
-  snprintf(status, sizeof(status), "ODOMETER RECORDS THIS BOOT %lu / DROPPED %lu",
-           static_cast<unsigned long>(stats.odometerWritten),
-           static_cast<unsigned long>(stats.odometerDropped));
-  drawText(39, 115, status, 1, MUTED);
-  if (stats.odometerWritten == 0)
-    drawText(39, 127, "NO NEW RECORD YET / NEXT WHOLE KM CREATES ONE", 1, AMBER);
-  if (!sdMounted || !sdPathsReady)
+  if (!sdMounted || !sdPathsReady) {
     drawText(44, 210, "SD CARD UNAVAILABLE", 2, AMBER);
-  else if (logFileBusy)
-    drawText(44, 210, "SCANNING LOG FOLDER...", 2, AMBER);
-  else if (logFileError)
-    drawText(44, 210, "LOG FOLDER UNAVAILABLE", 2, AMBER);
-  else if (!logFileRowCount) {
-    drawText(44, 195, "NO BINARY ODOMETER LOG YET", 2, WHITE);
-    drawText(44, 226, "NEXT WHOLE KM CREATES ONE", 2, MUTED);
-  }
-  for (uint8_t i = 0; i < logFileRowCount; ++i) {
-    const int y = LOG_LIST_Y + i * LOG_LIST_ROW_H;
-    fillRect(36, y, 728, 40, BG);
-    char shown[44];
-    snprintf(shown, sizeof(shown), "%s", logFileRows[i].name);
-    if (strlen(shown) > 39) {
-      shown[36] = '.'; shown[37] = '.'; shown[38] = '.'; shown[39] = '\0';
-    }
-    drawText(50, y + 8, shown, 2, WHITE);
-    if (logFileRows[i].active) drawText(520, y + 10, "LIVE", 1, GREEN);
-    else {
-      char size[24];
-      snprintf(size, sizeof(size), "%lu KB",
-               static_cast<unsigned long>((logFileRows[i].bytes + 1023U) / 1024U));
-      drawText(635, y + 10, size, 1, MUTED);
-    }
-    drawText(742, y + 8, ">", 2, CYAN);
-  }
-  if (logFileScanCapped)
-    drawText(40, 405, "LIST LIMIT: 512 FILES / 1024 ENTRIES", 1, AMBER);
-  drawLogButton(30, 155, "PREV", !logFileBusy && logFileOffset > 0);
-  drawLogButton(255, 155, "REFRESH", sdMounted && !logFileBusy);
-  drawLogButton(615, 155, "NEXT", !logFileBusy && logFileHasMore);
-}
-
-static void drawLogViewerStatic() {
-  fillRect(20, 108, 760, 308, CARD);
-  if (logViewerError) {
-    drawText(42, 203, "BINARY LOG UNAVAILABLE", 2, AMBER);
-    drawText(42, 232, "BACK, THEN REFRESH THE FILE LIST", 1, MUTED);
-  } else if (logViewerBusy) {
-    drawText(42, 203, "SD BUSY - TAP LATEST", 2, AMBER);
-  } else {
-    drawText(38, 114, logViewerName, 1, MUTED);
-    drawText(38, 134, "UTC,ODOMETER KM,ECM TOTAL FUEL L,UPTIME MS", 1, CYAN);
-    fillRect(32, 151, 736, 2, MUTED);
-    if (!logViewerRowCount)
-      drawText(42, 221, "NO COMPLETE RECORDS YET", 2, MUTED);
-    for (uint8_t i = 0; i < logViewerRowCount; ++i) {
-      const int y = LOG_VIEW_Y + i * LOG_VIEW_ROW_H;
-      fillRect(32, y, 736, 29, i & 1 ? BG : CARD);
-      drawText(40, y + 7, logViewerRows[i],
-               strlen(logViewerRows[i]) <= 60 ? 2 : 1, WHITE);
-    }
-  }
-  drawLogButton(30, 155, "OLDER", logViewerTopRecord > 0);
-  drawLogButton(255, 155, "LATEST", sdMounted);
-  drawLogButton(615, 155, "NEWER", logViewerTopRecord < logViewerTailRecord);
-}
-
-static void fillLogFileRowsFromCache() {
-  const uint32_t lastStart = logFileCacheCount > LOG_LIST_ROWS ?
-                             logFileCacheCount - LOG_LIST_ROWS : 0;
-  if (logFileOffset > lastStart) logFileOffset = lastStart;
-  logFileRowCount = 0;
-  for (uint32_t index = logFileOffset;
-       index < logFileCacheCount && logFileRowCount < LOG_LIST_ROWS; ++index)
-    logFileRows[logFileRowCount++] = logFileCache[index];
-  logFileHasMore = logFileOffset + LOG_LIST_ROWS < logFileCacheCount;
-  pageNeedsRedraw = true;
-}
-
-// Directory enumeration runs off the CAN/UI loop. The active binary .part file
-// is pinned first; the remaining entries retain FAT directory order.
-static void logFileScanTask(void *) {
-  bool locked = false;
-  for (uint8_t attempt = 0; attempt < 100 && !locked; ++attempt) {
-    locked = storage_log::tryLockCard();
-    if (!locked) vTaskDelay(pdMS_TO_TICKS(10));
-  }
-  if (!locked) {
-    logScanState.store(LogScanState::Failed, std::memory_order_release);
-    vTaskDelete(nullptr);
     return;
   }
-  const storage_log::Stats stats = storage_log::stats();
-  String active = stats.activeOdometerFile;
-  const int activeSlash = active.lastIndexOf('/');
-  if (activeSlash >= 0) active = active.substring(activeSlash + 1);
-  File folder = SD.open("/logs");
-  if (!folder || !folder.isDirectory()) {
-    if (folder) folder.close();
-    storage_log::unlockCard();
-    logScanState.store(LogScanState::Failed, std::memory_order_release);
-    vTaskDelete(nullptr);
-    return;
-  }
-  uint16_t fileCount = 0;
-  if (active.length()) {
-    LogFileRow &row = logFileCache[fileCount++];
-    snprintf(row.name, sizeof(row.name), "%s", active.c_str());
-    row.bytes = 0;
-    row.active = true;
-  }
-  uint16_t examined = 0;
-  bool reachedEnd = false;
-  bool categoryCapped = false;
-  while (examined < LOG_MAX_SCANNED_ENTRIES) {
-    File entry = folder.openNextFile();
-    if (!entry) { reachedEnd = true; break; }
-    ++examined;
-    const bool regular = !entry.isDirectory();
-    const uint32_t bytes = static_cast<uint32_t>(entry.size());
-    String name = entry.name();
-    entry.close();
-    const int slash = name.lastIndexOf('/');
-    if (slash >= 0) name = name.substring(slash + 1);
-    if (!regular || !name.startsWith("odometer-v1-") ||
-        (!name.endsWith(".bin") && !name.endsWith(".part")) ||
-        name == active) continue;
-    if (fileCount >= LOG_MAX_CACHED_FILES) {
-      categoryCapped = true;
-      continue;
-    }
-    LogFileRow &row = logFileCache[fileCount++];
-    snprintf(row.name, sizeof(row.name), "%s", name.c_str());
-    row.bytes = bytes;
-    row.active = false;
-  }
-  folder.close();
-  storage_log::unlockCard();
-  logFileCacheCount = fileCount;
-  logFileCacheCapped = categoryCapped || !reachedEnd;
-  logScanState.store(LogScanState::Ready, std::memory_order_release);
-  vTaskDelete(nullptr);
-}
-
-static bool refreshLogFileRows() {
-  if (!sdMounted || !sdPathsReady) {
-    logFileRowCount = 0;
-    logFileBusy = false;
-    logFileError = true;
-    pageNeedsRedraw = true;
-    return false;
-  }
-  if (logScanState.load(std::memory_order_acquire) == LogScanState::Loading)
-    return false;
-  logFileRowCount = 0;
-  logFileHasMore = false;
-  logFileScanCapped = false;
-  logFileBusy = true;
-  logFileError = false;
-  logScanState.store(LogScanState::Loading, std::memory_order_release);
-  if (xTaskCreate(logFileScanTask, "sd_list", 8192, nullptr, 0, nullptr) != pdPASS)
-    logScanState.store(LogScanState::Failed, std::memory_order_release);
-  pageNeedsRedraw = true;
-  return true;
-}
-
-static void serviceLogFileScan() {
-  if (!logFileBusy) return;
-  const LogScanState state = logScanState.load(std::memory_order_acquire);
-  if (state == LogScanState::Ready) {
-    logFileBusy = false;
-    logFileError = false;
-    logFileScanCapped = logFileCacheCapped;
-    fillLogFileRowsFromCache();
-  } else if (state == LogScanState::Failed) {
-    logFileBusy = false;
-    logFileError = true;
-    logFileRowCount = 0;
-    pageNeedsRedraw = true;
-  }
-}
-
-static uint32_t logLe32(const uint8_t *bytes) {
-  return uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8) |
-         (uint32_t(bytes[2]) << 16) | (uint32_t(bytes[3]) << 24);
-}
-
-static bool readLogBinaryHeader(File &file) {
-  uint8_t header[storage_log::kBinaryHeaderBytes];
-  if (!file.seek(0) || file.read(header, sizeof(header)) != sizeof(header))
-    return false;
-  return logLe32(header) == storage_log::kBinaryMagic &&
-         logLe32(header + 4) == storage_log::kBinaryVersion &&
-         logLe32(header + 8) == storage_log::kBinaryRecordBytes &&
-         logLe32(header + 12) == 0;
-}
-
-static bool openLogViewerFile(File &file) {
-  const String path = String("/logs/") + logViewerName;
-  file = SD.open(path.c_str(), FILE_READ);
-  if (file) return true;
-  String renamed = logViewerName;
-  if (!renamed.endsWith(".part")) return false;
-  renamed.replace(".part", ".bin");
-  const String renamedPath = String("/logs/") + renamed;
-  file = SD.open(renamedPath.c_str(), FILE_READ);
-  if (!file) return false;
-  snprintf(logViewerName, sizeof(logViewerName), "%s", renamed.c_str());
-  return true;
-}
-
-static bool cacheLogViewerRows(File &file) {
-  logViewerRowCount = 0;
-  memset(logViewerRows, 0, sizeof(logViewerRows));
-  uint32_t index = logViewerTopRecord;
-  while (logViewerRowCount < LOG_VIEW_ROWS && index < logViewerRecordCount) {
-    const uint32_t position = storage_log::kBinaryHeaderBytes +
-                              index * storage_log::kBinaryRecordBytes;
-    uint8_t record[storage_log::kBinaryRecordBytes];
-    if (!file.seek(position) || file.read(record, sizeof(record)) != sizeof(record))
-      return false;
-    const uint32_t utcSeconds = logLe32(record);
-    const uint32_t odometerRaw = logLe32(record + 4);
-    const uint32_t fuelRaw = logLe32(record + 8);
-    const uint32_t uptimeMs = logLe32(record + 12);
-    char timestamp[24] = "--";
-    if (utcSeconds) {
-      const time_t utc = static_cast<time_t>(utcSeconds);
-      struct tm utcParts;
-      if (gmtime_r(&utc, &utcParts))
-        strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &utcParts);
-    }
-    const uint64_t odometerMilliKm = uint64_t(odometerRaw) * 5U;
-    char fuel[24] = "--";
-    if (fuelRaw != storage_log::kMissingFuelRaw)
-      snprintf(fuel, sizeof(fuel), "%lu.%03lu",
-               static_cast<unsigned long>(fuelRaw / 1000U),
-               static_cast<unsigned long>(fuelRaw % 1000U));
-    snprintf(logViewerRows[logViewerRowCount], sizeof(logViewerRows[0]),
-             "%s,%lu.%03lu,%s,%lu", timestamp,
-             static_cast<unsigned long>(odometerMilliKm / 1000U),
-             static_cast<unsigned long>(odometerMilliKm % 1000U), fuel,
-             static_cast<unsigned long>(uptimeMs));
-    ++logViewerRowCount;
-    ++index;
-  }
-  return true;
-}
-
-static bool refreshLogViewerLatest() {
-  if (!sdMounted || !sdPathsReady) {
-    logViewerError = true;
-    pageNeedsRedraw = true;
-    return false;
-  }
-  if (!storage_log::tryLockCard()) {
-    logViewerBusy = true;
-    pageNeedsRedraw = true;
-    return false;
-  }
-  File file;
-  if (!openLogViewerFile(file)) {
-    storage_log::unlockCard();
-    logViewerError = true;
-    logViewerBusy = false;
-    pageNeedsRedraw = true;
-    return false;
-  }
-  const bool headerReady = readLogBinaryHeader(file);
-  const uint32_t fileBytes = static_cast<uint32_t>(file.size());
-  logViewerRecordCount = headerReady && fileBytes >= storage_log::kBinaryHeaderBytes ?
-      (fileBytes - storage_log::kBinaryHeaderBytes) /
-          storage_log::kBinaryRecordBytes : 0;
-  logViewerTailRecord = logViewerRecordCount > LOG_VIEW_ROWS ?
-      logViewerRecordCount - LOG_VIEW_ROWS : 0;
-  logViewerTopRecord = logViewerTailRecord;
-  const bool rowsReady = headerReady && cacheLogViewerRows(file);
-  file.close();
-  storage_log::unlockCard();
-  logViewerError = !rowsReady;
-  logViewerBusy = false;
-  pageNeedsRedraw = true;
-  return rowsReady;
-}
-
-static bool scrollLogViewer(int rows) {
-  if (!rows || logViewerError) return false;
-  if (!storage_log::tryLockCard()) {
-    logViewerBusy = true;
-    pageNeedsRedraw = true;
-    return false;
-  }
-  File file;
-  if (!openLogViewerFile(file)) {
-    storage_log::unlockCard();
-    logViewerError = true;
-    pageNeedsRedraw = true;
-    return false;
-  }
-  const bool headerReady = readLogBinaryHeader(file);
-  const uint32_t fileBytes = static_cast<uint32_t>(file.size());
-  logViewerRecordCount = headerReady && fileBytes >= storage_log::kBinaryHeaderBytes ?
-      (fileBytes - storage_log::kBinaryHeaderBytes) /
-          storage_log::kBinaryRecordBytes : 0;
-  logViewerTailRecord = logViewerRecordCount > LOG_VIEW_ROWS ?
-      logViewerRecordCount - LOG_VIEW_ROWS : 0;
-  int64_t next = static_cast<int64_t>(logViewerTopRecord) + rows;
-  if (next < 0) next = 0;
-  if (next > logViewerTailRecord) next = logViewerTailRecord;
-  logViewerTopRecord = static_cast<uint32_t>(next);
-  const bool rowsReady = headerReady && cacheLogViewerRows(file);
-  file.close();
-  storage_log::unlockCard();
-  logViewerError = !rowsReady;
-  logViewerBusy = false;
-  pageNeedsRedraw = true;
-  return rowsReady;
+  fillRect(36, 150, 728, 90, BG);
+  drawText(50, 164, "odometer-v1.bin", 2, WHITE);
+  drawText(50, 198, stats.fileReady ? "READY" : "PREPARING LOG", 1,
+           stats.fileReady ? GREEN : AMBER);
+  char details[96];
+  snprintf(details, sizeof(details), "%lu BYTES / %lu RECORDS THIS BOOT",
+           static_cast<unsigned long>(stats.fileBytes),
+           static_cast<unsigned long>(stats.odometerWritten));
+  drawText(50, 258, details, 2, MUTED);
+  drawText(50, 297, "ONE BINARY RECORD PER WHOLE KM", 1, MUTED);
 }
 
 static void drawTripStatic() {
@@ -3076,7 +2731,6 @@ static void drawPageStatic() {
   else if (currentPage == Page::Update) { /* Dynamic card below. */ }
   else if (currentPage == Page::Storage) drawStorageStatic();
   else if (currentPage == Page::LogFiles) drawLogFilesStatic();
-  else if (currentPage == Page::LogViewer) drawLogViewerStatic();
   else if (currentPage == Page::Settings) drawSettingsHubStatic();
   else if (currentPage == Page::FuelCorrection) drawFuelCorrectionStatic();
   else if (currentPage == Page::ScreenLock) drawScreenLockStatic();
@@ -3093,7 +2747,7 @@ static void drawPageStatic() {
   if (currentPage != Page::TyreManagement && currentPage != Page::TyreUnit &&
       currentPage != Page::TyreDetail && currentPage != Page::TyreConfirm &&
       currentPage != Page::TyreSettings && currentPage != Page::ScreenLock &&
-      currentPage != Page::LogFiles && currentPage != Page::LogViewer)
+      currentPage != Page::LogFiles)
     fillRect(20, currentPage == Page::Home ? 396 : 388,
              760, 2, rgb565(50, 66, 87));
 }
@@ -3490,8 +3144,7 @@ static void drawLive() {
                         currentPage == Page::ScreenLock ||
                         currentPage == Page::NumberEntry ||
                         currentPage == Page::RefuelPrompt ||
-                        currentPage == Page::LogFiles ||
-                        currentPage == Page::LogViewer;
+                        currentPage == Page::LogFiles;
   bool footerDue = !tyrePage &&
                    (fullRedraw || now - lastFooterDrawMs >= 1000);
   if (footerDue) {
@@ -3787,24 +3440,35 @@ static void sendExpanderDiagnostics() {
 
 static void sendStorageDiagnostics() {
   const storage_log::Stats logStats = storage_log::stats();
-  char body[512];
+  char body[768];
   snprintf(body, sizeof(body),
            "{\"board\":\"7\",\"version\":\"%s\","
+           "\"uptime_ms\":%lu,\"reset_reason\":%d,"
+           "\"free_internal_heap\":%lu,\"min_internal_heap\":%lu,"
            "\"sd_select_ok\":%s,\"sd_mounted\":%s,"
-           "\"paths_ready\":%s,\"capacity_bytes\":%llu,"
-           "\"filesystem_bytes\":%llu,\"used_bytes_at_check\":%llu,"
+           "\"paths_ready\":%s,\"sd_mount_busy\":%s,"
+           "\"sd_safe_mode\":%s,\"sd_mount_ms\":%lu,"
+           "\"capacity_bytes\":%llu,\"space_checked\":false,"
            "\"logger_running\":%s,\"log_written\":%lu,"
+           "\"log_file_ready\":%s,\"log_file_bytes\":%lu,"
            "\"log_dropped\":%lu,\"log_write_failures\":%lu,"
            "\"odometer_rows\":%lu,\"odometer_dropped\":%lu,"
            "\"legacy_logs_removed\":%lu,\"legacy_removal_failures\":%lu,"
            "\"clock_valid\":%s}",
-           APP_VERSION, sdSelectOk ? "true" : "false",
+           APP_VERSION, static_cast<unsigned long>(millis()),
+           static_cast<int>(bootResetReason),
+           static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+           static_cast<unsigned long>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
+           sdSelectOk ? "true" : "false",
            sdMounted ? "true" : "false", sdPathsReady ? "true" : "false",
-           static_cast<unsigned long long>(sdCapacityBytes),
-           static_cast<unsigned long long>(sdFilesystemBytes),
-           static_cast<unsigned long long>(sdUsedBytesCached),
+           sdMountBusy ? "true" : "false",
+           sdMountSafeMode ? "true" : "false",
+           static_cast<unsigned long>(lastSdMountMs),
+           static_cast<unsigned long long>(sdCapacityBytes.load()),
            logStats.running ? "true" : "false",
            static_cast<unsigned long>(logStats.written),
+           logStats.fileReady ? "true" : "false",
+           static_cast<unsigned long>(logStats.fileBytes),
            static_cast<unsigned long>(logStats.dropped),
            static_cast<unsigned long>(logStats.writeFailures),
            static_cast<unsigned long>(logStats.odometerWritten),
@@ -3828,19 +3492,9 @@ static bool ensureSdDirectory(const char *path) {
   return false;
 }
 
-static void refreshSdSpaceCache() {
-  if (!sdMounted) {
-    sdFilesystemBytes = 0;
-    sdUsedBytesCached = 0;
-    return;
-  }
-  // Storage writers should call this after closing a batch of files, outside
-  // the display redraw and CAN receive paths. RECHECK also refreshes it.
-  sdFilesystemBytes = SD.totalBytes();
-  sdUsedBytesCached = SD.usedBytes();
-}
-
 static void mountSdStorage() {
+  const uint32_t mountStartedMs = millis();
+  lastSdMountMs = 0;
   // The original 7 wires its card to SPI. CH422G EXIO4 is active-low CS;
   // keep EXIO5 high so the separate USB/CAN mux stays in CAN mode.
   auto *expander = board && board->getIO_Expander() ?
@@ -3849,6 +3503,7 @@ static void mountSdStorage() {
                expander->digitalRead(4) == 0;
   if (!sdSelectOk) {
     Serial.println("SD select line unavailable");
+    lastSdMountMs = millis() - mountStartedMs;
     return;
   }
   SPI.setHwCs(false);
@@ -3856,31 +3511,122 @@ static void mountSdStorage() {
   if (!SD.begin(static_cast<uint8_t>(-1), SPI, 4000000, "/sdcard")) {
     Serial.println("SD mount failed or no card inserted");
     SD.end();
+    lastSdMountMs = millis() - mountStartedMs;
     return;
   }
   if (SD.cardType() == CARD_NONE) {
     Serial.println("SD card not detected");
     SD.end();
+    lastSdMountMs = millis() - mountStartedMs;
     return;
   }
-  sdMounted = true;
   sdCapacityBytes = SD.cardSize();
-  sdPathsReady = ensureSdDirectory("/logs");
-  sdPathsReady = ensureSdDirectory("/images") && sdPathsReady;
-  sdPathsReady = ensureSdDirectory("/videos") && sdPathsReady;
-  sdPathsReady = ensureSdDirectory("/sync") && sdPathsReady;
-  refreshSdSpaceCache();
-  if (sdPathsReady && !storage_log::begin())
+  bool pathsReady = ensureSdDirectory("/logs");
+  pathsReady = ensureSdDirectory("/images") && pathsReady;
+  pathsReady = ensureSdDirectory("/videos") && pathsReady;
+  pathsReady = ensureSdDirectory("/sync") && pathsReady;
+  sdPathsReady = pathsReady;
+  if (pathsReady && !storage_log::begin())
     Serial.println("SD logger could not start");
+  lastSdMountMs = millis() - mountStartedMs;
+  sdMounted = true; // Publish the card only after initialization has returned.
   Serial.printf("SD mounted: %llu bytes; storage directories %s\n",
-                static_cast<unsigned long long>(sdCapacityBytes),
-                sdPathsReady ? "ready" : "incomplete");
+                static_cast<unsigned long long>(sdCapacityBytes.load()),
+                pathsReady ? "ready" : "incomplete");
+}
+
+static bool readSdMountPending(bool &pending) {
+  Preferences guard;
+  if (!guard.begin("sdboot", false)) return false;
+  pending = guard.getBool("pending", false);
+  guard.end();
+  return true;
+}
+
+static bool writeSdMountPending(bool pending) {
+  Preferences guard;
+  if (!guard.begin("sdboot", false)) return false;
+  const bool saved = guard.putBool("pending", pending) == sizeof(uint8_t);
+  guard.end();
+  return saved;
+}
+
+// All SD begin/end and writer-stop operations live in this low-priority task.
+// If SD I/O stalls, the display, CAN loop and HTTP diagnostics stay available.
+static void sdMountTask(void *) {
+  bool firstAttempt = true;
+  for (;;) {
+    if (!firstAttempt) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    firstAttempt = false;
+    if (!writeSdMountPending(true)) {
+      Serial.println("SD check skipped: recovery latch could not be saved");
+      sdMountSafeMode = true;
+      sdMountBusy = false;
+      continue;
+    }
+    if (sdMounted && !storage_log::stop(5000)) {
+      Serial.println("SD check deferred: logger is still writing");
+      sdRecheckBusy = true;
+      sdMountSafeMode = true;
+      sdMountBusy = false;
+      continue;
+    }
+    sdMounted = false;
+    sdPathsReady = false;
+    if (sdSelectOk) SD.end();
+    sdSelectOk = false;
+    sdCapacityBytes = 0;
+    mountSdStorage();
+    // Keep the recovery latch set until the logger has opened its file and
+    // finished its one-time migration. Those are SD operations too.
+    bool storageReady = !sdMounted || !sdPathsReady;
+    if (!storageReady) {
+      for (;;) {
+        const storage_log::Stats log = storage_log::stats();
+        if (!log.running) break;
+        if (log.startupComplete) {
+          storageReady = true;
+          break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+      }
+    }
+    if (!storageReady) {
+      Serial.println("SD logger failed before file became ready");
+      sdMountSafeMode = true;
+      sdMountBusy = false;
+      continue;
+    }
+    if (!writeSdMountPending(false)) {
+      Serial.println("SD recovery latch could not be cleared");
+      sdMountSafeMode = true;
+    } else {
+      sdMountSafeMode = false;
+    }
+    sdRecheckBusy = false;
+    sdMountBusy = false;
+  }
+}
+
+static void scheduleSdMount() {
+  if (sdMountBusy.exchange(true)) return;
+  sdRecheckBusy = false;
+  if (!sdMountTaskHandle) {
+    if (xTaskCreate(sdMountTask, "sd_mount", 8192, nullptr, 0,
+                    &sdMountTaskHandle) != pdPASS) {
+      Serial.println("SD mount worker could not start");
+      sdMountBusy = false;
+    }
+  } else {
+    xTaskNotifyGive(sdMountTaskHandle);
+  }
 }
 
 static void serviceStorageClock(uint32_t now) {
   if (now - lastStorageClockCheckMs < 1000) return;
   lastStorageClockCheckMs = now;
-  if (!sdMounted || !sdPathsReady || ota::installing()) return;
+  if (sdMountBusy || sdMountSafeMode || sdRecheckBusy ||
+      !sdMounted || !sdPathsReady || ota::installing()) return;
   if (!storage_log::stats().running &&
       now - lastStorageStartAttemptMs >= 5000) {
     lastStorageStartAttemptMs = now;
@@ -5547,7 +5293,6 @@ static void openPage(Page page) {
   if (previousPage == Page::RefuelPrompt && page != Page::NumberEntry)
     fuelProposalReady = false;
   currentPage = page;
-  logGestureActive = false;
   tyreConfirmHoldMs = 0;
   if (page == Page::FuelCorrection) {
     tripFuelFactorDraftPpm = tripFuelFactorPpm;
@@ -6136,133 +5881,6 @@ static void handleTyreAxleTap(uint8_t axle) {
   ignoreTouchUntilRelease = true;
 }
 
-static bool shiftLogFileRows(int rows) {
-  if (!rows || logFileBusy || logFileError) return false;
-  int64_t target = static_cast<int64_t>(logFileOffset) + rows;
-  if (target < 0) target = 0;
-  const uint32_t lastStart = logFileCacheCount > LOG_LIST_ROWS ?
-                             logFileCacheCount - LOG_LIST_ROWS : 0;
-  if (target > lastStart) target = lastStart;
-  if (static_cast<uint32_t>(target) == logFileOffset) return false;
-  logFileOffset = static_cast<uint32_t>(target);
-  fillLogFileRowsFromCache();
-  return true;
-}
-
-static void pollLogFilesTouch(const TouchPoint &point, bool touched,
-                              uint32_t now) {
-  if (touched && !logGestureActive && inside(point, 30, 424, 155, 40)) {
-    shiftLogFileRows(-LOG_LIST_ROWS);
-    ignoreTouchUntilRelease = true;
-    return;
-  }
-  if (touched && !logGestureActive && inside(point, 255, 424, 155, 40)) {
-    refreshLogFileRows();
-    ignoreTouchUntilRelease = true;
-    return;
-  }
-  if (touched && !logGestureActive && inside(point, 615, 424, 155, 40)) {
-    shiftLogFileRows(LOG_LIST_ROWS);
-    ignoreTouchUntilRelease = true;
-    return;
-  }
-  if (touched) {
-    if (!logGestureActive) {
-      if (!inside(point, 36, LOG_LIST_Y, 728,
-                  LOG_LIST_ROWS * LOG_LIST_ROW_H)) return;
-      logGestureActive = true;
-      logGestureMoved = false;
-      logGestureStartY = point.y;
-      logGestureLastY = point.y;
-      logGestureCarryY = 0;
-      logGestureStartMs = now;
-      logGestureLastScrollMs = now;
-      return;
-    }
-    logGestureCarryY += point.y - logGestureLastY;
-    logGestureLastY = point.y;
-    if (abs(point.y - logGestureStartY) > 12) logGestureMoved = true;
-    if (logGestureMoved && abs(logGestureCarryY) >= LOG_LIST_ROW_H &&
-        now - logGestureLastScrollMs >= 80) {
-      const int dragRows = logGestureCarryY / LOG_LIST_ROW_H;
-      if (shiftLogFileRows(-dragRows))
-        logGestureCarryY -= dragRows * LOG_LIST_ROW_H;
-      logGestureLastScrollMs = now;
-    }
-    return;
-  }
-  if (!logGestureActive) return;
-  const int travel = logGestureLastY - logGestureStartY;
-  const uint32_t duration = now - logGestureStartMs;
-  const bool moved = logGestureMoved;
-  const int tapY = logGestureStartY;
-  logGestureActive = false;
-  if (!moved) {
-    const int row = (tapY - LOG_LIST_Y) / LOG_LIST_ROW_H;
-    if (tapY >= LOG_LIST_Y && row >= 0 && row < logFileRowCount) {
-      snprintf(logViewerName, sizeof(logViewerName), "%s", logFileRows[row].name);
-      refreshLogViewerLatest();
-      openPage(Page::LogViewer);
-    }
-  } else if (duration < 350 && abs(travel) > 45) {
-    const int extra = min(6, max(1, abs(travel) / 35));
-    shiftLogFileRows(travel < 0 ? extra : -extra);
-  }
-}
-
-static void pollLogViewerTouch(const TouchPoint &point, bool touched,
-                               uint32_t now) {
-  if (touched && !logGestureActive && inside(point, 30, 424, 155, 40)) {
-    scrollLogViewer(-LOG_VIEW_ROWS);
-    ignoreTouchUntilRelease = true;
-    return;
-  }
-  if (touched && !logGestureActive && inside(point, 255, 424, 155, 40)) {
-    refreshLogViewerLatest();
-    ignoreTouchUntilRelease = true;
-    return;
-  }
-  if (touched && !logGestureActive && inside(point, 615, 424, 155, 40)) {
-    scrollLogViewer(LOG_VIEW_ROWS);
-    ignoreTouchUntilRelease = true;
-    return;
-  }
-  if (touched) {
-    if (!logGestureActive) {
-      if (!inside(point, 32, LOG_VIEW_Y, 736,
-                  LOG_VIEW_ROWS * LOG_VIEW_ROW_H)) return;
-      logGestureActive = true;
-      logGestureMoved = false;
-      logGestureStartY = point.y;
-      logGestureLastY = point.y;
-      logGestureCarryY = 0;
-      logGestureStartMs = now;
-      logGestureLastScrollMs = now;
-      return;
-    }
-    logGestureCarryY += point.y - logGestureLastY;
-    logGestureLastY = point.y;
-    if (abs(point.y - logGestureStartY) > 12) logGestureMoved = true;
-    if (logGestureMoved && abs(logGestureCarryY) >= LOG_VIEW_ROW_H &&
-        now - logGestureLastScrollMs >= 80) {
-      const int dragRows = logGestureCarryY / LOG_VIEW_ROW_H;
-      if (scrollLogViewer(-dragRows))
-        logGestureCarryY -= dragRows * LOG_VIEW_ROW_H;
-      logGestureLastScrollMs = now;
-    }
-    return;
-  }
-  if (!logGestureActive) return;
-  const int travel = logGestureLastY - logGestureStartY;
-  const uint32_t duration = now - logGestureStartMs;
-  const bool moved = logGestureMoved;
-  logGestureActive = false;
-  if (moved && duration < 350 && abs(travel) > 45) {
-    const int extra = min(10, max(1, abs(travel) / 25));
-    scrollLogViewer(travel < 0 ? extra : -extra);
-  }
-}
-
 static void pollTouch(uint32_t now) {
   if (!touch || now - lastTouchPollMs < 40) return;
   lastTouchPollMs = now;
@@ -6322,9 +5940,7 @@ static void pollTouch(uint32_t now) {
     handleTyreToolbar(0);
     return;
   }
-  const bool logTouchDrag = logGestureActive &&
-      (currentPage == Page::LogFiles || currentPage == Page::LogViewer);
-  bool dimHit = touched && !logTouchDrag && !tyreToolbarPage() &&
+  bool dimHit = touched && !tyreToolbarPage() &&
       inside(point, 620, 15, 160, 70);
   if (dimHit && backlight) {
     clearPinInput();
@@ -6350,7 +5966,7 @@ static void pollTouch(uint32_t now) {
     pollPinTouch(point, touched, now);
     return;
   }
-  if (touched && !logTouchDrag && currentPage != Page::Home &&
+  if (touched && currentPage != Page::Home &&
       !(tyreToolbarPage() && tyrePickMode != TyrePickMode::None) &&
       inside(point, 490, 15, 118, 70)) {
     if (currentPage == Page::Update && ota::installing()) return;
@@ -6361,10 +5977,6 @@ static void pollTouch(uint32_t now) {
       else if (clearJob.phase != ClearPhase::ReadyToSend &&
                clearJob.phase != ClearPhase::WaitingAck) openPage(Page::Diagnostics);
     } else if (currentPage == Page::TripLocationKeyboard) openPage(Page::TripDetail);
-    else if (currentPage == Page::LogViewer) {
-      refreshLogFileRows();
-      openPage(Page::LogFiles);
-    }
     else if (currentPage == Page::LogFiles) openPage(Page::Storage);
     else if (currentPage == Page::TripDetail) openPage(Page::TripEconomy);
     else if (currentPage == Page::NumberEntry) openPage(numberReturnPage);
@@ -6487,45 +6099,18 @@ static void pollTouch(uint32_t now) {
   }
   if (currentPage == Page::Storage) {
     if (touched && inside(point, 40, 275, 160, 54)) {
-      logFileOffset = 0;
-      refreshLogFileRows();
       openPage(Page::LogFiles);
       return;
     }
     if (touched && inside(point, STORAGE_RECHECK_X, STORAGE_RECHECK_Y,
                           STORAGE_RECHECK_W, STORAGE_RECHECK_H)) {
-      if (logScanState.load(std::memory_order_acquire) == LogScanState::Loading) {
-        sdRecheckBusy = true;
-        pageNeedsRedraw = true;
-        ignoreTouchUntilRelease = true;
-        return;
-      }
-      if (sdMounted && !storage_log::stop(5000)) {
-        sdRecheckBusy = true;
-        pageNeedsRedraw = true;
-        ignoreTouchUntilRelease = true;
-        return;
-      }
-      sdRecheckBusy = false;
-      if (sdMounted) SD.end();
-      sdMounted = false;
-      sdSelectOk = false;
-      sdPathsReady = false;
-      sdCapacityBytes = 0;
-      sdFilesystemBytes = 0;
-      sdUsedBytesCached = 0;
-      mountSdStorage();
+      scheduleSdMount();
       pageNeedsRedraw = true;
       ignoreTouchUntilRelease = true;
     }
     return;
   }
   if (currentPage == Page::LogFiles) {
-    pollLogFilesTouch(point, touched, now);
-    return;
-  }
-  if (currentPage == Page::LogViewer) {
-    pollLogViewerTouch(point, touched, now);
     return;
   }
   if (touched && tyreToolbarPage() && tyrePickMode != TyrePickMode::None) {
@@ -7178,7 +6763,9 @@ static void pollTouch(uint32_t now) {
 void setup() {
   Serial.begin(115200);
   delay(200);
+  bootResetReason = esp_reset_reason();
   Serial.printf("FuelDashboard v%s starting\n", APP_VERSION);
+  Serial.printf("Reset reason: %d\n", static_cast<int>(bootResetReason));
   // Touch registers a GPIO interrupt during board->begin(). Install its ISR
   // service before panel interrupts can nest on the 1 KB Arduino IPC stack.
   esp_err_t gpioIsrStatus = gpio_install_isr_service(0);
@@ -7392,23 +6979,39 @@ void setup() {
   diagnosticServer.on("/diag/storage", HTTP_GET, sendStorageDiagnostics);
   diagnosticServer.on("/diag/select-can", HTTP_POST, reassertCanSelector);
   diagnosticServer.on("/diag/reset-can", HTTP_POST, resetCanController);
+  // Bind before any SD work when saved Wi-Fi has started its network stack.
+  // WebServer::begin() closes a prior listener, so do not rebind on connection.
+  if (WiFi.getMode() != WIFI_OFF) {
+    diagnosticServer.begin();
+    diagnosticServerStarted = true;
+    Serial.printf("HTTP bind attempted before SD: internal heap %lu\n",
+                  static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+  }
   canReady = startCan(TWAI_MODE_LISTEN_ONLY);
   canState = canReady ? TWAI_STATE_RUNNING : TWAI_STATE_STOPPED;
   firstCanMs = millis();
   Serial.println(canReady ? "CAN listen-only 250000" : "CAN init failed");
   drawLive();
-  // A faulty card must not mark a new OTA image healthy before storage init.
-  // A missing card is optional and returns from mountSdStorage normally.
-  mountSdStorage();
   bool backlightReady = !pageNeedsRedraw && backlight && backlight->on();
   if (backlightReady && touch && canReady) ota::markBootHealthy();
   else ota::rollbackOnStartupFailure();
+  bool interruptedSdMount = false;
+  if (!readSdMountPending(interruptedSdMount) || interruptedSdMount) {
+    sdMountSafeMode = true;
+    Serial.println("SD automatic mount paused after interrupted check");
+  }
 }
 
 void loop() {
   uint32_t now = millis();
   ota::service();
   serviceDiagnosticServer();
+  static bool initialSdCheckScheduled = false;
+  if (!initialSdCheckScheduled &&
+      (diagnosticServerStarted || now >= 15000)) {
+    initialSdCheckScheduled = true;
+    if (!sdMountSafeMode) scheduleSdMount();
+  }
   now = millis(); // A diagnostic POST may have reasserted the selector.
   if (!ota::installing()) serviceCanSelector(now);
   if (!ota::installing()) serviceCan(now);
@@ -7467,7 +7070,6 @@ void loop() {
   }
   now = millis();
   pollTouch(now);
-  serviceLogFileScan();
   advanceKeyFlash(now);
   serviceStorageClock(now);
   if ((tripDirty || tripExtrasDirty || anchorsDirty) && !ota::installing() &&

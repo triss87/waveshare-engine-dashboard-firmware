@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.43.1 — 2026-12-02
+
+- Move SD mount and RECHECK into a low-priority task after the display and HTTP startup; a stalled card no longer blocks the dashboard loop. An interrupted SD check pauses automatic mounting on the next boot until RECHECK is tapped.
+- Remove the SD total/free-space calculation from mount and RECHECK. On the 128 GB card it invokes a FAT free-cluster scan. Show card capacity without claiming a free-space figure.
+- Add mount duration, ESP32 reset reason, internal heap and SD recovery status to `/diag/storage`. Create one persistent binary log file at mount and show its cached status in STORAGE → LOGS without listing or decoding entries. Keep the whole-kilometre trigger from v0.43.0.
+
 ## 0.43.0 — 2026-12-02
 
 - Replace CSV odometer logging with versioned fixed-size binary files: a 16-byte file header followed by one 16-byte record per observed whole-kilometre crossing. Each record holds the UTC time, raw LIFESPAN odometer, raw LIFESPAN total fuel or a missing-value marker, and uptime.
