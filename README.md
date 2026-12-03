@@ -2,9 +2,9 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.52.0**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. Point to Point 2 no longer writes a trip record when reset; Refuel Trip and Point to Point 1 still do. Home page 2 opens CONNECTIONS for separate UPDATE and WIFI cards. See `releases/v0.52.0/TEST_RECORD.md` for build and on-device verification.
+Current firmware version: **v0.52.1**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. Buttons and card corners now use a consistent rounded style without decorative card tabs. The CAN and SD dots use pure green and red. See `releases/v0.52.1/TEST_RECORD.md` for build and on-device verification.
 
-The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.52.0 release record take precedence for the present interface.
+The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.52.1 release record take precedence for the present interface.
 
 ## Fuel correction from saved refills (v0.51.0)
 

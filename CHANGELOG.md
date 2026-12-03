@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.52.1 — 2026-12-03
+
+- Give interactive controls the rounded outline style used by the Home PREV/NEXT buttons while retaining their labels, sizes, and touch areas.
+- Round card corners throughout the interface and remove decorative colour tabs from card edges. The unit group bars in Tyre Management remain as navigation labels.
+- Use bright pure green (`#00FF00`) and red (`#FF0000`) for the CAN and SD indicator centres. The LCD uses RGB565 without an alpha channel.
+
 ## 0.52.0 — 2026-12-03
 
 - Stop writing Point to Point 2 resets to `tripdata.bin`. Refuel Trip and Point to Point 1 keep their trip records. Current and entered-odometer resets still preserve their counters, location clearing, and restart recovery.
