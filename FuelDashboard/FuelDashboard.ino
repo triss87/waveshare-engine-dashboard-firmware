@@ -47,7 +47,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.51.0";
+static constexpr char APP_VERSION[] = "0.51.1";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -644,6 +644,7 @@ static uint32_t lastDrawMs = 0;
 static uint32_t lastTripCardsDrawMs = 0;
 static uint32_t lastDefAccumDrawMs = 0;
 static int8_t lastCanDotState = -1;
+static int8_t lastSdDotState = -1;
 static uint32_t lastSerialMs = 0;
 static float fuelLph = 0;
 static float speedKmH = 0;
@@ -736,6 +737,16 @@ static void fillCircle(int cx, int cy, int radius, uint16_t color) {
     while (dx * dx + dy * dy > radius * radius) --dx;
     fillRect(cx - dx, cy + dy, 2 * dx + 1, 1, color);
   }
+}
+
+static void drawPageDots(int centerX, int centerY, uint8_t current,
+                         uint8_t count) {
+  if (!count || current >= count) return;
+  constexpr int spacing = 24;
+  const int firstX = centerX - (static_cast<int>(count) - 1) * spacing / 2;
+  for (uint8_t page = 0; page < count; ++page)
+    fillCircle(firstX + page * spacing, centerY,
+               page == current ? 8 : 5, page == current ? CYAN : MUTED);
 }
 
 static void drawChar(int x, int y, char ch, int scale, uint16_t color) {
@@ -1112,26 +1123,43 @@ static bool canDotVisible() {
   return !(tyreToolbarPage() && tyrePickMode != TyrePickMode::None);
 }
 
-static void drawCanDot(uint32_t now) {
+static int headerTitleScale() {
+  return strlen(pageTitle(currentPage)) > 23 ? 2 : 3;
+}
+
+static int headerCanDotX() {
+  return min(450, 36 + static_cast<int>(strlen(pageTitle(currentPage))) *
+                    6 * headerTitleScale());
+}
+
+static void drawStatusDots(uint32_t now) {
   if (!canDotVisible()) {
     lastCanDotState = -1;
+    lastSdDotState = -1;
     return;
   }
-  const int x = min(469, 36 + static_cast<int>(strlen(pageTitle(currentPage))) * 18);
-  fillRect(x - 10, 20, 21, 21, BG);
-  fillCircle(x, 30, 9, MUTED);
+  const int canX = headerCanDotX();
+  const int sdX = canX + 25;
+  fillRect(canX - 10, 20, 21, 21, BG);
+  fillCircle(canX, 30, 9, MUTED);
   const bool receiving = canTrafficFresh(now);
-  fillCircle(x, 30, 7, receiving ? GREEN : RED);
+  fillCircle(canX, 30, 7, receiving ? GREEN : RED);
+  fillRect(sdX - 10, 20, 21, 21, BG);
+  fillCircle(sdX, 30, 9, MUTED);
+  const bool mounted = sdMounted.load();
+  fillCircle(sdX, 30, 7, mounted ? GREEN : RED);
   lastCanDotState = receiving ? 1 : 0;
+  lastSdDotState = mounted ? 1 : 0;
 }
 
 static void drawHeader() {
   const bool selectingTyres = tyreToolbarPage() && tyrePickMode != TyrePickMode::None;
-  if (!selectingTyres) drawText(24, 19, pageTitle(currentPage), 3, WHITE);
-  drawCanDot(millis());
+  if (!selectingTyres)
+    drawText(24, 19, pageTitle(currentPage), headerTitleScale(), WHITE);
+  drawStatusDots(millis());
   const char *subtitle = currentPage == Page::Home ?
-                         (homePage == 0 ? "SELECT AN AREA / PAGE 1 OF 2" :
-                          "MORE AREAS / PAGE 2 OF 2") :
+                         (homePage == 0 ? "SELECT AN AREA" :
+                          "MORE AREAS") :
                          currentPage == Page::TripEconomy ?
                          "TAP A CARD TO VIEW DETAILS" :
                          currentPage == Page::TripDetail ?
@@ -1145,8 +1173,8 @@ static void drawHeader() {
                          currentPage == Page::UdaDetail ? "UDA REPORTED MODE / CIRCUIT STATUS" :
                          currentPage == Page::TyreManagement ?
                          (tyreOverviewPage == 0 ?
-                          "PAGE 1/2 / STEER, DRIVE, TRAILER 1" :
-                          "PAGE 2/2 / DOLLY, TRAILER 2") :
+                          "STEER, DRIVE, TRAILER 1" :
+                          "DOLLY, TRAILER 2") :
                          currentPage == Page::TyreUnit ?
                          "Crayon and Helmet mode" :
                          currentPage == Page::TyreDetail ?
@@ -1264,8 +1292,7 @@ static void drawHomeStatic() {
            homePage == 0 ? MUTED : CYAN);
   drawText(609, HOME_NAV_Y + 39, "NEXT >", 3,
            homePage == 1 ? MUTED : CYAN);
-  drawText(340, HOME_NAV_Y + 43,
-           homePage == 0 ? "PAGE 1 / 2" : "PAGE 2 / 2", 2, WHITE);
+  drawPageDots(400, HOME_NAV_Y + HOME_NAV_H / 2, homePage, 2);
 }
 
 static void formatTripFuelFactor(uint32_t ppm, char *out, size_t size) {
@@ -1995,12 +2022,8 @@ static void drawEnginePickerStatic() {
                 ENGINE_PICKER_NAV_W - 6, ENGINE_PICKER_NAV_H - 6, 7, BG);
   drawText(609, ENGINE_PICKER_NAV_Y + 49, "NEXT >", 3,
            hasNext ? CYAN : MUTED);
-  char pageLabel[20];
-  snprintf(pageLabel, sizeof(pageLabel), "PAGE %u / %u",
-           static_cast<unsigned>(enginePickerPage + 1),
-           static_cast<unsigned>(ENGINE_PICKER_PAGE_COUNT));
-  drawText((W - static_cast<int>(strlen(pageLabel)) * 12) / 2,
-           ENGINE_PICKER_NAV_Y + 53, pageLabel, 2, WHITE);
+  drawPageDots(400, ENGINE_PICKER_NAV_Y + ENGINE_PICKER_NAV_H / 2,
+               enginePickerPage, ENGINE_PICKER_PAGE_COUNT);
 }
 
 static uint8_t diagViewIndex(DiagView view) { return static_cast<uint8_t>(view); }
@@ -2564,8 +2587,8 @@ static void drawTyreOverviewNav() {
            tyreOverviewPage == 0 ? MUTED : WHITE);
   drawText(686, TYRE_PAGE_NAV_Y + 25, "NEXT", 2,
            tyreOverviewPage == 1 ? MUTED : WHITE);
-  drawText(352, TYRE_PAGE_NAV_Y + 22,
-           tyreOverviewPage == 0 ? "PAGE 1/2" : "PAGE 2/2", 2, WHITE);
+  drawPageDots(400, TYRE_PAGE_NAV_Y + TYRE_PAGE_NAV_H / 2,
+               tyreOverviewPage, 2);
 }
 
 static void drawTyreStatic() {
@@ -3464,9 +3487,10 @@ static void drawLive() {
   if (fullRedraw) {
     drawPageStatic();
   }
-  const bool canDotDue = canDotVisible() &&
-                         lastCanDotState != (canTrafficFresh(now) ? 1 : 0);
-  if (canDotDue) drawCanDot(now);
+  const bool statusDotsDue = canDotVisible() &&
+      (lastCanDotState != (canTrafficFresh(now) ? 1 : 0) ||
+       lastSdDotState != (sdMounted.load() ? 1 : 0));
+  if (statusDotsDue) drawStatusDots(now);
   const bool defAccumDue = currentPage == Page::Aftertreatment &&
                            (fullRedraw || now - lastDefAccumDrawMs >= 1000);
   if (defAccumDue) {
@@ -3538,7 +3562,7 @@ static void drawLive() {
              currentPage == Page::WifiKeyboard) {
     flushRows(110, 265);
   }
-  if (canDotDue) flushRows(20, 21);
+  if (statusDotsDue) flushRows(20, 21);
 }
 
 static void sendCanDiagnostics() {

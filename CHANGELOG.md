@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.51.1 — 2026-12-03
+
+- Show SD mount state as a second green/red dot beside the CAN traffic dot. The two dots refresh when their states change and remain hidden while selecting tyres.
+- Replace numeric page labels with centered pagination dots on Home, Engine parameter selection, and the Tyre Management overview. The active page dot is larger; PREV/NEXT controls keep their existing layout and touch areas.
+
 ## 0.51.0 — 2026-12-03
 
 - Rebuild automatic fuel correction from verified `tripdata.bin` history. A bounded SD worker scan deduplicates revised trip records, pairs successive same-level full refills, includes logged top-ups, and calculates a weighted pump/ECM factor. Turning auto correction back on rescans entries saved while it was off. Fewer than two full refill boundaries keep the active factor unchanged.

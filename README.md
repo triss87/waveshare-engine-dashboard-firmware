@@ -2,9 +2,9 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.51.0**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. This release rebuilds Auto Fuel Correction from saved full-refill history and adds logged partial top-ups. See `releases/v0.51.0/TEST_RECORD.md` for build and on-device verification.
+Current firmware version: **v0.51.1**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. The header now shows CAN traffic and SD mount dots, and the Home, Engine parameter, and Tyre Management pagers use dots with a larger dot for the current page. See `releases/v0.51.1/TEST_RECORD.md` for build and on-device verification.
 
-The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.51.0 release record take precedence for the present interface.
+The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.51.1 release record take precedence for the present interface.
 
 ## Fuel correction from saved refills (v0.51.0)
 
