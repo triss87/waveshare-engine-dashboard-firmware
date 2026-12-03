@@ -2,9 +2,9 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.54.0**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. UDA TOOLS has full-size cards for CONNECT, CLICK TEST / AIR SOLENOID, DOSE SAMPLING, and the same live UDA STATUS card shown in Aftertreatment. CONNECT and CLICK TEST are in-place controls awaiting the future tool; they do not send commands or claim a connection yet. See `releases/v0.54.0/TEST_RECORD.md` for build and on-device verification.
+Current firmware version: **v0.54.1**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. UDA TOOLS has full-size 3D cards for CONNECT, CLICK TEST / AIR SOLENOID, DOSE SAMPLING, and the same live UDA STATUS card shown in Aftertreatment. CLICK TEST and DOSE SAMPLING are dimmed and disabled until the future external tool connects. CONNECT does not claim a connection without a verified handshake. See `releases/v0.54.1/TEST_RECORD.md` for build and on-device verification.
 
-The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.54.0 release record take precedence for the present interface.
+The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.54.1 release record take precedence for the present interface.
 
 ## Fuel correction from saved refills (v0.51.0)
 
@@ -25,7 +25,7 @@ From STORAGE, tap LOGS to see the single `odometer-v1.bin` file and its cached s
 
 To download the log over the LCD's local Wi-Fi, run `python tools/download_odometer.py --host <LCD-IP> --output <output.bin>` on a computer on the same network. The tool reads `GET /diag/log/odometer?offset=N` in 512-byte chunks, validates the ODO1 header, and saves a snapshot of the file. The endpoint does not provide internet access or authentication; use it only on a trusted local network.
 
-Home has two pages of four folders. Page 1 contains **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Page 2 contains **Connection**, **Tyre Management**, **Storage**, and **Settings**. Connection opens **Update** for OTA releases and **WiFi** for network setup. Trip & Economy has Refuel Trip, two Point to Point counters, and Lifespan; Engine has configurable live windows. Aftertreatment has NOx, DEF, and UDA status readings plus a UDA TOOLS button. UDA TOOLS contains a disconnected CONNECT control, an inactive CLICK TEST / AIR SOLENOID control, a DOSE SAMPLING placeholder folder, and the same live UDA STATUS card as Aftertreatment. Diagnostics displays faults, saved scan History, and a deliberate clear menu. The house icon returns to Home; nested pages show a back arrow. The Zzz icon dims the backlight, and the next touch wakes it. CAN monitoring and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
+Home has two pages of four folders. Page 1 contains **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Page 2 contains **Connection**, **Tyre Management**, **Storage**, and **Settings**. Connection opens **Update** for OTA releases and **WiFi** for network setup. Trip & Economy has Refuel Trip, two Point to Point counters, and Lifespan; Engine has configurable live windows. Aftertreatment has NOx, DEF, and UDA status readings plus a UDA TOOLS button. UDA TOOLS contains a disconnected CONNECT control, dimmed CLICK TEST / AIR SOLENOID and DOSE SAMPLING cards that are disabled until the external tool connects, and the same live UDA STATUS card as Aftertreatment. Diagnostics displays faults, saved scan History, and a deliberate clear menu. The house icon returns to Home; nested pages show a back arrow. The Zzz icon dims the backlight, and the next touch wakes it. CAN monitoring and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
 
 ## Aftertreatment (v0.9.0)
 

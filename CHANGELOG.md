@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.54.1 — 2026-12-03
+
+- Use the same 3D card treatment for CONNECT and CLICK TEST as the other UDA TOOLS cards, and centre the large connection dot in the open area of CONNECT.
+- Dim and disable CLICK TEST and DOSE SAMPLING while the external UDA tool is disconnected. Keep UDA STATUS available for live viewing.
+
 ## 0.54.0 — 2026-12-03
 
 - Match the four UDA TOOLS cards to the Aftertreatment card dimensions. Show the same live UDA STATUS card in both places, with the same tap route to its detail page.

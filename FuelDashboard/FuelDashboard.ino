@@ -47,7 +47,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.54.0";
+static constexpr char APP_VERSION[] = "0.54.1";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -63,7 +63,9 @@ static Page udaDetailReturnPage = Page::Aftertreatment;
 // The external tool protocol has not been implemented. Only a verified tool
 // acknowledgement may change this state to connected in a future revision.
 static bool udaToolConnected = false;
-enum class UdaToolNotice : uint8_t { None, ConnectUnavailable, ClickUnavailable };
+enum class UdaToolNotice : uint8_t {
+  None, ConnectUnavailable, ClickUnavailable, DoseUnavailable
+};
 static UdaToolNotice udaToolNotice = UdaToolNotice::None;
 static uint8_t homePage = 0; // Two pages of four equal Home slots.
 static uint8_t selectedTyre = 1; // Stable number used by each tyre's own folder.
@@ -748,6 +750,27 @@ static void drawCard3D(int x, int y, int w, int h) {
     fillRect(x + 3, y + radius + 1, 1, h - 2 * radius - 2, CARD_GLOSS);
     fillRect(x + radius, y + h - 4, w - 2 * radius, 1, CARD_INNER_SHADOW);
     fillRect(x + w - 4, y + radius, 1, h - 2 * radius, CARD_INNER_SHADOW);
+  }
+}
+
+// Blend a completed card toward the page background to show that its action
+// is unavailable. This keeps the bevel and text visible at half opacity.
+static void dimCard(int x, int y, int w, int h) {
+  if (!pixels) return;
+  const int x0 = max(0, x), y0 = max(0, y);
+  const int x1 = min(W, x + w), y1 = min(H, y + h);
+  const uint8_t bgR = (BG >> 11) & 0x1F;
+  const uint8_t bgG = (BG >> 5) & 0x3F;
+  const uint8_t bgB = BG & 0x1F;
+  for (int yy = y0; yy < y1; ++yy) {
+    uint16_t *row = pixels + yy * W;
+    for (int xx = x0; xx < x1; ++xx) {
+      const uint16_t foreground = row[xx];
+      const uint8_t red = (((foreground >> 11) & 0x1F) + bgR) / 2;
+      const uint8_t green = (((foreground >> 5) & 0x3F) + bgG) / 2;
+      const uint8_t blue = ((foreground & 0x1F) + bgB) / 2;
+      row[xx] = (red << 11) | (green << 5) | blue;
+    }
   }
 }
 
@@ -1990,27 +2013,35 @@ static void drawAftertreatmentStatic() {
 }
 
 static void drawUdaToolsStatic() {
-  drawOutlineButton(20, 103, 370, 132, CYAN);
+  drawCard3D(20, 103, 370, 132);
   drawText(38, 127, udaToolConnected ? "CONNECTED" : "CONNECT", 3, CYAN);
   drawText(38, 181, "EXTERNAL UDA TOOL", 2, MUTED);
   drawText(38, 211,
            udaToolNotice == UdaToolNotice::ConnectUnavailable ?
            "TOOL NOT CONFIGURED" : "TAP TO CONNECT", 1, MUTED);
-  fillCircle(349, 146, 21, MUTED);
-  fillCircle(349, 146, 18,
+  fillCircle(314, 169, 21, MUTED);
+  fillCircle(314, 169, 18,
              udaToolConnected ? STATUS_DOT_GREEN : STATUS_DOT_RED);
 
-  drawOutlineButton(410, 103, 370, 132, GREEN);
+  drawCard3D(410, 103, 370, 132);
   drawText(428, 127, "CLICK TEST", 3, GREEN);
   drawText(428, 181, "AIR SOLENOID", 2, MUTED);
   drawText(428, 211,
            udaToolNotice == UdaToolNotice::ClickUnavailable ?
-           "TEST NOT CONFIGURED" : "TAP TO TEST", 1, MUTED);
+           (udaToolConnected ? "TEST NOT CONFIGURED" : "CONNECT TOOL FIRST") :
+           udaToolConnected ? "TEST NOT CONFIGURED" : "REQUIRES CONNECTION",
+           1, MUTED);
+  if (!udaToolConnected) dimCard(410, 103, 370, 132);
 
   drawCard3D(20, 243, 370, 132);
   drawText(38, 267, "DOSE SAMPLING", 3, AMBER);
-  drawText(38, 327, "PLACEHOLDER", 2, MUTED);
+  drawText(38, 327,
+           udaToolNotice == UdaToolNotice::DoseUnavailable ?
+           "CONNECT TOOL FIRST" :
+           udaToolConnected ? "PLACEHOLDER" : "REQUIRES CONNECTION",
+           2, MUTED);
   drawText(352, 298, ">", 3, AMBER);
+  if (!udaToolConnected) dimCard(20, 243, 370, 132);
   drawUdaStatusCardStatic();
 }
 
@@ -8408,7 +8439,12 @@ static void pollTouch(uint32_t now) {
         pageNeedsRedraw = true;
       }
     } else if (inside(point, 20, 243, 370, 132)) {
-      openPage(Page::UdaDoserSampling);
+      if (udaToolConnected) {
+        openPage(Page::UdaDoserSampling);
+      } else if (udaToolNotice != UdaToolNotice::DoseUnavailable) {
+        udaToolNotice = UdaToolNotice::DoseUnavailable;
+        pageNeedsRedraw = true;
+      }
     } else if (inside(point, 410, 243, 370, 132)) {
       udaDetailReturnPage = Page::UdaTools;
       openPage(Page::UdaDetail);
