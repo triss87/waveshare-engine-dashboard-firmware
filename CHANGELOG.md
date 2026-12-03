@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.53.0 — 2026-12-03
+
+- Make Aftertreatment's UDA TOOLS button open its own folder rather than the UDA STATUS detail.
+- Add four cards in UDA TOOLS: CONNECT, CLICK AIR SOLENOID, DOSER SAMPLING, and UDA STATUS. The first three open empty placeholder folders; UDA STATUS opens the existing live status detail.
+- Preserve the Aftertreatment UDA STATUS card and route Back through the folder that opened each page. No solenoid, dosing, or other actuator commands are added.
+
 ## 0.52.1 — 2026-12-03
 
 - Give interactive controls the rounded outline style used by the Home PREV/NEXT buttons while retaining their labels, sizes, and touch areas.

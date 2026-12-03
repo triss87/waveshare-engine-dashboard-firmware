@@ -2,9 +2,9 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.52.1**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. Buttons and card corners now use a consistent rounded style without decorative card tabs. The CAN and SD dots use pure green and red. See `releases/v0.52.1/TEST_RECORD.md` for build and on-device verification.
+Current firmware version: **v0.53.0**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. Aftertreatment's UDA TOOLS button now opens a four-card folder with CONNECT, CLICK AIR SOLENOID, DOSER SAMPLING, and UDA STATUS. The first three are empty placeholders; the fourth opens the existing status detail. See `releases/v0.53.0/TEST_RECORD.md` for build and on-device verification.
 
-The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.52.1 release record take precedence for the present interface.
+The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.53.0 release record take precedence for the present interface.
 
 ## Fuel correction from saved refills (v0.51.0)
 
@@ -25,7 +25,7 @@ From STORAGE, tap LOGS to see the single `odometer-v1.bin` file and its cached s
 
 To download the log over the LCD's local Wi-Fi, run `python tools/download_odometer.py --host <LCD-IP> --output <output.bin>` on a computer on the same network. The tool reads `GET /diag/log/odometer?offset=N` in 512-byte chunks, validates the ODO1 header, and saves a snapshot of the file. The endpoint does not provide internet access or authentication; use it only on a trusted local network.
 
-Home has two pages of four folders. Page 1 contains **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Page 2 contains **Connection**, **Tyre Management**, **Storage**, and **Settings**. Connection opens **Update** for OTA releases and **WiFi** for network setup. Trip & Economy has Refuel Trip, two Point to Point counters, and Lifespan; Engine has configurable live windows. Aftertreatment has NOx, DEF, and UDA status readings plus a UDA TOOLS button. Diagnostics displays faults, saved scan History, and a deliberate clear menu. The house icon returns to Home; nested pages show a back arrow. The Zzz icon dims the backlight, and the next touch wakes it. CAN monitoring and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
+Home has two pages of four folders. Page 1 contains **Trip & Economy**, **Engine**, **Aftertreatment**, and **Diagnostics**. Page 2 contains **Connection**, **Tyre Management**, **Storage**, and **Settings**. Connection opens **Update** for OTA releases and **WiFi** for network setup. Trip & Economy has Refuel Trip, two Point to Point counters, and Lifespan; Engine has configurable live windows. Aftertreatment has NOx, DEF, and UDA status readings plus a UDA TOOLS button. UDA TOOLS contains three empty placeholder folders and a UDA STATUS card for the existing live status detail. Diagnostics displays faults, saved scan History, and a deliberate clear menu. The house icon returns to Home; nested pages show a back arrow. The Zzz icon dims the backlight, and the next touch wakes it. CAN monitoring and trip accumulation continue regardless of the open screen, except during installation while flash is being written.
 
 ## Aftertreatment (v0.9.0)
 

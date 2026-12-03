@@ -47,7 +47,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.52.1";
+static constexpr char APP_VERSION[] = "0.53.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -55,9 +55,11 @@ enum class Page : uint8_t {
   Connections, Update, Storage, LogFiles,
   Settings, FuelCorrection, RefuelPrompt, TripResetChoice, TyreSettings, ScreenLock, NumberEntry,
   WifiScan, WifiKeyboard,
-  Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm
+  Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm,
+  UdaTools, UdaConnect, UdaClickAirSolenoid, UdaDoserSampling
 };
 static Page currentPage = Page::Home;
+static Page udaDetailReturnPage = Page::Aftertreatment;
 static uint8_t homePage = 0; // Two pages of four equal Home slots.
 static uint8_t selectedTyre = 1; // Stable number used by each tyre's own folder.
 static uint8_t selectedTyreUnit = 0; // Prime mover, trailer 1, dolly, trailer 2.
@@ -1080,6 +1082,10 @@ static const char *pageTitle(Page page) {
     case Page::EnginePicker: return "SELECT PARAMETER";
     case Page::Aftertreatment: return "AFTERTREATMENT";
     case Page::UdaDetail: return "UDA STATUS";
+    case Page::UdaTools: return "UDA TOOLS";
+    case Page::UdaConnect: return "CONNECT";
+    case Page::UdaClickAirSolenoid: return "CLICK AIR SOLENOID";
+    case Page::UdaDoserSampling: return "DOSER SAMPLING";
     case Page::TyreManagement: return "TYRE MANAGEMENT";
     case Page::TyreUnit: return tyreUnitName(selectedTyreUnit);
     case Page::TyreDetail: {
@@ -1180,6 +1186,11 @@ static void drawHeader() {
                          currentPage == Page::Engine ? "TAP WINDOW TO CHOOSE PARAMETER" :
                          currentPage == Page::Aftertreatment ? "LIVE NOx / DEF / UDA STATUS" :
                          currentPage == Page::UdaDetail ? "UDA REPORTED MODE / CIRCUIT STATUS" :
+                         currentPage == Page::UdaTools ? "CHOOSE A UDA FOLDER" :
+                         (currentPage == Page::UdaConnect ||
+                          currentPage == Page::UdaClickAirSolenoid ||
+                          currentPage == Page::UdaDoserSampling) ?
+                         "PLACEHOLDER / NO CONTROLS YET" :
                          currentPage == Page::TyreManagement ?
                          (tyreOverviewPage == 0 ?
                           "STEER, DRIVE, TRAILER 1" :
@@ -1229,6 +1240,10 @@ static void drawHeader() {
                 currentPage == Page::Update ||
                 currentPage == Page::EnginePicker ||
                 currentPage == Page::UdaDetail ||
+                currentPage == Page::UdaTools ||
+                currentPage == Page::UdaConnect ||
+                currentPage == Page::UdaClickAirSolenoid ||
+                currentPage == Page::UdaDoserSampling ||
                 currentPage == Page::FuelCorrection ||
                 currentPage == Page::RefuelPrompt ||
                 currentPage == Page::TripResetChoice ||
@@ -1967,6 +1982,28 @@ static void drawAftertreatmentStatic() {
   drawText(300, 410, "FROM UDA RATE", 1, MUTED);
   drawOutlineButton(545, 399, 235, 74, CYAN);
   drawText(581, 425, "UDA TOOLS", 3, CYAN);
+}
+
+static void drawUdaToolsStatic() {
+  drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[0],
+                 "CONNECT", "PLACEHOLDER", CYAN);
+  // This long title uses the smaller text size inside the same card shape.
+  const int x = HOME_TILE_X[1];
+  const int y = HOME_TILE_Y[0];
+  drawCard3D(x, y, HOME_TILE_W, HOME_TILE_H);
+  drawText(x + 20, y + 32, "CLICK AIR SOLENOID", 2, GREEN);
+  drawText(x + 20, y + 76, "PLACEHOLDER", 2, MUTED);
+  drawText(x + HOME_TILE_W - 38, y + 58, ">", 3, GREEN);
+  drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1],
+                 "DOSER SAMPLING", "PLACEHOLDER", AMBER);
+  drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1],
+                 "UDA STATUS", "REPORTED MODE / CIRCUIT", WHITE);
+}
+
+static void drawUdaPlaceholderStatic() {
+  drawCard3D(20, 108, 760, 270);
+  drawText(42, 146, "EMPTY FOLDER", 3, CYAN);
+  drawText(42, 210, "NO CONTROLS ADDED YET", 2, MUTED);
 }
 
 static void drawDefAccumulatedLive() {
@@ -3105,6 +3142,10 @@ static void drawPageStatic() {
   else if (currentPage == Page::TripLocationKeyboard) { /* Keyboard below. */ }
   else if (currentPage == Page::Aftertreatment) drawAftertreatmentStatic();
   else if (currentPage == Page::UdaDetail) drawUdaDetailStatic();
+  else if (currentPage == Page::UdaTools) drawUdaToolsStatic();
+  else if (currentPage == Page::UdaConnect ||
+           currentPage == Page::UdaClickAirSolenoid ||
+           currentPage == Page::UdaDoserSampling) drawUdaPlaceholderStatic();
   else if (currentPage == Page::Engine) drawEngineStatic();
   else if (currentPage == Page::EnginePicker) drawEnginePickerStatic();
   else if (currentPage == Page::Diagnostics) drawDiagStatic();
@@ -7561,7 +7602,11 @@ static void pollTouch(uint32_t now) {
       openPage(tyreConfirmReturnPage);
     }
     else if (currentPage == Page::TyreDetail) openPage(tyreDetailReturnPage);
-    else if (currentPage == Page::UdaDetail) openPage(Page::Aftertreatment);
+    else if (currentPage == Page::UdaDetail) openPage(udaDetailReturnPage);
+    else if (currentPage == Page::UdaTools) openPage(Page::Aftertreatment);
+    else if (currentPage == Page::UdaConnect ||
+             currentPage == Page::UdaClickAirSolenoid ||
+             currentPage == Page::UdaDoserSampling) openPage(Page::UdaTools);
     else if (currentPage == Page::TyreUnit) openPage(Page::TyreManagement);
     else if (currentPage == Page::DiagnosticsClear ||
                currentPage == Page::DiagnosticsHistoryDetail) openPage(Page::Diagnostics);
@@ -8329,6 +8374,25 @@ static void pollTouch(uint32_t now) {
     }
     return;
   }
+  if (currentPage == Page::UdaTools) {
+    if (!touched) return;
+    const Page targets[4] = {
+        Page::UdaConnect, Page::UdaClickAirSolenoid,
+        Page::UdaDoserSampling, Page::UdaDetail};
+    for (uint8_t slot = 0; slot < 4; ++slot) {
+      const int x = HOME_TILE_X[slot % 2];
+      const int y = HOME_TILE_Y[slot / 2];
+      if (!inside(point, x, y, HOME_TILE_W, HOME_TILE_H)) continue;
+      if (targets[slot] == Page::UdaDetail)
+        udaDetailReturnPage = Page::UdaTools;
+      openPage(targets[slot]);
+      break;
+    }
+    return;
+  }
+  if (currentPage == Page::UdaConnect ||
+      currentPage == Page::UdaClickAirSolenoid ||
+      currentPage == Page::UdaDoserSampling) return;
   if (currentPage == Page::Aftertreatment) {
     bool hit = touched && inside(point, 190, 337, 180, 34);
     if (hit) {
@@ -8350,9 +8414,11 @@ static void pollTouch(uint32_t now) {
         defResetHoldMs = 0;
         defResetLatched = false;
       }
-      if (touched && (inside(point, 410, 243, 370, 132) ||
-                      inside(point, 545, 399, 235, 74)))
+      if (touched && inside(point, 410, 243, 370, 132)) {
+        udaDetailReturnPage = Page::Aftertreatment;
         openPage(Page::UdaDetail);
+      } else if (touched && inside(point, 545, 399, 235, 74))
+        openPage(Page::UdaTools);
     }
     return;
   }
