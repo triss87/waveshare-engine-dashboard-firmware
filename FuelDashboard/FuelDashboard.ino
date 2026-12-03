@@ -48,7 +48,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.47.0";
+static constexpr char APP_VERSION[] = "0.48.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -583,6 +583,10 @@ static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
 }
 static const uint16_t BG = rgb565(10, 17, 31);
 static const uint16_t CARD = rgb565(24, 35, 55);
+static const uint16_t CARD_HIGHLIGHT = rgb565(75, 96, 120);
+static const uint16_t CARD_GLOSS = rgb565(100, 119, 140);
+static const uint16_t CARD_SHADOW = rgb565(5, 10, 20);
+static const uint16_t CARD_INNER_SHADOW = rgb565(11, 21, 37);
 static const uint16_t WHITE = rgb565(242, 247, 253);
 static const uint16_t MUTED = rgb565(158, 176, 199);
 static const uint16_t CYAN = rgb565(51, 209, 223);
@@ -621,6 +625,23 @@ static void fillRoundRect(int x, int y, int w, int h, int radius, uint16_t color
     fillRect(x + inset, y + row, w - 2 * inset, 1, color);
     fillRect(x + inset, y + h - row - 1, w - 2 * inset, 1, color);
   }
+}
+
+// Bevel only the perimeter. Live gauges still clear their centres with CARD.
+static void drawCard3D(int x, int y, int w, int h) {
+  if (w < 16 || h < 16) {
+    fillRect(x, y, w, h, CARD);
+    return;
+  }
+  fillRoundRect(x, y, w, h, 6, CARD);
+  fillRect(x + 6, y, w - 12, 2, CARD_HIGHLIGHT);
+  fillRect(x, y + 6, 2, h - 12, CARD_HIGHLIGHT);
+  fillRect(x + w - 2, y + 6, 2, h - 12, CARD_SHADOW);
+  fillRect(x + 6, y + h - 2, w - 12, 2, CARD_SHADOW);
+  fillRect(x + 7, y + 3, w - 14, 1, CARD_GLOSS);
+  fillRect(x + 3, y + 7, 1, h - 14, CARD_GLOSS);
+  fillRect(x + 6, y + h - 4, w - 12, 1, CARD_INNER_SHADOW);
+  fillRect(x + w - 4, y + 6, 1, h - 12, CARD_INNER_SHADOW);
 }
 
 static void fillCircle(int cx, int cy, int radius, uint16_t color) {
@@ -912,7 +933,7 @@ static void drawPinScreen() {
   fillRect(620, 15, 160, 70, CYAN);
   fillRect(623, 18, 154, 64, CARD);
   drawDimIcon();
-  fillRoundRect(160, 101, 480, 350, 9, CARD);
+  drawCard3D(160, 101, 480, 350);
   if (pinUiState == PinUiState::StorageError) {
     drawText(203, 155, "PIN STORAGE ERROR", 3, AMBER);
     drawText(204, 209, "ACCESS LOCKED", 2, WHITE);
@@ -1111,7 +1132,7 @@ static constexpr int STORAGE_RECHECK_H = 38;
 static void drawFolderCard(int x, int y, const char *title, const char *description,
                            uint16_t accent) {
   fillRect(x + 18, y, 102, 8, accent);
-  fillRect(x, y + 8, HOME_TILE_W, HOME_TILE_H - 8, CARD);
+  drawCard3D(x, y + 8, HOME_TILE_W, HOME_TILE_H - 8);
   drawText(x + 20, y + 25, title, 3, accent);
   drawText(x + 20, y + 76, description, 2, MUTED);
   drawText(x + HOME_TILE_W - 38, y + 58, ">", 3, accent);
@@ -1168,7 +1189,7 @@ static void drawSettingsHubStatic() {
 }
 
 static void drawScreenLockStatic() {
-  fillRoundRect(160, 101, 480, 350, 9, CARD);
+  drawCard3D(160, 101, 480, 350);
   if (lockSettingsFlow == LockSettingsFlow::None) {
     drawText(211, 137, pinLockEnabled ? "SCREEN LOCK ON" : "SCREEN LOCK OFF", 3,
              pinLockEnabled ? GREEN : AMBER);
@@ -1188,7 +1209,7 @@ static void drawScreenLockStatic() {
 }
 
 static void drawTyreSettingsStatic() {
-  fillRect(20, 108, 760, 270, CARD);
+  drawCard3D(20, 108, 760, 270);
   if (!tyre_state::ready()) {
     drawText(42, 142, "TYRE STORAGE UNAVAILABLE", 2, AMBER);
     drawText(42, 176, "NO TYRE DATA CAN BE CHANGED", 2, MUTED);
@@ -1211,7 +1232,7 @@ static void drawTyreSettingsStatic() {
 }
 
 static void drawFuelCorrectionStatic() {
-  fillRect(20, 108, 760, 270, CARD);
+  drawCard3D(20, 108, 760, 270);
   char active[16];
   formatTripFuelFactor(tripFuelFactorPpm, active, sizeof(active));
   drawText(42, 128, "ACTIVE TRIP FUEL FACTOR", 2, MUTED);
@@ -1260,7 +1281,7 @@ static const char *fuelCalibrationResultText(fuel_calibration::Result result) {
 }
 
 static void drawRefuelPromptStatic() {
-  fillRect(20, 108, 760, 270, CARD);
+  drawCard3D(20, 108, 760, 270);
   char line[64];
   char factor[16];
   formatTripFuelFactor(tripFuelFactorPpm, factor, sizeof(factor));
@@ -1307,7 +1328,7 @@ static void drawRefuelPromptStatic() {
 }
 
 static void drawTripResetChoiceStatic() {
-  fillRect(20, 108, 760, 270, CARD);
+  drawCard3D(20, 108, 760, 270);
   char line[72];
   if (tripResetStage == TripResetStage::Choose) {
     drawText(42, 135, "WHERE SHOULD THIS TRIP START?", 2, WHITE);
@@ -1369,7 +1390,7 @@ static void drawNumberKey(int x, int y, int w, int h,
 }
 
 static void drawNumberEntryStatic() {
-  fillRect(20, 110, 760, 268, CARD);
+  drawCard3D(20, 110, 760, 268);
   const char *range = numberTarget == NumberTarget::TyreLife ?
       "10-1,000,000 KM" : numberTarget == NumberTarget::FuelFactor ?
       "0.90000-1.20000 / FIVE DECIMALS" :
@@ -1405,7 +1426,7 @@ static void drawNumberEntryStatic() {
 }
 
 static void drawStorageStatic() {
-  fillRect(20, 108, 760, 270, CARD);
+  drawCard3D(20, 108, 760, 270);
   drawText(40, 122, "SD CARD", 2, MUTED);
   drawText(40, 150, sdMounted ? "MOUNTED" : "NO CARD", 3,
            sdMounted ? GREEN : AMBER);
@@ -1450,7 +1471,7 @@ static void drawStorageStatic() {
 }
 
 static void drawLogFilesStatic() {
-  fillRect(20, 108, 760, 308, CARD);
+  drawCard3D(20, 108, 760, 308);
   const storage_log::Stats stats = storage_log::stats();
   if (!sdMounted || !sdPathsReady) {
     drawText(44, 210, "SD CARD UNAVAILABLE", 2, AMBER);
@@ -1474,7 +1495,7 @@ static void drawTripStatic() {
     const int x = i % 2 ? 410 : 20;
     const int y = i < 2 ? 101 : 237;
     fillRect(x + 16, y, 88, 7, accents[i]);
-    fillRect(x, y + 7, 370, 125, CARD);
+    drawCard3D(x, y + 7, 370, 125);
     drawText(x + 18, y + 18, tripDisplayName(i), 2, accents[i]);
     drawText(x + 338, y + 18, ">", 2, accents[i]);
     drawText(x + 18, y + 50, i == 3 ? "ODOMETER" : "DISTANCE", 1, MUTED);
@@ -1530,22 +1551,22 @@ static void drawTripDetailStatic() {
   const char *const *labels = selectedTrip == 3 ? lifespanLabels : tripLabels;
   const int xs[3] = {20, 280, 540};
   for (uint8_t i = 0; i < 3; ++i) {
-    fillRect(xs[i], 110, 240, 105, CARD);
+    drawCard3D(xs[i], 110, 240, 105);
     drawText(xs[i] + 16, 122, labels[i], 2, i == 0 ? CYAN : i == 1 ? GREEN : AMBER);
   }
   if (selectedTrip < 3) {
-    fillRect(20, 222, 760, 42, CARD);
+    drawCard3D(20, 222, 760, 42);
     drawText(36, 228, "NAME", 1, CYAN);
     drawText(754, 236, ">", 2, CYAN);
     if (selectedTrip == 1 || selectedTrip == 2) {
-      fillRect(20, 270, 370, 47, CARD);
-      fillRect(410, 270, 370, 47, CARD);
+      drawCard3D(20, 270, 370, 47);
+      drawCard3D(410, 270, 370, 47);
       drawText(36, 273, "FROM", 1, CYAN);
       drawText(426, 273, "TO", 1, GREEN);
       drawText(364, 291, ">", 2, CYAN);
       drawText(754, 291, ">", 2, GREEN);
     } else {
-      fillRect(20, 270, 760, 47, CARD);
+      drawCard3D(20, 270, 760, 47);
       drawText(36, 286, "THIS TRIP FEEDS THE FOOTER TRIP + FUEL", 2, MUTED);
     }
   } else {
@@ -1558,7 +1579,7 @@ static void drawWifiButton(int x, int y, int w, int h, const char *label,
 static const char *wifiKeyRow(uint8_t mode, uint8_t row);
 
 static void drawTripLocationKeyboardLive() {
-  fillRect(20, 110, 760, 265, CARD);
+  drawCard3D(20, 110, 760, 265);
   drawText(42, 120, tripNameEditing ? "TRIP NAME" :
            tripLocationFrom ? "FROM LOCATION" : "TO LOCATION", 2, CYAN);
   drawText(42, 143, tripLocationTooLong ? "MAXIMUM 24 CHARACTERS" :
@@ -1716,7 +1737,7 @@ static void drawAftertreatmentStatic() {
   const int xs[2] = {20, 410};
   const int ys[2] = {103, 243};
   for (int y : ys)
-    for (int x : xs) fillRect(x, y, 370, 132, CARD);
+    for (int x : xs) drawCard3D(x, y, 370, 132);
   drawText(38, 127, "NOx", 2, AMBER);
   drawText(428, 127, "DEF REQUESTED", 2, CYAN);
   drawText(38, 254, "UDA ESTIMATED", 2, GREEN);
@@ -1727,7 +1748,7 @@ static void drawAftertreatmentStatic() {
   drawText(428, 309, "MODE ONLY / NOT MEASURED FLOW", 1, MUTED);
   drawText(428, 359, "TAP FOR ALL STATUS", 1, MUTED);
   drawText(20, 379, "UDA RATE IS AN ESTIMATE, NOT MEASURED FLOW", 1, MUTED);
-  fillRoundRect(20, 399, 760, 74, 7, CARD);
+  drawCard3D(20, 399, 760, 74);
   drawText(38, 409, "DEF ESTIMATED USED", 2, GREEN);
   drawText(488, 410, "FROM UDA RATE / RESET ABOVE", 1, MUTED);
 }
@@ -1740,10 +1761,10 @@ static void drawDefAccumulatedLive() {
 }
 
 static void drawUdaDetailStatic() {
-  fillRect(20, 103, 760, 48, CARD);
-  fillRect(20, 159, 370, 204, CARD);
-  fillRect(410, 159, 370, 204, CARD);
-  fillRect(20, 369, 760, 19, CARD);
+  drawCard3D(20, 103, 760, 48);
+  drawCard3D(20, 159, 370, 204);
+  drawCard3D(410, 159, 370, 204);
+  drawCard3D(20, 369, 760, 19);
   drawText(36, 114, "MODE", 2, MUTED);
   drawText(515, 114, "FFC3 / SA 3D", 2, MUTED);
   drawText(36, 137, "UDA MODE REPORT DOES NOT CONFIRM ACTUAL FLOW", 1, MUTED);
@@ -1763,7 +1784,7 @@ static WindowRect engineWindowRect(uint8_t index) {
 
 static void drawEngineStatic() {
   char buf[24];
-  fillRect(20, 103, 430, 48, CARD);
+  drawCard3D(20, 103, 430, 48);
   snprintf(buf, sizeof(buf), "WINDOWS %u / %u", engineLayout.count, MAX_ENGINE_WINDOWS);
   drawText(36, 118, buf, 2, MUTED);
   fillRect(460, 103, 145, 48, engineLayout.count < MAX_ENGINE_WINDOWS ? GREEN : MUTED);
@@ -1775,7 +1796,7 @@ static void drawEngineStatic() {
     WindowRect r = engineWindowRect(index);
     uint8_t paramIndex = engineLayout.params[index] <= ENGINE_PARAM_COUNT ? engineLayout.params[index] : 0;
     const ParamSpec &spec = PARAMS[paramIndex];
-    fillRect(r.x, r.y, r.w, r.h, CARD);
+    drawCard3D(r.x, r.y, r.w, r.h);
     drawText(r.x + 16, r.y + 13, spec.label, 2, index % 2 ? GREEN : CYAN);
     if (paramIndex == 0) {
       drawText(r.x + 16, r.y + (r.h > 100 ? 87 : 54), "CHOOSE", r.h > 100 ? 5 : 3, MUTED);
@@ -1793,7 +1814,7 @@ static void drawEnginePickerStatic() {
     if (param > ENGINE_PARAM_COUNT) break;
     const int x = 20 + (slot % 3) * 260;
     const int y = 104 + (slot / 3) * 56;
-    fillRect(x, y, 240, 52, CARD);
+    drawCard3D(x, y, 240, 52);
     fillRect(x, y, 5, 52, slot % 2 ? GREEN : CYAN);
     drawText(x + 16, y + 6, PARAMS[param].label, 2, WHITE);
     drawText(x + 16, y + 30, PARAMS[param].unit, 2, MUTED);
@@ -1865,7 +1886,7 @@ static void drawDiagStatic() {
     int x = 20 + i * 153;
     bool selected = DIAG_TABS[i] == diagView;
     fillRect(x, 104, 148, 48, selected ? CYAN : CARD);
-    fillRect(x + 3, 107, 142, 42, CARD);
+    drawCard3D(x + 3, 107, 142, 42);
     drawText(x + 12, 121, titles[i], 2, selected ? CYAN : MUTED);
   }
 }
@@ -1913,7 +1934,7 @@ static bool drawDiagLive(uint32_t now, bool force) {
   bool historyView = diagView == DiagView::SavedHistory;
   uint8_t historyCount = historyView ? savedScanCountForSelected() : 0;
 
-  fillRect(20, 158, 130, 44, CARD);
+  drawCard3D(20, 158, 130, 44);
   if (node.sa == ECM_SA) snprintf(buf, sizeof(buf), "ECM %02X >", node.sa);
   else snprintf(buf, sizeof(buf), "SA %02X >", node.sa);
   drawText(28, 171, buf, 2, CYAN);
@@ -1953,7 +1974,7 @@ static bool drawDiagLive(uint32_t now, bool force) {
       const SavedScan *scan = savedScanAt(diagPage * DIAG_ROWS_PER_PAGE + row);
       if (!scan) break;
       int y = 211 + row * 42;
-      fillRect(20, y, 760, 39, CARD);
+      drawCard3D(20, y, 760, 39);
       fillRect(20, y, 5, 39, row % 2 ? GREEN : CYAN);
       snprintf(buf, sizeof(buf), "SCAN #%lu  SA %02X  %.1f KM", (unsigned long)scan->sequence,
                scan->sa, scan->tripKm);
@@ -1980,7 +2001,7 @@ static bool drawDiagLive(uint32_t now, bool force) {
     if (index >= bucket.count) break;
     const DiagDtc &dtc = bucket.codes[index];
     int y = 211 + row * 42;
-    fillRect(20, y, 760, 39, CARD);
+    drawCard3D(20, y, 760, 39);
     fillRect(20, y, 5, 39, row % 2 ? GREEN : CYAN);
     if (dtc.conversion == 0)
       snprintf(buf, sizeof(buf), "SPN %lu  FMI %u  X%u", (unsigned long)dtc.spn,
@@ -2022,7 +2043,7 @@ static void drawSavedScanDetailStatic() {
     if (index >= scan->codeCount) break;
     const SavedDtc &code = scan->codes[index];
     int y = 211 + row * 42;
-    fillRect(20, y, 760, 39, CARD);
+    drawCard3D(20, y, 760, 39);
     fillRect(20, y, 5, 39, row % 2 ? GREEN : CYAN);
     if (code.conversion == 0)
       snprintf(buf, sizeof(buf), "%s / SPN %lu / FMI %u", savedCodeViewLabel(code.view),
@@ -2048,7 +2069,7 @@ static const char *clearKindLabel(ClearKind kind) {
 
 static void drawClearCard(int x, int y, const char *title, const char *detail,
                           uint16_t accent, bool enabled) {
-  fillRect(x, y, 370, 96, CARD);
+  drawCard3D(x, y, 370, 96);
   fillRect(x, y, 370, 6, enabled ? accent : MUTED);
   drawText(x + 20, y + 20, title, 2, enabled ? accent : MUTED);
   drawText(x + 20, y + 61, detail, 2, MUTED);
@@ -2072,7 +2093,7 @@ static void drawClearMenuStatic() {
 
 static void drawClearConfirmStatic() {
   char buf[60];
-  fillRect(20, 110, 760, 180, CARD);
+  drawCard3D(20, 110, 760, 180);
   drawText(42, 128, clearKindLabel(clearJob.kind), 3, AMBER);
   snprintf(buf, sizeof(buf), "TARGET SA %02X", clearJob.sa);
   drawText(42, 177, buf, 2, WHITE);
@@ -2094,7 +2115,7 @@ static void drawClearConfirmStatic() {
     fillRect(410, 311, 370, 63, AMBER);
     drawText(470, 332, "HOLD 1.5S TO SEND", 2, BG);
   } else {
-    fillRect(20, 311, 760, 63, CARD);
+    drawCard3D(20, 311, 760, 63);
     const char *message = "NO RESULT";
     if (clearJob.phase == ClearPhase::ReadyToSend) message = "WAITING FOR ENGINE MODULE";
     else if (clearJob.phase == ClearPhase::WaitingAck)
@@ -2602,7 +2623,7 @@ static void drawTyreDetailStatic() {
   const uint8_t axle = tyreAxle(selectedTyre);
   const uint16_t inset = rgb565(17, 29, 47);
   char label[48];
-  fillRect(20, 110, 760, 263, CARD);
+  drawCard3D(20, 110, 760, 263);
   drawTyreLifeWindow(42, 130, 138, 122, 12, selectedTyre);
   drawText(80, 218, "TYRE", 2, WHITE);
   drawText(210, 132, "INDIVIDUAL TYRE FOLDER", 2, MUTED);
@@ -2687,7 +2708,7 @@ static void drawTyreActionBar() {
 }
 
 static void drawTyreConfirmStatic() {
-  fillRect(20, 110, 760, 268, CARD);
+  drawCard3D(20, 110, 760, 268);
   const char *action = tyreConfirmChange == TyreChange::New ? "NEW TYRE" :
                        tyreConfirmChange == TyreChange::Move ? "MOVE TYRE DATA" :
                        tyreConfirmChange == TyreChange::Swap ? "SWAP TYRE DATA" :
@@ -2748,7 +2769,7 @@ static void drawTyreConfirmStatic() {
 static void drawUpdateLive(uint32_t now) {
   ota::Snapshot state = ota::snapshot();
   char buf[96];
-  fillRect(20, 110, 760, 265, CARD);
+  drawCard3D(20, 110, 760, 265);
   snprintf(buf, sizeof(buf), "INSTALLED V%s", APP_VERSION);
   drawText(42, 124, buf, 3, CYAN);
   snprintf(buf, sizeof(buf), "WI-FI: %.32s / %s", state.wifi[0] ? state.wifi : "NOT SET",
@@ -2805,7 +2826,7 @@ static const char *wifiKeyRow(uint8_t mode, uint8_t row) {
 
 static void drawWifiScanLive() {
   ota::Snapshot state = ota::snapshot();
-  fillRect(20, 110, 760, 265, CARD);
+  drawCard3D(20, 110, 760, 265);
   char buf[80];
   snprintf(buf, sizeof(buf), "%s / %u NETWORKS",
            state.scanBusy ? "SCANNING" : "NEARBY WI-FI", state.networkCount);
@@ -2836,7 +2857,7 @@ static void drawWifiScanLive() {
 }
 
 static void drawWifiKeyboardLive() {
-  fillRect(20, 110, 760, 265, CARD);
+  drawCard3D(20, 110, 760, 265);
   char buf[96];
   snprintf(buf, sizeof(buf), wifiEnteringSsid ? "NETWORK NAME" : "PASSWORD FOR %.30s",
            wifiSelectedSsid);
@@ -2980,7 +3001,7 @@ static void drawTripDetailLive(uint32_t now) {
              tripExtras.to[route][0] ? WHITE : MUTED);
   }
   if (lifespan) {
-    fillRect(20, 315, 760, 60, CARD);
+    drawCard3D(20, 315, 760, 60);
     drawText(40, 334, distanceFresh ? "ODOMETER LIVE" :
              lastDistanceValidMs ? "ODOMETER STALE" : "ODOMETER WAITING", 2,
              distanceFresh ? GREEN : AMBER);

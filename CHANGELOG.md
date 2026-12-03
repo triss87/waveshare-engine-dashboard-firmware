@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.48.0 — 2026-12-03
+
+- Give dashboard cards a raised, beveled edge with a light top and left side and shadowed bottom and right side. Apply the treatment to Home and Settings folders, trip cards, engine parameters, aftertreatment and DEF cards, diagnostics, and other plain panels.
+- Keep card dimensions, touch areas, text, gauges, and the flat card interior used by live value refreshes unchanged. Leave the photo-backed tyre maps and action buttons as they are.
+
 ## 0.47.0 — 2026-12-03
 
 - Enlarge PREV and NEXT buttons and touch targets on both Home pages and in the engine parameter picker, using the space freed by the shared footer.
