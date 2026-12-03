@@ -129,6 +129,9 @@ Stats stats();
 // Reads at most one fixed-size chunk under the same SD mutex as the writer.
 // The caller sends the returned bytes only after this function releases SD.
 ReadResult readOdometerChunk(uint32_t offset, uint8_t *output);
+// Reads only the final fixed-size trip entry. No directory or file scan;
+// caller sends bytes after the SD mutex has been released.
+ReadResult readLatestTripRecord(uint8_t *output);
 // Search newest records first, reading no more than 5 MiB. Returns false if a
 // lookup is already running or the SD logger is not ready.
 bool requestLookup(uint32_t wholeKm);

@@ -2,6 +2,10 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.50.1 — 2026-12-03
+
+- Add a bounded read-only diagnostic route for the newest 160-byte `tripdata.bin` record, available only while the unlocked LCD shows Storage → Logs. It lets the saved refill be verified over local Wi-Fi without removing the SD card. The read holds the SD mutex briefly, validates the record CRC, and sends it after releasing the card.
+
 ## 0.50.0 — 2026-12-03
 
 - Fix a same-loop unsigned timestamp underflow that falsely reported `SD LOG SLOW - RETRY RESET` immediately after a historical trip archive was queued. Refresh the clock after handling touch, then check archive progress.

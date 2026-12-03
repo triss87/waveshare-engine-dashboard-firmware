@@ -899,6 +899,47 @@ ReadResult readOdometerChunk(uint32_t offset, uint8_t *output) {
   return result;
 }
 
+ReadResult readLatestTripRecord(uint8_t *output) {
+  ReadResult result = {ReadStatus::NotReady, 0, 0};
+  if (!output || !isRunning.load() || stopRequested.load()) return result;
+  {
+    portENTER_CRITICAL(&statsLock);
+    const bool ready = counters.tripFileReady;
+    portEXIT_CRITICAL(&statsLock);
+    if (!ready) return result;
+  }
+  CardGuard card(pdMS_TO_TICKS(20));
+  if (!card.held) {
+    result.status = ReadStatus::Busy;
+    return result;
+  }
+  if (stopRequested.load()) return result;
+  File reader = SD.open(kTripPath, FILE_READ);
+  if (!reader) {
+    result.status = ReadStatus::IoError;
+    return result;
+  }
+  const size_t size = reader.size();
+  if (size < kTripHeaderBytes || size > UINT32_MAX ||
+      (size - kTripHeaderBytes) % kTripRecordBytes != 0) {
+    result.status = ReadStatus::IoError;
+  } else {
+    result.fileBytes = static_cast<uint32_t>(size);
+    if (size == kTripHeaderBytes) {
+      result.status = ReadStatus::OutOfRange;
+    } else if (!reader.seek(size - kTripRecordBytes) ||
+               reader.read(output, kTripRecordBytes) != kTripRecordBytes ||
+               !validTripRecord(output)) {
+      result.status = ReadStatus::IoError;
+    } else {
+      result.bytesRead = kTripRecordBytes;
+      result.status = ReadStatus::Ok;
+    }
+  }
+  reader.close();
+  return result;
+}
+
 bool requestLookup(uint32_t wholeKm) {
   bool ready = false;
   portENTER_CRITICAL(&statsLock);

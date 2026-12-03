@@ -48,7 +48,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.50.0";
+static constexpr char APP_VERSION[] = "0.50.1";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -3787,6 +3787,44 @@ static void sendOdometerLogChunk() {
   diagnosticServer.setContentLength(read.bytesRead);
   diagnosticServer.send(200, "application/octet-stream", "");
   diagnosticServer.sendContent(reinterpret_cast<const char *>(chunk), read.bytesRead);
+}
+
+// Read exactly the newest fixed trip record. The SD mutex is released before
+// Wi-Fi sends it, and no directory or historical file scan runs in the loop.
+static void sendLatestTripRecord() {
+  if (pinUiState != PinUiState::Unlocked || currentPage != Page::LogFiles) {
+    diagnosticServer.sendHeader("Cache-Control", "no-store");
+    diagnosticServer.send(403, "application/json",
+                          "{\"error\":\"open Storage > Logs on the unlocked LCD\"}");
+    return;
+  }
+  static uint8_t record[storage_log::kTripRecordBytes];
+  const storage_log::ReadResult read = storage_log::readLatestTripRecord(record);
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  if (read.status == storage_log::ReadStatus::NotReady ||
+      read.status == storage_log::ReadStatus::Busy) {
+    diagnosticServer.sendHeader("Retry-After", "1");
+    diagnosticServer.send(503, "application/json",
+                          "{\"error\":\"trip log unavailable or busy\"}");
+    return;
+  }
+  if (read.status == storage_log::ReadStatus::IoError) {
+    diagnosticServer.send(500, "application/json",
+                          "{\"error\":\"trip record read failed\"}");
+    return;
+  }
+  diagnosticServer.sendHeader("X-Log-Size", String(read.fileBytes));
+  if (read.status == storage_log::ReadStatus::OutOfRange) {
+    diagnosticServer.send(404, "application/json",
+                          "{\"error\":\"no saved trip records\"}");
+    return;
+  }
+  diagnosticServer.sendHeader("X-Log-Offset",
+                              String(read.fileBytes - read.bytesRead));
+  diagnosticServer.setContentLength(read.bytesRead);
+  diagnosticServer.send(200, "application/octet-stream", "");
+  diagnosticServer.sendContent(reinterpret_cast<const char *>(record),
+                               read.bytesRead);
 }
 
 static bool ensureSdDirectory(const char *path) {
@@ -8089,6 +8127,7 @@ void setup() {
   diagnosticServer.on("/diag/expander", HTTP_GET, sendExpanderDiagnostics);
   diagnosticServer.on("/diag/storage", HTTP_GET, sendStorageDiagnostics);
   diagnosticServer.on("/diag/log/odometer", HTTP_GET, sendOdometerLogChunk);
+  diagnosticServer.on("/diag/log/trip-last", HTTP_GET, sendLatestTripRecord);
   diagnosticServer.on("/diag/select-can", HTTP_POST, reassertCanSelector);
   diagnosticServer.on("/diag/reset-can", HTTP_POST, resetCanController);
   // Bind before any SD work when saved Wi-Fi has started its network stack.
