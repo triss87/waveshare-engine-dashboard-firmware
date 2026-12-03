@@ -47,7 +47,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.54.1";
+static constexpr char APP_VERSION[] = "0.55.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -88,6 +88,12 @@ static bool tyreSettingsSaveOk = false;
 static double lastTyreDrawKm = -1.0;
 static bool tyreShowPercent = false;
 static int8_t lastTyreTrustDraw = -1;
+// One post-change SD snapshot stays in RAM until the background writer has
+// acknowledged it. NVS sequence and the SD tail reconcile after a reboot.
+static storage_log::TyreRecord tyreLogIntent = {};
+static bool tyreLogIntentActive = false;
+static bool tyreLogFault = false;
+static uint32_t tyreLogLastAttemptMs = 0;
 static bool pageNeedsRedraw = true;
 static constexpr uint8_t ECM_SA = 0x00;
 static constexpr uint8_t BRAKE_SA = 0x0B;
@@ -973,9 +979,9 @@ static void drawBackIcon() {
 }
 
 static void drawDimIcon() {
-  drawText(680, 34, "Z", 3, WHITE);
-  drawText(702, 43, "z", 2, WHITE);
-  drawText(718, 49, "z", 1, WHITE);
+  // A crescent moon reads as Sleep at a glance and fits the existing button.
+  fillCircle(706, 50, 23, WHITE);
+  fillCircle(715, 41, 20, BG);
 }
 
 static void clearPinInput() {
@@ -1087,7 +1093,7 @@ static const char *tripDisplayName(uint8_t index) {
     case 0: return "REFUEL TRIP";
     case 1: return "POINT TO POINT 1";
     case 2: return "POINT TO POINT 2";
-    default: return "LIFESPAN";
+    default: return "LIFETIME";
   }
 }
 
@@ -1298,10 +1304,12 @@ static constexpr int HOME_TILE_X[2] = {20, 410};
 static constexpr int HOME_TILE_Y[2] = {102, 235};
 static constexpr int HOME_TILE_W = 370;
 static constexpr int HOME_TILE_H = 120;
-static constexpr int HOME_NAV_Y = 360;
-static constexpr int HOME_NAV_H = 100;
-static constexpr int HOME_NAV_W = 235;
-static constexpr int HOME_NEXT_X = 545;
+// Ten percent smaller than the original 235 x 100 buttons, centred in place.
+static constexpr int HOME_NAV_Y = 365;
+static constexpr int HOME_NAV_H = 90;
+static constexpr int HOME_NAV_W = 212;
+static constexpr int HOME_PREV_X = 32;
+static constexpr int HOME_NEXT_X = 557;
 static constexpr int STORAGE_RECHECK_X = 560;
 static constexpr int STORAGE_RECHECK_Y = 339;
 static constexpr int STORAGE_RECHECK_W = 200;
@@ -1327,13 +1335,13 @@ static void drawHomeStatic() {
     drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1], "STORAGE", "SD / FILES / LOGS", AMBER);
     drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1], "SETTINGS", "FUEL / TYRE OPTIONS", WHITE);
   }
-  drawOutlineButton(20, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H,
+  drawOutlineButton(HOME_PREV_X, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H,
                     homePage == 0 ? CARD : CYAN);
   drawOutlineButton(HOME_NEXT_X, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H,
                     homePage == 1 ? CARD : CYAN);
-  drawText(83, HOME_NAV_Y + 39, "< PREV", 3,
+  drawText(83, HOME_NAV_Y + 34, "< PREV", 3,
            homePage == 0 ? MUTED : CYAN);
-  drawText(609, HOME_NAV_Y + 39, "NEXT >", 3,
+  drawText(609, HOME_NAV_Y + 34, "NEXT >", 3,
            homePage == 1 ? MUTED : CYAN);
   drawPageDots(400, HOME_NAV_Y + HOME_NAV_H / 2, homePage, 2);
 }
@@ -1717,17 +1725,17 @@ static void drawLogFilesStatic() {
     drawText(44, 210, "SD CARD UNAVAILABLE", 2, AMBER);
     return;
   }
-  fillRoundRect(36, 145, 728, 91, 10, BG);
-  drawText(50, 164, "odometer-v1.bin", 2, WHITE);
-  drawText(50, 198, stats.fileReady ? "READY" : "PREPARING LOG", 1,
+  fillRoundRect(36, 128, 728, 84, 10, BG);
+  drawText(50, 141, "odometer-v1.bin", 2, WHITE);
+  drawText(50, 171, stats.fileReady ? "READY" : "PREPARING LOG", 1,
            stats.fileReady ? GREEN : AMBER);
   char details[96];
   snprintf(details, sizeof(details), "%lu BYTES / ONE RECORD PER WHOLE KM",
            static_cast<unsigned long>(stats.fileBytes));
-  drawText(50, 222, details, 1, MUTED);
-  fillRoundRect(36, 255, 728, 91, 10, BG);
-  drawText(50, 270, "tripdata.bin", 2, WHITE);
-  drawText(50, 304, stats.tripFileReady ? "READY" : "PREPARING LOG", 1,
+  drawText(50, 192, details, 1, MUTED);
+  fillRoundRect(36, 222, 728, 84, 10, BG);
+  drawText(50, 235, "tripdata.bin", 2, WHITE);
+  drawText(50, 265, stats.tripFileReady ? "READY" : "PREPARING LOG", 1,
            stats.tripFileReady ? GREEN : AMBER);
   const uint32_t recordEntries = stats.tripFileBytes >= storage_log::kTripHeaderBytes ?
       (stats.tripFileBytes - storage_log::kTripHeaderBytes) /
@@ -1735,7 +1743,20 @@ static void drawLogFilesStatic() {
   snprintf(details, sizeof(details), "%lu BYTES / %lu RECORD ENTRIES",
            static_cast<unsigned long>(stats.tripFileBytes),
            static_cast<unsigned long>(recordEntries));
-  drawText(50, 329, details, 1, MUTED);
+  drawText(50, 286, details, 1, MUTED);
+  fillRoundRect(36, 316, 728, 84, 10, BG);
+  drawText(50, 329, "tyredata.bin", 2, WHITE);
+  drawText(50, 359, tyreLogFault ? "LOG ERROR - SERVICE" :
+           stats.tyreFileReady ? "READY" :
+           stats.startupComplete ? "LOG UNAVAILABLE" : "PREPARING LOG", 1,
+           stats.tyreFileReady && !tyreLogFault ? GREEN : AMBER);
+  const uint32_t tyreEntries = stats.tyreFileBytes >= storage_log::kTyreHeaderBytes ?
+      (stats.tyreFileBytes - storage_log::kTyreHeaderBytes) /
+          storage_log::kTyreRecordBytes : 0;
+  snprintf(details, sizeof(details), "%lu BYTES / %lu RECORD ENTRIES",
+           static_cast<unsigned long>(stats.tyreFileBytes),
+           static_cast<unsigned long>(tyreEntries));
+  drawText(50, 380, details, 1, MUTED);
 }
 
 static void drawTripStatic() {
@@ -4097,6 +4118,50 @@ static void sendLatestTripRecord() {
                                read.bytesRead);
 }
 
+// A bounded read of the newest tyre snapshot for on-device verification.
+// Physical access to the unlocked Logs screen is required, as with tripdata.
+static void sendLatestTyreRecord() {
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  if (pinUiState != PinUiState::Unlocked || currentPage != Page::LogFiles) {
+    diagnosticServer.send(403, "application/json",
+                          "{\"error\":\"open Storage > Logs on the unlocked LCD\"}");
+    return;
+  }
+  const storage_log::Stats log = storage_log::stats();
+  if (!log.tyreFileReady || !log.startupComplete) {
+    diagnosticServer.sendHeader("Retry-After", "1");
+    diagnosticServer.send(503, "application/json",
+                          "{\"error\":\"tyre log unavailable\"}");
+    return;
+  }
+  static uint8_t record[storage_log::kTyreRecordBytes];
+  const storage_log::ReadResult read = storage_log::readLatestTyreRecord(record);
+  if (read.status == storage_log::ReadStatus::NotReady ||
+      read.status == storage_log::ReadStatus::Busy) {
+    diagnosticServer.sendHeader("Retry-After", "1");
+    diagnosticServer.send(503, "application/json",
+                          "{\"error\":\"tyre log busy\"}");
+    return;
+  }
+  if (read.status != storage_log::ReadStatus::Ok) {
+    if (read.status == storage_log::ReadStatus::OutOfRange) {
+      diagnosticServer.send(404, "application/json",
+                            "{\"error\":\"no tyre records yet\"}");
+      return;
+    }
+    diagnosticServer.send(500, "application/json",
+                          "{\"error\":\"tyre record read failed\"}");
+    return;
+  }
+  diagnosticServer.sendHeader("X-Log-Size", String(read.fileBytes));
+  diagnosticServer.sendHeader("X-Log-Offset",
+                              String(read.fileBytes - read.bytesRead));
+  diagnosticServer.setContentLength(read.bytesRead);
+  diagnosticServer.send(200, "application/octet-stream", "");
+  diagnosticServer.sendContent(reinterpret_cast<const char *>(record),
+                               read.bytesRead);
+}
+
 static bool ensureSdDirectory(const char *path) {
   File existing = SD.open(path);
   if (existing) {
@@ -6449,6 +6514,103 @@ static void showTyreNotice(const char *message) {
   ignoreTouchUntilRelease = true;
 }
 
+static bool stageTyreLog(storage_log::TyreAction action, uint64_t affectedMask,
+                         uint8_t source = 0, uint8_t destination = 0) {
+  if (tyreLogIntentActive) return false;
+  tyre_state::SnapshotView state = {};
+  if (!tyre_state::snapshot(state) || !state.sequence) return false;
+  storage_log::TyreRecord record = {};
+  record.sequence = state.sequence;
+  record.action = action;
+  record.source = source;
+  record.destination = destination;
+  record.affectedMask = affectedMask;
+  const time_t wallTime = time(nullptr);
+  record.utcSeconds = wallTime >= 1700000000LL && wallTime <= UINT32_MAX ?
+                      static_cast<uint32_t>(wallTime) : 0;
+  record.uptimeMs = millis();
+  record.virtualKm = isfinite(tripExtras.longTerm.km) &&
+                     tripExtras.longTerm.km >= 0.0 ?
+                     tripExtras.longTerm.km : 0.0;
+  record.activeMask = state.activeMask;
+  memcpy(record.baselineKm, state.baselineKm, sizeof(record.baselineKm));
+  memcpy(record.lifeKm, state.lifeKm, sizeof(record.lifeKm));
+  tyreLogIntent = record;
+  tyreLogIntentActive = true;
+  tyreLogLastAttemptMs = 0;
+  return true;
+}
+
+static bool tyreLogReadyForChange() {
+  if (!tyre_state::ready() || !sdMounted || !sdPathsReady ||
+      sdMountBusy || ota::installing() || tyreLogIntentActive ||
+      tyreLogFault) return false;
+  tyre_state::SnapshotView state = {};
+  if (!tyre_state::snapshot(state)) return false;
+  const storage_log::Stats log = storage_log::stats();
+  return log.running && log.startupComplete && log.tyreFileReady &&
+         log.tyreLastSequence == state.sequence;
+}
+
+static const char *tyreLogWaitMessage() {
+  if (tyreLogFault) return "TYRE LOG ERROR - SERVICE";
+  if (!sdMounted || !sdPathsReady) return "SD TYRE LOG UNAVAILABLE";
+  if (tyreLogIntentActive) return "TYRE CHANGE LOGGING - WAIT";
+  tyre_state::SnapshotView state = {};
+  const storage_log::Stats log = storage_log::stats();
+  if (tyre_state::snapshot(state) &&
+      log.tyreFileReady && log.tyreLastSequence > state.sequence)
+    return "TYRE LOG AHEAD - SERVICE";
+  return "WAIT FOR SD TYRE LOG";
+}
+
+static void pollTyreLog(uint32_t now) {
+  if (!tyre_state::ready() || ota::installing()) return;
+  const storage_log::Stats log = storage_log::stats();
+  if (!log.running || !log.startupComplete || !log.tyreFileReady ||
+      !sdMounted || !sdPathsReady)
+    return;
+  if (tyreLogFault) return;
+  if (!tyreLogIntentActive) {
+    tyre_state::SnapshotView state = {};
+    if (tyre_state::snapshot(state) && state.sequence &&
+        log.tyreLastSequence < state.sequence) {
+      // One initial/recovery snapshot also makes pre-existing tyres visible
+      // to a future website without scanning NVS from the server.
+      stageTyreLog(storage_log::TyreAction::Recovery, 0);
+    }
+    return;
+  }
+  const storage_log::TyreAppendResult result = storage_log::tyreResult();
+  if (result.sequence == tyreLogIntent.sequence &&
+      (result.status == storage_log::TyreAppendStatus::Written ||
+       result.status == storage_log::TyreAppendStatus::AlreadyPresent)) {
+    tyreLogIntentActive = false;
+    if (currentPage == Page::LogFiles) pageNeedsRedraw = true;
+    return;
+  }
+  if (result.sequence == tyreLogIntent.sequence &&
+      (result.status == storage_log::TyreAppendStatus::Pending ||
+       result.status == storage_log::TyreAppendStatus::Writing)) return;
+  if (result.sequence == tyreLogIntent.sequence &&
+      (result.status == storage_log::TyreAppendStatus::Conflict ||
+       result.status == storage_log::TyreAppendStatus::Invalid)) {
+    tyreLogFault = true;
+    snprintf(tyreNotice, sizeof(tyreNotice), "TYRE LOG ERROR - SERVICE");
+    snprintf(tyreSettingsNotice, sizeof(tyreSettingsNotice),
+             "TYRE LOG ERROR - SERVICE");
+    tyreSettingsSaveOk = false;
+    pageNeedsRedraw = true;
+    Serial.printf("Tyre journal refused sequence %lu (status %u)\n",
+                  static_cast<unsigned long>(result.sequence),
+                  static_cast<unsigned>(result.status));
+    return;
+  }
+  if (tyreLogLastAttemptMs && now - tyreLogLastAttemptMs < 1000) return;
+  tyreLogLastAttemptMs = now;
+  storage_log::submitTyre(tyreLogIntent);
+}
+
 static const char *tyreResultMessage(tyre_state::Result result) {
   switch (result) {
     case tyre_state::Result::Ok: return "SAVED";
@@ -6555,9 +6717,19 @@ static void saveNumberEntry() {
       return;
     }
     const uint32_t limit = static_cast<uint32_t>(value);
+    const bool changed = limit != tyre_state::lifeKm(numberTyreGroup);
+    if (changed && !tyreLogReadyForChange()) {
+      snprintf(numberNotice, sizeof(numberNotice), "%s", tyreLogWaitMessage());
+      pageNeedsRedraw = true;
+      return;
+    }
     const tyre_state::Result result = tyre_state::setLifeKm(numberTyreGroup, limit);
+    const bool logged = result != tyre_state::Result::Ok || !changed ||
+        stageTyreLog(storage_log::TyreAction::SetLife, 0, numberTyreGroup);
     tyreSettingsSaveOk = result == tyre_state::Result::Ok;
     snprintf(tyreSettingsNotice, sizeof(tyreSettingsNotice), "%s",
+             result == tyre_state::Result::Ok && !logged ?
+             "SAVED; LOG RECOVERY PENDING" :
              result == tyre_state::Result::Ok ? "LIFE LIMIT SAVED" :
              tyreResultMessage(result));
     openPage(Page::TyreSettings);
@@ -7383,6 +7555,15 @@ static void applyConfirmedTyreChange(uint32_t now) {
     showTyreNotice("DISTANCE DATA UNAVAILABLE - SERVICE");
     return;
   }
+  if (!tyreLogReadyForChange()) {
+    showTyreNotice(tyreLogWaitMessage());
+    return;
+  }
+  tyre_state::SnapshotView before = {};
+  if (!tyre_state::snapshot(before)) {
+    showTyreNotice("TYRE STORAGE UNAVAILABLE");
+    return;
+  }
   tyre_state::Result result = tyre_state::Result::InvalidSelection;
   if (tyreConfirmChange == TyreChange::New) {
     if (!tyreOdometerReady(now)) {
@@ -7408,6 +7589,21 @@ static void applyConfirmedTyreChange(uint32_t now) {
     showTyreNotice(tyreResultMessage(result));
     return;
   }
+  uint64_t affectedMask = tyreConfirmMask;
+  if (tyreConfirmChange == TyreChange::Move ||
+      tyreConfirmChange == TyreChange::Swap)
+    affectedMask = tyreSlotBit(tyreConfirmSource) |
+                   tyreSlotBit(tyreConfirmDestination);
+  const storage_log::TyreAction action =
+      tyreConfirmChange == TyreChange::New ? storage_log::TyreAction::New :
+      tyreConfirmChange == TyreChange::Move ? storage_log::TyreAction::Move :
+      tyreConfirmChange == TyreChange::Swap ? storage_log::TyreAction::Swap :
+      storage_log::TyreAction::Delete;
+  tyre_state::SnapshotView after = {};
+  const bool logStaged = tyre_state::snapshot(after) &&
+      (after.sequence == before.sequence ||
+       stageTyreLog(action, affectedMask, tyreConfirmSource,
+                    tyreConfirmDestination));
   const char *completed = tyreConfirmChange == TyreChange::New ?
       "NEW TYRE COUNTER STARTED" : tyreConfirmChange == TyreChange::Move ?
       "TYRE DATA MOVED" : tyreConfirmChange == TyreChange::Swap ?
@@ -7417,7 +7613,7 @@ static void applyConfirmedTyreChange(uint32_t now) {
   tyrePickMode = TyrePickMode::None;
   tyreConfirmChange = TyreChange::None;
   openPage(returnPage);
-  showTyreNotice(completed);
+  showTyreNotice(logStaged ? completed : "SAVED; LOG RECOVERY PENDING");
 }
 
 static void handleTyreToolbar(uint8_t action) {
@@ -7688,7 +7884,7 @@ static void pollTouch(uint32_t now) {
   }
   if (currentPage == Page::Home) {
     if (!touched) return;
-    if (inside(point, 20, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H) && homePage == 1) {
+    if (inside(point, HOME_PREV_X, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H) && homePage == 1) {
       homePage = 0;
       pageNeedsRedraw = true;
       ignoreTouchUntilRelease = true;
@@ -8755,6 +8951,7 @@ void setup() {
   diagnosticServer.on("/diag/fuel-auto", HTTP_GET, sendFuelAutoDiagnostics);
   diagnosticServer.on("/diag/log/odometer", HTTP_GET, sendOdometerLogChunk);
   diagnosticServer.on("/diag/log/trip-last", HTTP_GET, sendLatestTripRecord);
+  diagnosticServer.on("/diag/log/tyre-last", HTTP_GET, sendLatestTyreRecord);
   diagnosticServer.on("/diag/select-can", HTTP_POST, reassertCanSelector);
   diagnosticServer.on("/diag/reset-can", HTTP_POST, resetCanController);
   // Bind before any SD work when saved Wi-Fi has started its network stack.
@@ -8849,6 +9046,7 @@ void loop() {
   now = millis();
   pollTouch(now);
   now = millis(); // A touch can queue an SD write after the prior timestamp.
+  pollTyreLog(now);
   pollTopUpLog(now);
   pollTripArchive(now);
   pollFuelAutoHistory();

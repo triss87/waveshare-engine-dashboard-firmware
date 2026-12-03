@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.55.0 — 2026-12-04
+
+- Reduce Home PREV/NEXT buttons by 10% with matching touch areas, replace Zzz with a crescent sleep icon, and rename the Trip & Economy LIFESPAN card to LIFETIME without changing its counters.
+- Add `/logs/tyredata.bin`, a fixed 400-byte, CRC-checked post-change snapshot journal for confirmed NEW, MOVE, SWAP, DELETE and tyre-life limit changes. The existing low-priority SD worker appends it only for tyre activity, plus a one-time/recovery snapshot when NVS is ahead of the log.
+- Guard tyre changes until the SD journal is ready and caught up, retain one pending record across retries, and identify this LCD in the log header to reject a foreign card. Show the file and record count in STORAGE → LOGS, and provide a bounded latest-record diagnostic read.
+- Website push remains pending selection and configuration of a server ingest endpoint and device authentication; this release does not claim cloud delivery.
+
 ## 0.54.1 — 2026-12-03
 
 - Use the same 3D card treatment for CONNECT and CLICK TEST as the other UDA TOOLS cards, and centre the large connection dot in the open area of CONNECT.

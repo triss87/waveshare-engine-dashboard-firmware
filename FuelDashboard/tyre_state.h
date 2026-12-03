@@ -8,6 +8,15 @@ static constexpr uint8_t kSlots = 42;
 static constexpr uint8_t kGroups = 5;
 static constexpr uint32_t kDefaultLifeKm = 150000;
 
+// Read-only copy of the verified NVS state. The sequence is the stable ID for
+// a matching SD journal entry; slots 1..42 map to indexes 0..41.
+struct SnapshotView {
+  uint32_t sequence;
+  uint64_t activeMask;
+  double baselineKm[kSlots];
+  uint32_t lifeKm[kGroups];
+};
+
 enum class Result : uint8_t {
   Ok,
   StorageUnavailable,
@@ -26,6 +35,7 @@ enum class Result : uint8_t {
 // that the saved virtual-distance baseline is current.
 bool begin();
 bool ready();
+bool snapshot(SnapshotView &out);
 bool active(uint8_t slot);
 double travelledKm(uint8_t slot, double currentVirtualKm);
 // False if a saved tyre baseline is ahead of the current virtual odometer.

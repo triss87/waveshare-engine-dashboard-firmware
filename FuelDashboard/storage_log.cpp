@@ -36,7 +36,23 @@ constexpr char kBinaryPath[] = "/logs/odometer-v1.bin";
 constexpr char kVfsBinaryPath[] = "/sdcard/logs/odometer-v1.bin";
 constexpr char kTripPath[] = "/logs/tripdata.bin";
 constexpr char kVfsTripPath[] = "/sdcard/logs/tripdata.bin";
+constexpr char kTyrePath[] = "/logs/tyredata.bin";
+constexpr char kVfsTyrePath[] = "/sdcard/logs/tyredata.bin";
 constexpr uint32_t kTripRecordMagic = 0x31525054U; // Bytes "TPR1".
+constexpr uint32_t kTyreSequenceOffset = 0U;
+constexpr uint32_t kTyreActionOffset = 4U;
+constexpr uint32_t kTyreAffectedMaskOffset = 8U;
+constexpr uint32_t kTyreUtcOffset = 16U;
+constexpr uint32_t kTyreUptimeOffset = 20U;
+constexpr uint32_t kTyreVirtualKmOffset = 24U;
+constexpr uint32_t kTyreActiveMaskOffset = 32U;
+constexpr uint32_t kTyreBaselinesOffset = 40U;
+constexpr uint32_t kTyreLifeOffset = kTyreBaselinesOffset + 8U * kTyreSlots;
+constexpr uint32_t kTyreCrcOffset = kTyreLifeOffset + 4U * kTyreGroups;
+static_assert(kTyreCrcOffset + 4U == kTyreRecordBytes,
+              "TYR1 record offsets must total 400 bytes");
+constexpr uint64_t kValidTyreMask = (uint64_t{1} << kTyreSlots) - 1U;
+constexpr double kMaximumVirtualKm = 10000000.0;
 constexpr char kLegacyNamespace[] = "sdlog";
 constexpr char kLegacyMarker[] = "format";
 constexpr uint32_t kCurrentLogFormat = 2U; // v1 was the segmented binary writer.
@@ -126,6 +142,92 @@ bool validTripRecord(const uint8_t *record) {
          getLe32(record + 156) == recordCrc32(record, 156);
 }
 
+bool validTyreAction(TyreAction action) {
+  return action >= TyreAction::New && action <= TyreAction::Recovery;
+}
+
+bool validTyreRecordInput(const TyreRecord &source) {
+  if (!source.sequence || !validTyreAction(source.action) ||
+      (source.affectedMask & ~kValidTyreMask) ||
+      (source.activeMask & ~kValidTyreMask) ||
+      !isfinite(source.virtualKm) || source.virtualKm < 0.0 ||
+      source.virtualKm >= kMaximumVirtualKm) return false;
+  switch (source.action) {
+    case TyreAction::New:
+    case TyreAction::Delete:
+      if (!source.affectedMask || source.source || source.destination)
+        return false;
+      break;
+    case TyreAction::Move:
+    case TyreAction::Swap:
+      if (source.source < 1 || source.source > kTyreSlots ||
+          source.destination < 1 || source.destination > kTyreSlots ||
+          source.source == source.destination ||
+          source.affectedMask !=
+              ((uint64_t{1} << (source.source - 1)) |
+               (uint64_t{1} << (source.destination - 1)))) return false;
+      break;
+    case TyreAction::SetLife:
+      if (source.source >= kTyreGroups || source.destination ||
+          source.affectedMask) return false;
+      break;
+    case TyreAction::Recovery:
+      if (source.source || source.destination || source.affectedMask)
+        return false;
+      break;
+  }
+  for (uint8_t i = 0; i < kTyreSlots; ++i) {
+    const bool active = source.activeMask & (uint64_t{1} << i);
+    if (active ? (!isfinite(source.baselineKm[i]) ||
+                  source.baselineKm[i] < 0.0 ||
+                  source.baselineKm[i] >= kMaximumVirtualKm) :
+                 source.baselineKm[i] != 0.0) return false;
+  }
+  for (uint8_t i = 0; i < kTyreGroups; ++i)
+    if (source.lifeKm[i] < 10 || source.lifeKm[i] > 1000000) return false;
+  return true;
+}
+
+void encodeTyreRecord(const TyreRecord &source, uint8_t *out) {
+  memset(out, 0, kTyreRecordBytes);
+  putLe32(out + kTyreSequenceOffset, source.sequence);
+  out[kTyreActionOffset] = static_cast<uint8_t>(source.action);
+  out[kTyreActionOffset + 1] = source.source;
+  out[kTyreActionOffset + 2] = source.destination;
+  putLe64(out + kTyreAffectedMaskOffset, source.affectedMask);
+  putLe32(out + kTyreUtcOffset, source.utcSeconds);
+  putLe32(out + kTyreUptimeOffset, source.uptimeMs);
+  putLeDouble(out + kTyreVirtualKmOffset, source.virtualKm);
+  putLe64(out + kTyreActiveMaskOffset, source.activeMask);
+  for (uint8_t i = 0; i < kTyreSlots; ++i)
+    putLeDouble(out + kTyreBaselinesOffset + 8U * i,
+                source.baselineKm[i]);
+  for (uint8_t i = 0; i < kTyreGroups; ++i)
+    putLe32(out + kTyreLifeOffset + 4U * i, source.lifeKm[i]);
+  putLe32(out + kTyreCrcOffset, recordCrc32(out, kTyreCrcOffset));
+}
+
+bool validTyreRecord(const uint8_t *record) {
+  if (getLe32(record + kTyreCrcOffset) !=
+          recordCrc32(record, kTyreCrcOffset) ||
+      record[kTyreActionOffset + 3] != 0) return false;
+  TyreRecord decoded = {};
+  decoded.sequence = getLe32(record + kTyreSequenceOffset);
+  decoded.action = static_cast<TyreAction>(record[kTyreActionOffset]);
+  decoded.source = record[kTyreActionOffset + 1];
+  decoded.destination = record[kTyreActionOffset + 2];
+  decoded.affectedMask = getLe64(record + kTyreAffectedMaskOffset);
+  decoded.utcSeconds = getLe32(record + kTyreUtcOffset);
+  decoded.uptimeMs = getLe32(record + kTyreUptimeOffset);
+  decoded.virtualKm = getLeDouble(record + kTyreVirtualKmOffset);
+  decoded.activeMask = getLe64(record + kTyreActiveMaskOffset);
+  for (uint8_t i = 0; i < kTyreSlots; ++i)
+    decoded.baselineKm[i] = getLeDouble(record + kTyreBaselinesOffset + 8U * i);
+  for (uint8_t i = 0; i < kTyreGroups; ++i)
+    decoded.lifeKm[i] = getLe32(record + kTyreLifeOffset + 4U * i);
+  return validTyreRecordInput(decoded);
+}
+
 QueueHandle_t sampleQueue = nullptr;
 SemaphoreHandle_t workerStopped = nullptr;
 SemaphoreHandle_t cardMutex = nullptr;
@@ -180,6 +282,9 @@ TripHistoryScan tripHistoryScan = {};
 portMUX_TYPE tripLock = portMUX_INITIALIZER_UNLOCKED;
 TripRecord requestedTrip = {};
 TripAppendResult currentTrip = {TripAppendStatus::Idle, 0};
+portMUX_TYPE tyreLock = portMUX_INITIALIZER_UNLOCKED;
+TyreRecord requestedTyre = {};
+TyreAppendResult currentTyre = {TyreAppendStatus::Idle, 0};
 
 struct CardGuard {
   bool held;
@@ -262,6 +367,14 @@ void setTripFileState(bool ready, uint32_t bytes) {
   portEXIT_CRITICAL(&statsLock);
 }
 
+void setTyreFileState(bool ready, uint32_t bytes, uint32_t lastSequence) {
+  portENTER_CRITICAL(&statsLock);
+  counters.tyreFileReady = ready;
+  counters.tyreFileBytes = bytes;
+  counters.tyreLastSequence = lastSequence;
+  portEXIT_CRITICAL(&statsLock);
+}
+
 void setStartupComplete(bool complete) {
   portENTER_CRITICAL(&statsLock);
   counters.startupComplete = complete && !stopRequested.load();
@@ -299,6 +412,40 @@ void finishTrip(uint32_t id, TripAppendStatus status) {
   if (currentTrip.id == id && currentTrip.status == TripAppendStatus::Writing)
     currentTrip.status = status;
   portEXIT_CRITICAL(&tripLock);
+}
+
+bool hasPendingTyre() {
+  portENTER_CRITICAL(&tyreLock);
+  const bool pending = currentTyre.status == TyreAppendStatus::Pending;
+  portEXIT_CRITICAL(&tyreLock);
+  return pending;
+}
+
+bool hasActiveTyre() {
+  portENTER_CRITICAL(&tyreLock);
+  const bool active = currentTyre.status == TyreAppendStatus::Pending ||
+                      currentTyre.status == TyreAppendStatus::Writing;
+  portEXIT_CRITICAL(&tyreLock);
+  return active;
+}
+
+bool takePendingTyre(TyreRecord &record) {
+  portENTER_CRITICAL(&tyreLock);
+  const bool pending = currentTyre.status == TyreAppendStatus::Pending;
+  if (pending) {
+    record = requestedTyre;
+    currentTyre.status = TyreAppendStatus::Writing;
+  }
+  portEXIT_CRITICAL(&tyreLock);
+  return pending;
+}
+
+void finishTyre(uint32_t sequence, TyreAppendStatus status) {
+  portENTER_CRITICAL(&tyreLock);
+  if (currentTyre.sequence == sequence &&
+      currentTyre.status == TyreAppendStatus::Writing)
+    currentTyre.status = status;
+  portEXIT_CRITICAL(&tyreLock);
 }
 
 bool isLegacyLog(const String &name) {
@@ -491,6 +638,63 @@ bool validateOrCreateTripFile(uint32_t &bytes) {
     if (!tailValid) { countFailure(); return false; }
   }
   bytes = aligned;
+  return true;
+}
+
+// Check only the TYR1 header and final complete record. A torn partial tail
+// is trimmed; a complete record with a bad CRC remains intact for recovery.
+// This never scans the log or the card directory.
+bool validateOrCreateTyreFile(uint32_t &bytes, uint32_t &lastSequence) {
+  bytes = 0;
+  lastSequence = 0;
+  const uint64_t deviceId = ESP.getEfuseMac();
+  if (!deviceId) { countFailure(); return false; }
+  if (!SD.exists(kTyrePath)) {
+    File created = SD.open(kTyrePath, FILE_WRITE);
+    if (!created) { countFailure(); return false; }
+    uint8_t header[kTyreHeaderBytes] = {};
+    putLe32(header, kTyreMagic);
+    putLe32(header + 4, kTyreVersion);
+    putLe32(header + 8, kTyreRecordBytes);
+    putLe64(header + 16, deviceId);
+    const bool wrote = created.write(header, sizeof(header)) == sizeof(header);
+    created.flush();
+    created.close();
+    if (!wrote) { countFailure(); return false; }
+  }
+  File reader = SD.open(kTyrePath, FILE_READ);
+  if (!reader) { countFailure(); return false; }
+  const size_t size = reader.size();
+  uint8_t header[kTyreHeaderBytes];
+  const bool valid = size >= kTyreHeaderBytes && size <= UINT32_MAX &&
+      reader.read(header, sizeof(header)) == sizeof(header) &&
+      getLe32(header) == kTyreMagic &&
+      getLe32(header + 4) == kTyreVersion &&
+      getLe32(header + 8) == kTyreRecordBytes &&
+      getLe32(header + 12) == 0 &&
+      getLe64(header + 16) == deviceId;
+  reader.close();
+  if (!valid) { countFailure(); return false; }
+
+  uint32_t aligned = static_cast<uint32_t>(size);
+  aligned -= (aligned - kTyreHeaderBytes) % kTyreRecordBytes;
+  if (aligned != size && ::truncate(kVfsTyrePath, aligned) != 0) {
+    countFailure();
+    return false;
+  }
+  reader = SD.open(kTyrePath, FILE_READ);
+  const bool sizeOk = reader && reader.size() == aligned;
+  uint8_t tail[kTyreRecordBytes];
+  const bool tailOk = sizeOk &&
+      (aligned == kTyreHeaderBytes ||
+       (reader.seek(aligned - kTyreRecordBytes) &&
+        reader.read(tail, sizeof(tail)) == sizeof(tail) &&
+        validTyreRecord(tail)));
+  if (reader) reader.close();
+  if (!tailOk) { countFailure(); return false; }
+  bytes = aligned;
+  if (aligned > kTyreHeaderBytes)
+    lastSequence = getLe32(tail + kTyreSequenceOffset);
   return true;
 }
 
@@ -795,6 +999,55 @@ TripAppendStatus writeTrip(const TripRecord &record) {
   return TripAppendStatus::Written;
 }
 
+TyreAppendStatus writeTyre(const TyreRecord &record) {
+  CardGuard card;
+  if (!card.held) return TyreAppendStatus::IoError;
+  uint32_t size = 0;
+  uint32_t lastSequence = 0;
+  if (!validateOrCreateTyreFile(size, lastSequence)) {
+    setTyreFileState(false, 0, 0);
+    return TyreAppendStatus::IoError;
+  }
+  setTyreFileState(true, size, lastSequence);
+  uint8_t encoded[kTyreRecordBytes];
+  encodeTyreRecord(record, encoded);
+  if (size > kTyreHeaderBytes) {
+    if (record.sequence < lastSequence) return TyreAppendStatus::Conflict;
+    if (record.sequence == lastSequence) {
+      File reader = SD.open(kTyrePath, FILE_READ);
+      uint8_t tail[kTyreRecordBytes];
+      const bool read = reader && reader.seek(size - kTyreRecordBytes) &&
+          reader.read(tail, sizeof(tail)) == sizeof(tail);
+      if (reader) reader.close();
+      if (!read) { countFailure(); return TyreAppendStatus::IoError; }
+      return memcmp(tail, encoded, sizeof(tail)) == 0 ?
+          TyreAppendStatus::AlreadyPresent : TyreAppendStatus::Conflict;
+    }
+  }
+  if (size > UINT32_MAX - kTyreRecordBytes) {
+    countFailure();
+    return TyreAppendStatus::IoError;
+  }
+  File writer = SD.open(kTyrePath, FILE_APPEND);
+  if (!writer) { countFailure(); return TyreAppendStatus::IoError; }
+  const bool wrote = writer.size() == size &&
+      writer.write(encoded, sizeof(encoded)) == sizeof(encoded);
+  writer.flush();
+  writer.close();
+  if (!wrote) { countFailure(); return TyreAppendStatus::IoError; }
+  // A flushed append is acknowledged only after a bounded tail readback.
+  File verify = SD.open(kTyrePath, FILE_READ);
+  uint8_t tail[kTyreRecordBytes];
+  const bool verified = verify && verify.size() == size + kTyreRecordBytes &&
+      verify.seek(size) && verify.read(tail, sizeof(tail)) == sizeof(tail) &&
+      memcmp(tail, encoded, sizeof(tail)) == 0;
+  if (verify) verify.close();
+  if (!verified) { countFailure(); return TyreAppendStatus::IoError; }
+  setTyreFileState(true, size + kTyreRecordBytes, record.sequence);
+  countWritten();
+  return TyreAppendStatus::Written;
+}
+
 void writeOdometer(const OdometerEvent &event) {
   CardGuard card;
   if (!card.held) { countDropped(true); return; }
@@ -1087,6 +1340,14 @@ void writerTask(void *) {
     if (card.held && validateOrCreateTripFile(tripBytes))
       setTripFileState(true, tripBytes);
   }
+  if (!stopRequested.load()) {
+    CardGuard card;
+    uint32_t tyreBytes = 0;
+    uint32_t lastTyreSequence = 0;
+    if (card.held &&
+        validateOrCreateTyreFile(tyreBytes, lastTyreSequence))
+      setTyreFileState(true, tyreBytes, lastTyreSequence);
+  }
   bool cleanupComplete = false;
   while (!stopRequested.load() && !cleanupComplete) {
     cleanupComplete = clearLegacyLogsOnce();
@@ -1097,16 +1358,20 @@ void writerTask(void *) {
   OdometerEvent event;
   if (cleanupComplete) {
     while (!stopRequested.load() || uxQueueMessagesWaiting(sampleQueue) > 0 ||
-           hasActiveTrip()) {
+           hasActiveTrip() || hasActiveTyre()) {
       TripRecord tripRecord;
       if (takePendingTrip(tripRecord))
         finishTrip(tripRecord.id, writeTrip(tripRecord));
+      static TyreRecord tyreRecord;
+      if (takePendingTyre(tyreRecord))
+        finishTyre(tyreRecord.sequence, writeTyre(tyreRecord));
       uint32_t lookupKm = 0;
       uint32_t lookupId = 0;
       const TickType_t wait = pendingLookup(lookupKm, lookupId) ?
           pdMS_TO_TICKS(1) :
           historyRequested() ? pdMS_TO_TICKS(1) :
-          hasPendingTrip() ? pdMS_TO_TICKS(1) : pdMS_TO_TICKS(100);
+          (hasPendingTrip() || hasPendingTyre()) ?
+              pdMS_TO_TICKS(1) : pdMS_TO_TICKS(100);
       if (xQueueReceive(sampleQueue, &event, wait) == pdTRUE)
         writeOdometer(event);
       if (!stopRequested.load()) processLookupStep();
@@ -1140,6 +1405,7 @@ void writerTask(void *) {
   }
   setStartupComplete(false);
   setTripFileState(false, 0);
+  setTyreFileState(false, 0, 0);
   xSemaphoreGive(workerStopped);
   isRunning.store(false);
   vTaskDelete(nullptr);
@@ -1159,6 +1425,7 @@ bool begin() {
   stopRequested.store(false);
   setFileState(false, 0);
   setTripFileState(false, 0);
+  setTyreFileState(false, 0, 0);
   setStartupComplete(false);
   lookupScan.active = false;
   portENTER_CRITICAL(&lookupLock);
@@ -1174,6 +1441,10 @@ bool begin() {
   currentTrip = {TripAppendStatus::Idle, 0};
   requestedTrip = {};
   portEXIT_CRITICAL(&tripLock);
+  portENTER_CRITICAL(&tyreLock);
+  currentTyre = {TyreAppendStatus::Idle, 0};
+  requestedTyre = {};
+  portEXIT_CRITICAL(&tyreLock);
   isRunning.store(true);
   if (xTaskCreate(writerTask, "sd_log", 8192, nullptr, 0, &workerHandle) != pdPASS) {
     isRunning.store(false);
@@ -1241,6 +1512,37 @@ TripAppendResult tripResult() {
   portENTER_CRITICAL(&tripLock);
   const TripAppendResult result = currentTrip;
   portEXIT_CRITICAL(&tripLock);
+  return result;
+}
+
+bool submitTyre(const TyreRecord &record) {
+  const bool valid = validTyreRecordInput(record);
+  bool ready = false;
+  portENTER_CRITICAL(&statsLock);
+  ready = counters.startupComplete;
+  portEXIT_CRITICAL(&statsLock);
+  portENTER_CRITICAL(&tyreLock);
+  if (currentTyre.status == TyreAppendStatus::Pending ||
+      currentTyre.status == TyreAppendStatus::Writing) {
+    portEXIT_CRITICAL(&tyreLock);
+    return false;
+  }
+  if (!valid || !ready || !isRunning.load() || stopRequested.load()) {
+    currentTyre = {valid ? TyreAppendStatus::NotReady :
+                   TyreAppendStatus::Invalid, record.sequence};
+    portEXIT_CRITICAL(&tyreLock);
+    return false;
+  }
+  requestedTyre = record;
+  currentTyre = {TyreAppendStatus::Pending, record.sequence};
+  portEXIT_CRITICAL(&tyreLock);
+  return true;
+}
+
+TyreAppendResult tyreResult() {
+  portENTER_CRITICAL(&tyreLock);
+  const TyreAppendResult result = currentTyre;
+  portEXIT_CRITICAL(&tyreLock);
   return result;
 }
 
@@ -1360,6 +1662,56 @@ ReadResult readLatestTripRecord(uint8_t *output) {
       result.status = ReadStatus::IoError;
     } else {
       result.bytesRead = kTripRecordBytes;
+      result.status = ReadStatus::Ok;
+    }
+  }
+  reader.close();
+  return result;
+}
+
+ReadResult readLatestTyreRecord(uint8_t *output) {
+  ReadResult result = {ReadStatus::NotReady, 0, 0};
+  if (!output || !isRunning.load() || stopRequested.load()) return result;
+  {
+    portENTER_CRITICAL(&statsLock);
+    const bool ready = counters.tyreFileReady && counters.startupComplete;
+    portEXIT_CRITICAL(&statsLock);
+    if (!ready) return result;
+  }
+  // Never wait behind a slow SD write in the network/CAN/UI loop.
+  CardGuard card(pdMS_TO_TICKS(20));
+  if (!card.held) {
+    result.status = ReadStatus::Busy;
+    return result;
+  }
+  if (stopRequested.load()) return result;
+  File reader = SD.open(kTyrePath, FILE_READ);
+  if (!reader) {
+    result.status = ReadStatus::IoError;
+    return result;
+  }
+  const size_t size = reader.size();
+  uint8_t header[kTyreHeaderBytes];
+  const uint64_t deviceId = ESP.getEfuseMac();
+  if (size < kTyreHeaderBytes || size > UINT32_MAX ||
+      (size - kTyreHeaderBytes) % kTyreRecordBytes != 0 ||
+      reader.read(header, sizeof(header)) != sizeof(header) ||
+      getLe32(header) != kTyreMagic ||
+      getLe32(header + 4) != kTyreVersion ||
+      getLe32(header + 8) != kTyreRecordBytes ||
+      getLe32(header + 12) != 0 ||
+      !deviceId || getLe64(header + 16) != deviceId) {
+    result.status = ReadStatus::IoError;
+  } else {
+    result.fileBytes = static_cast<uint32_t>(size);
+    if (result.fileBytes < kTyreHeaderBytes + kTyreRecordBytes) {
+      result.status = ReadStatus::OutOfRange;
+    } else if (!reader.seek(result.fileBytes - kTyreRecordBytes) ||
+               reader.read(output, kTyreRecordBytes) != kTyreRecordBytes ||
+               !validTyreRecord(output)) {
+      result.status = ReadStatus::IoError;
+    } else {
+      result.bytesRead = kTyreRecordBytes;
       result.status = ReadStatus::Ok;
     }
   }

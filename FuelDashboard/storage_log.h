@@ -28,6 +28,46 @@ constexpr uint32_t kTripVersion = 1U;
 constexpr uint32_t kTripHeaderBytes = 16U;
 constexpr uint32_t kTripRecordBytes = 160U;
 
+// TYR1 activity journal. The file has a 24-byte header: 16 bytes of format
+// metadata plus this LCD's 64-bit eFuse MAC at offset 16. Fixed 400-byte
+// post-change snapshots follow, each with a CRC32. Positions never change ID;
+// movement changes the data stored at those positions. Sequence comes from
+// the already-verified tyre NVS snapshot and is the upload idempotency key.
+constexpr uint32_t kTyreMagic = 0x31525954U; // Bytes "TYR1".
+constexpr uint32_t kTyreVersion = 1U;
+constexpr uint32_t kTyreHeaderBytes = 24U;
+constexpr uint32_t kTyreRecordBytes = 400U;
+constexpr uint8_t kTyreSlots = 42U;
+constexpr uint8_t kTyreGroups = 5U;
+
+enum class TyreAction : uint8_t {
+  New = 1, Move = 2, Swap = 3, Delete = 4, SetLife = 5,
+  Recovery = 6 // One post-change snapshot after a missed SD append.
+};
+
+struct TyreRecord {
+  uint32_t sequence;
+  TyreAction action;
+  uint8_t source; // Move/Swap: slot 1..42; SetLife: group 0..4; else zero.
+  uint8_t destination; // Move/Swap: slot 1..42; else zero.
+  uint64_t affectedMask; // New/Delete: selected slots; Move/Swap: both; else zero.
+  uint32_t utcSeconds; // Zero if wall time is unavailable.
+  uint32_t uptimeMs;
+  double virtualKm; // Same monotonic trip distance used by tyre_state.
+  uint64_t activeMask;
+  double baselineKm[kTyreSlots];
+  uint32_t lifeKm[kTyreGroups];
+};
+
+enum class TyreAppendStatus : uint8_t {
+  Idle, Pending, Writing, Written, AlreadyPresent, NotReady, IoError,
+  Conflict, Invalid
+};
+struct TyreAppendResult {
+  TyreAppendStatus status;
+  uint32_t sequence;
+};
+
 enum TripRecordFlags : uint16_t {
   TripStartOdometerValid = 1U << 0,
   TripEndOdometerValid = 1U << 1,
@@ -141,6 +181,9 @@ struct Stats {
   uint32_t fileBytes; // Cached byte length; no SD read is needed for the UI.
   bool tripFileReady; // Valid /logs/tripdata.bin exists on the mounted card.
   uint32_t tripFileBytes; // Cached size, including the 16-byte header.
+  bool tyreFileReady; // Valid /logs/tyredata.bin header and tail.
+  uint32_t tyreFileBytes; // Cached size, including the 16-byte header.
+  uint32_t tyreLastSequence; // Last verified TYR1 record, zero if empty.
 };
 
 // Call begin only after SD.begin and /logs creation have succeeded.
@@ -152,6 +195,10 @@ bool submitOdometer(const OdometerEvent &event);
 // AlreadyPresent for the same ID. Reuse an identical snapshot on retry.
 bool submitTrip(const TripRecord &record);
 TripAppendResult tripResult();
+// One pending tyre snapshot at a time. Never write directly from touch/CAN.
+// A retry with an identical sequence and bytes is acknowledged once.
+bool submitTyre(const TyreRecord &record);
+TyreAppendResult tyreResult();
 // Flushes and closes the active file. Only unmount SD after this succeeds.
 bool stop(uint32_t timeoutMs = 5000);
 Stats stats();
@@ -161,6 +208,9 @@ ReadResult readOdometerChunk(uint32_t offset, uint8_t *output);
 // Reads only the final fixed-size trip entry. No directory or file scan;
 // caller sends bytes after the SD mutex has been released.
 ReadResult readLatestTripRecord(uint8_t *output);
+// Read the newest fixed-size TYR1 record under the card mutex. The result
+// reports the file size observed while holding that same mutex.
+ReadResult readLatestTyreRecord(uint8_t *output);
 // Search newest records first, reading no more than 5 MiB. Returns false if a
 // lookup is already running or the SD logger is not ready.
 bool requestLookup(uint32_t wholeKm);

@@ -129,6 +129,15 @@ bool ready() {
   return storageStatus == Result::Ok;
 }
 
+bool snapshot(SnapshotView &out) {
+  if (!ready()) return false;
+  out.sequence = state.sequence;
+  out.activeMask = state.activeMask;
+  memcpy(out.baselineKm, state.baselineKm, sizeof(out.baselineKm));
+  memcpy(out.lifeKm, state.lifeKm, sizeof(out.lifeKm));
+  return true;
+}
+
 bool active(uint8_t slot) {
   return ready() && validSlot(slot) && (state.activeMask & slotBit(slot));
 }
