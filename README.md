@@ -2,9 +2,17 @@
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.45.0**. This build retains the original 800×480 LCD's SD odometer log and saved START ODO beneath FUEL on each resettable Trip & Economy card. It adds a bounded local Wi-Fi download for the odometer log. Existing trips have no saved starting reading and show `--` until reset. Lifespan continues to show the live ECM total. See `releases/v0.45.0/TEST_RECORD.md` for build and on-device verification.
+Current firmware version: **v0.51.0**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. This release rebuilds Auto Fuel Correction from saved full-refill history and adds logged partial top-ups. See `releases/v0.51.0/TEST_RECORD.md` for build and on-device verification.
 
-The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.45.0 release record take precedence for the present interface.
+The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.51.0 release record take precedence for the present interface.
+
+## Fuel correction from saved refills (v0.51.0)
+
+Auto Fuel Correction reads `/logs/tripdata.bin` in bounded chunks on the SD worker. Each Refuel Trip reset is a same-level full-refill boundary. For a usable interval, the ECM fuel is the difference between the two full-refill raw totals; actual fuel is the final full fill plus any logged TOP UP entries between those boundaries. The factor is total actual millilitres divided by total ECM millilitres across valid intervals, rounded to five decimals. Skipping pump litres still saves a full-refill boundary but contributes no sample. The first saved boundary cannot produce an exact interval on its own.
+
+The **TOP UP** button in Refuel Trip records a partial fill and its ECM odometer and fuel snapshot without resetting the trip. Enter the litres and tap LOG TOP UP twice to confirm. It is saved as a fixed 160-byte `tripdata.bin` record with trip index 3. A Refuel Trip reset still records only the litres from the final full fill; the scanner adds top-up entries when calculating the interval. A failed SD write keeps the pending top-up for retry after restart and blocks a trip reset until saved.
+
+Turning auto correction on scans the file, including records saved while it was off. After a pumped full-refill trip has been saved and reset, a valid new factor is shown for **APPLY FACTOR** or **KEEP CURRENT**. The factor is unchanged if there is no complete usable interval, the SD scan fails, or the proposal is kept. The factor already occupies bytes 36–39 of every trip record as a little-endian integer in parts per million; it records the factor active when that record was saved. A trip that spans a manual factor change may have accumulated fuel under more than one factor. `GET /diag/fuel-auto` exposes the cached scan status without reading the SD card in the HTTP handler.
 
 ## SD odometer log
 

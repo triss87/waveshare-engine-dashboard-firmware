@@ -1,0 +1,6 @@
+# v0.51.0 verification for the 800×480 LCD
+
+- Build: Arduino CLI passed for the target FQBN with 1,911,834 sketch bytes and 96,300 global RAM bytes. The 1,911,984-byte app image fits the 3,342,336-byte OTA slot. SHA-256 is in `MANIFEST.md`.
+- Code review: the background SD scan reads at most 5 MiB in bounded chunks, deduplicates same-ID pump revisions, uses raw ECM fuel differences across full-refill boundaries, includes recorded top-ups once, and leaves the factor unchanged if the interval is missing, invalid, or unapproved. More than 64 pending top-ups rejects the affected interval and allows a later interval to be considered. A checked NVS marker distinguishes handled history and defers a newly enabled Auto mode until the next full refill.
+- Save order: the trip record and reset state commit before a new factor is offered. TOP UP confirms litres with a second tap, captures fresh ECM totals, keeps an NVS intent until the SD write is confirmed, and holds a trip reset while that intent remains.
+- `git diff --check` passed. On-device v0.51.0 installation, touch operation, SD history scan, TOP UP entry, and a two-boundary factor proposal remain pending. No fuel factor was changed on the installed LCD during this build.

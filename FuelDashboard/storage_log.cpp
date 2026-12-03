@@ -21,6 +21,17 @@ constexpr uint32_t kQueueDepth = 128;
 constexpr uint32_t kOdometerFlushIntervalMs = 1000;
 constexpr uint32_t kMaxLookupScanBytes = 5U * 1024U * 1024U;
 constexpr uint16_t kLookupChunkBytes = 1024U; // Whole 16-byte records only.
+constexpr uint32_t kMaxTripHistoryScanBytes = 5U * 1024U * 1024U;
+constexpr uint16_t kTripHistoryChunkRecords = 6U;
+constexpr uint16_t kTripHistoryChunkBytes =
+    kTripHistoryChunkRecords * kTripRecordBytes; // 960 bytes per SD read.
+constexpr uint8_t kMaxPendingTopUps = 64;
+constexpr uint32_t kMaximumEcmFuelRaw = 0xFB000000UL;
+constexpr uint32_t kMinIntervalFuelMl = 100000U;
+constexpr uint32_t kMaxIntervalFuelMl = 10000000U;
+constexpr uint32_t kMaxSinglePumpMl = 10000000U;
+constexpr uint32_t kMinHistoryFactorPpm = 900000U;
+constexpr uint32_t kMaxHistoryFactorPpm = 1200000U;
 constexpr char kBinaryPath[] = "/logs/odometer-v1.bin";
 constexpr char kVfsBinaryPath[] = "/sdcard/logs/odometer-v1.bin";
 constexpr char kTripPath[] = "/logs/tripdata.bin";
@@ -42,6 +53,17 @@ uint32_t getLe32(const uint8_t *data) {
          (static_cast<uint32_t>(data[1]) << 8) |
          (static_cast<uint32_t>(data[2]) << 16) |
          (static_cast<uint32_t>(data[3]) << 24);
+}
+
+uint64_t getLe64(const uint8_t *data) {
+  return uint64_t(getLe32(data)) | (uint64_t(getLe32(data + 4)) << 32);
+}
+
+double getLeDouble(const uint8_t *data) {
+  const uint64_t bits = getLe64(data);
+  double value = 0;
+  memcpy(&value, &bits, sizeof(value));
+  return value;
 }
 
 void putLe16(uint8_t *out, uint16_t value) {
@@ -131,6 +153,30 @@ struct LookupScan {
   bool hasNewerFuel;
 };
 LookupScan lookupScan = {};
+portMUX_TYPE tripHistoryLock = portMUX_INITIALIZER_UNLOCKED;
+TripFuelHistoryResult currentTripHistory = {TripFuelHistoryStatus::Idle};
+
+struct PendingTopUp {
+  uint32_t fuelRaw;
+  uint32_t odometerRaw;
+  uint32_t pumpMl;
+};
+struct TripHistoryScan {
+  bool active;
+  bool hasPendingRecord;
+  bool hasBaseline;
+  bool topUpOverflow;
+  uint8_t pendingTopUpCount;
+  uint32_t cursor;
+  uint32_t baselineFuelRaw;
+  uint32_t baselineOdometerRaw;
+  uint32_t overflowMaxFuelRaw;
+  uint32_t overflowMaxOdometerRaw;
+  uint8_t pendingRecord[kTripRecordBytes];
+  PendingTopUp pendingTopUps[kMaxPendingTopUps];
+  TripFuelHistoryResult result;
+};
+TripHistoryScan tripHistoryScan = {};
 portMUX_TYPE tripLock = portMUX_INITIALIZER_UNLOCKED;
 TripRecord requestedTrip = {};
 TripAppendResult currentTrip = {TripAppendStatus::Idle, 0};
@@ -465,6 +511,242 @@ bool isPumpRevisionOf(const uint8_t *oldRecord, const uint8_t *newRecord) {
   return true;
 }
 
+bool historyRequested() {
+  portENTER_CRITICAL(&tripHistoryLock);
+  const bool requested =
+      currentTripHistory.status == TripFuelHistoryStatus::Scanning;
+  portEXIT_CRITICAL(&tripHistoryLock);
+  return requested;
+}
+
+void publishTripHistory() {
+  portENTER_CRITICAL(&tripHistoryLock);
+  if (currentTripHistory.status == TripFuelHistoryStatus::Scanning)
+    currentTripHistory = tripHistoryScan.result;
+  portEXIT_CRITICAL(&tripHistoryLock);
+}
+
+void finishTripHistory(TripFuelHistoryStatus status) {
+  tripHistoryScan.active = false;
+  tripHistoryScan.result.status = status;
+  portENTER_CRITICAL(&tripHistoryLock);
+  if (currentTripHistory.status == TripFuelHistoryStatus::Scanning)
+    currentTripHistory = tripHistoryScan.result;
+  portEXIT_CRITICAL(&tripHistoryLock);
+}
+
+bool validHistoryRecord(const uint8_t *record) {
+  constexpr uint16_t knownFlags = TripStartOdometerValid |
+      TripEndOdometerValid | TripStartFuelValid | TripEndFuelValid |
+      TripStartTimeValid | TripEndTimeValid | TripPumpLitersValid |
+      TripFuelSplitEstimated | TripPumpRevision;
+  const uint8_t index = record[8];
+  const uint16_t flags = uint16_t(record[10]) | (uint16_t(record[11]) << 8);
+  return validTripRecord(record) && index < 4 && record[9] == 0 &&
+      (flags & ~knownFlags) == 0 &&
+      (!(flags & TripPumpRevision) ||
+       (index == 0 && (flags & TripPumpLitersValid))) &&
+      (index != 3 ||
+       ((flags & (TripPumpLitersValid | TripEndFuelValid |
+                  TripEndOdometerValid)) ==
+        (TripPumpLitersValid | TripEndFuelValid | TripEndOdometerValid)));
+}
+
+bool validPumpMl(const uint8_t *record, uint32_t &pumpMl) {
+  const double liters = getLeDouble(record + 56);
+  if (!isfinite(liters) || liters <= 0.0 ||
+      liters > double(kMaxSinglePumpMl) / 1000.0) return false;
+  const uint64_t rounded = static_cast<uint64_t>(llround(liters * 1000.0));
+  if (!rounded || rounded > kMaxSinglePumpMl) return false;
+  pumpMl = static_cast<uint32_t>(rounded);
+  return true;
+}
+
+bool afterBaseline(const PendingTopUp &topUp, const TripHistoryScan &scan) {
+  return topUp.fuelRaw >= scan.baselineFuelRaw &&
+         topUp.odometerRaw >= scan.baselineOdometerRaw;
+}
+
+void rememberOverflowTopUp(TripHistoryScan &scan, uint32_t fuelRaw,
+                           uint32_t odometerRaw) {
+  if (fuelRaw > scan.overflowMaxFuelRaw)
+    scan.overflowMaxFuelRaw = fuelRaw;
+  if (odometerRaw > scan.overflowMaxOdometerRaw)
+    scan.overflowMaxOdometerRaw = odometerRaw;
+}
+
+bool consumeLogicalHistoryRecord(const uint8_t *record) {
+  TripHistoryScan &scan = tripHistoryScan;
+  TripFuelHistoryResult &result = scan.result;
+  ++result.logicalRecords;
+  const uint8_t index = record[8];
+  const uint16_t flags = uint16_t(record[10]) | (uint16_t(record[11]) << 8);
+  const uint32_t id = getLe32(record + 4);
+
+  if (index == 3) {
+    ++result.logicalTopUps;
+    uint32_t pumpMl = 0;
+    const uint32_t fuelRaw = getLe32(record + 32);
+    const uint32_t odometerRaw = getLe32(record + 24);
+    if (!validPumpMl(record, pumpMl) || fuelRaw >= kMaximumEcmFuelRaw ||
+        odometerRaw >= kMaximumEcmFuelRaw) {
+      // Its litres or position are unknown. Skipping it could make a later
+      // full-to-full interval look like the ECM used too much fuel.
+      return false;
+    }
+    if (scan.hasBaseline &&
+        (fuelRaw < scan.baselineFuelRaw ||
+         odometerRaw < scan.baselineOdometerRaw)) {
+      // Older or disagreeing counters cannot safely place this top-up in the
+      // current interval, even when the record was appended later.
+      return false;
+    }
+    if (scan.topUpOverflow) {
+      rememberOverflowTopUp(scan, fuelRaw, odometerRaw);
+      ++result.ignoredTopUps;
+      return true;
+    }
+    if (scan.pendingTopUpCount >= kMaxPendingTopUps) {
+      // This interval cannot be measured without holding more top-ups in RAM.
+      // Discard its amounts and resume only after a full boundary beyond all
+      // discarded snapshots, including any later backdated full refill.
+      for (uint8_t i = 0; i < scan.pendingTopUpCount; ++i)
+        rememberOverflowTopUp(scan, scan.pendingTopUps[i].fuelRaw,
+                              scan.pendingTopUps[i].odometerRaw);
+      rememberOverflowTopUp(scan, fuelRaw, odometerRaw);
+      result.ignoredTopUps += uint32_t(scan.pendingTopUpCount) + 1U;
+      scan.pendingTopUpCount = 0;
+      scan.topUpOverflow = true;
+      return true;
+    }
+    scan.pendingTopUps[scan.pendingTopUpCount++] =
+        {fuelRaw, odometerRaw, pumpMl};
+    return true;
+  }
+
+  if (index != 0) return true;
+  ++result.logicalRefuels;
+  result.latestRefuelId = id;
+  const uint32_t fuelRaw = getLe32(record + 32);
+  const uint32_t odometerRaw = getLe32(record + 24);
+  if (scan.topUpOverflow) {
+    ++result.rejectedIntervals;
+    if ((flags & (TripEndFuelValid | TripEndOdometerValid)) ==
+            (TripEndFuelValid | TripEndOdometerValid) &&
+        fuelRaw < kMaximumEcmFuelRaw &&
+        odometerRaw < kMaximumEcmFuelRaw) {
+      scan.baselineFuelRaw = fuelRaw;
+      scan.baselineOdometerRaw = odometerRaw;
+      scan.hasBaseline = true;
+      if (fuelRaw >= scan.overflowMaxFuelRaw &&
+          odometerRaw >= scan.overflowMaxOdometerRaw) {
+        scan.topUpOverflow = false;
+        scan.overflowMaxFuelRaw = 0;
+        scan.overflowMaxOdometerRaw = 0;
+      }
+    } else {
+      scan.hasBaseline = false;
+    }
+    return true;
+  }
+  if ((flags & (TripEndFuelValid | TripEndOdometerValid)) !=
+          (TripEndFuelValid | TripEndOdometerValid) ||
+      fuelRaw >= kMaximumEcmFuelRaw ||
+      odometerRaw >= kMaximumEcmFuelRaw) {
+    if (scan.pendingTopUpCount) return false;
+    scan.hasBaseline = false;
+    ++result.rejectedIntervals;
+    return true;
+  }
+
+  if (scan.hasBaseline &&
+      (fuelRaw < scan.baselineFuelRaw ||
+       odometerRaw < scan.baselineOdometerRaw)) {
+    if (scan.pendingTopUpCount) return false;
+    // An ECM or odometer rebaseline starts a new calibration epoch.
+    result.totalRawMl = 0;
+    result.totalPumpMl = 0;
+    result.totalTopUpMl = 0;
+    result.usableIntervals = 0;
+    result.usedTopUps = 0;
+    result.latestSampleRefuelId = 0;
+    result.suggestedPpm = 0;
+    ++result.rejectedIntervals;
+    scan.baselineFuelRaw = fuelRaw;
+    scan.baselineOdometerRaw = odometerRaw;
+    return true;
+  }
+
+  uint64_t intervalTopUpMl = 0;
+  uint32_t intervalTopUps = 0;
+  uint8_t kept = 0;
+  for (uint8_t i = 0; i < scan.pendingTopUpCount; ++i) {
+    const PendingTopUp topUp = scan.pendingTopUps[i];
+    const bool fuelAtOrBefore = topUp.fuelRaw <= fuelRaw;
+    const bool odometerAtOrBefore = topUp.odometerRaw <= odometerRaw;
+    if (fuelAtOrBefore != odometerAtOrBefore) {
+      // A boundary between the two snapshots cannot establish which side of
+      // the full refill received this top-up.
+      return false;
+    }
+    if (fuelAtOrBefore) {
+      if (scan.hasBaseline && afterBaseline(topUp, scan)) {
+        intervalTopUpMl += topUp.pumpMl;
+        ++intervalTopUps;
+      } else if (scan.hasBaseline) {
+        // The top-up lies outside this full-to-full interval. Treat its
+        // placement as ambiguous rather than undercounting actual litres.
+        return false;
+      } else {
+        // The first full refill establishes a baseline; earlier top-ups
+        // cannot contribute to a measured interval in this file.
+        ++result.ignoredTopUps;
+      }
+    } else {
+      scan.pendingTopUps[kept++] = topUp;
+    }
+  }
+  scan.pendingTopUpCount = kept;
+
+  if (scan.hasBaseline && (flags & TripPumpLitersValid)) {
+    uint32_t finalPumpMl = 0;
+    const uint64_t rawMl = uint64_t(fuelRaw - scan.baselineFuelRaw);
+    const bool validAmount = validPumpMl(record, finalPumpMl);
+    const uint64_t actualMl = intervalTopUpMl + finalPumpMl;
+    const uint64_t individualPpm = rawMl ?
+        (actualMl * 1000000ULL + rawMl / 2) / rawMl : 0;
+    if (validAmount && rawMl >= kMinIntervalFuelMl &&
+        rawMl <= kMaxIntervalFuelMl &&
+        actualMl >= kMinIntervalFuelMl &&
+        actualMl <= kMaxIntervalFuelMl &&
+        individualPpm >= kMinHistoryFactorPpm &&
+        individualPpm <= kMaxHistoryFactorPpm) {
+      result.totalRawMl += rawMl;
+      result.totalPumpMl += actualMl;
+      result.totalTopUpMl += intervalTopUpMl;
+      result.usedTopUps += intervalTopUps;
+      ++result.usableIntervals;
+      result.latestSampleRefuelId = id;
+      // One part in 100000, expressed in the app's ppm convention.
+      const uint64_t rounded =
+          (result.totalPumpMl * 100000ULL + result.totalRawMl / 2) /
+          result.totalRawMl;
+      result.suggestedPpm = static_cast<uint32_t>(rounded * 10ULL);
+    } else {
+      ++result.rejectedIntervals;
+      result.ignoredTopUps += intervalTopUps;
+    }
+  } else if (intervalTopUps) {
+    // A skipped final-fill amount cannot close a measured interval.
+    ++result.rejectedIntervals;
+    result.ignoredTopUps += intervalTopUps;
+  }
+  scan.baselineFuelRaw = fuelRaw;
+  scan.baselineOdometerRaw = odometerRaw;
+  scan.hasBaseline = true;
+  return true;
+}
+
 TripAppendStatus writeTrip(const TripRecord &record) {
   CardGuard card;
   if (!card.held) return TripAppendStatus::IoError;
@@ -664,6 +946,128 @@ void processLookupStep() {
     finishLookup(generation, LookupStatus::TooOld);
 }
 
+void processTripHistoryStep() {
+  if (!historyRequested()) {
+    tripHistoryScan.active = false;
+    return;
+  }
+  if (stopRequested.load()) {
+    finishTripHistory(TripFuelHistoryStatus::NotReady);
+    return;
+  }
+  if (!tripHistoryScan.active) {
+    tripHistoryScan = {};
+    tripHistoryScan.result.status = TripFuelHistoryStatus::Scanning;
+    CardGuard card(pdMS_TO_TICKS(20));
+    if (!card.held) return;
+    File reader = SD.open(kTripPath, FILE_READ);
+    if (!reader) {
+      finishTripHistory(TripFuelHistoryStatus::IoError);
+      return;
+    }
+    const size_t size = reader.size();
+    if (size <= UINT32_MAX)
+      tripHistoryScan.result.fileBytes = static_cast<uint32_t>(size);
+    uint8_t header[kTripHeaderBytes] = {};
+    const bool valid = size >= kTripHeaderBytes && size <= UINT32_MAX &&
+        (size - kTripHeaderBytes) % kTripRecordBytes == 0 &&
+        reader.read(header, sizeof(header)) == sizeof(header) &&
+        getLe32(header) == kTripMagic &&
+        getLe32(header + 4) == kTripVersion &&
+        getLe32(header + 8) == kTripRecordBytes &&
+        getLe32(header + 12) == 0;
+    reader.close();
+    if (size > kMaxTripHistoryScanBytes) {
+      finishTripHistory(TripFuelHistoryStatus::TooLarge);
+      return;
+    }
+    if (!valid) {
+      finishTripHistory(TripFuelHistoryStatus::Invalid);
+      return;
+    }
+    tripHistoryScan.active = true;
+    tripHistoryScan.cursor = kTripHeaderBytes;
+    tripHistoryScan.result.status = TripFuelHistoryStatus::Scanning;
+    tripHistoryScan.result.fileBytes = static_cast<uint32_t>(size);
+    tripHistoryScan.result.scannedBytes = kTripHeaderBytes;
+    publishTripHistory();
+    if (size == kTripHeaderBytes) {
+      finishTripHistory(TripFuelHistoryStatus::Insufficient);
+      return;
+    }
+  }
+
+  TripHistoryScan &scan = tripHistoryScan;
+  const uint32_t remaining = scan.result.fileBytes - scan.cursor;
+  const uint32_t count = remaining < kTripHistoryChunkBytes ?
+      remaining : kTripHistoryChunkBytes;
+  static uint8_t records[kTripHistoryChunkBytes];
+  {
+    CardGuard card(pdMS_TO_TICKS(20));
+    if (!card.held) return;
+    File reader = SD.open(kTripPath, FILE_READ);
+    if (!reader) {
+      finishTripHistory(TripFuelHistoryStatus::IoError);
+      return;
+    }
+    if (reader.size() != scan.result.fileBytes) {
+      reader.close();
+      // A newly appended record changes the snapshot. Restart rather than
+      // mixing old and new file lengths in one weighted result.
+      scan.active = false;
+      return;
+    }
+    const bool read = reader.seek(scan.cursor) &&
+        reader.read(records, count) == static_cast<int>(count);
+    reader.close();
+    if (!read) {
+      finishTripHistory(TripFuelHistoryStatus::IoError);
+      return;
+    }
+  }
+  for (uint32_t pos = 0; pos < count; pos += kTripRecordBytes) {
+    const uint8_t *record = records + pos;
+    if (!validHistoryRecord(record)) {
+      finishTripHistory(TripFuelHistoryStatus::Invalid);
+      return;
+    }
+    scan.result.tailCrc32 = getLe32(record + 156);
+    if (!scan.hasPendingRecord) {
+      memcpy(scan.pendingRecord, record, kTripRecordBytes);
+      scan.hasPendingRecord = true;
+      continue;
+    }
+    const uint32_t previousId = getLe32(scan.pendingRecord + 4);
+    const uint32_t id = getLe32(record + 4);
+    if (id == previousId) {
+      if (!isPumpRevisionOf(scan.pendingRecord, record)) {
+        finishTripHistory(TripFuelHistoryStatus::Invalid);
+        return;
+      }
+      memcpy(scan.pendingRecord, record, kTripRecordBytes);
+    } else {
+      if (id < previousId ||
+          !consumeLogicalHistoryRecord(scan.pendingRecord)) {
+        finishTripHistory(TripFuelHistoryStatus::Invalid);
+        return;
+      }
+      memcpy(scan.pendingRecord, record, kTripRecordBytes);
+    }
+  }
+  scan.cursor += count;
+  scan.result.scannedBytes = scan.cursor;
+  publishTripHistory();
+  if (scan.cursor == scan.result.fileBytes) {
+    if (scan.hasPendingRecord &&
+        !consumeLogicalHistoryRecord(scan.pendingRecord)) {
+      finishTripHistory(TripFuelHistoryStatus::Invalid);
+      return;
+    }
+    finishTripHistory(scan.result.usableIntervals ?
+        TripFuelHistoryStatus::Ready : TripFuelHistoryStatus::Insufficient);
+  }
+}
+
 void writerTask(void *) {
   // Startup file creation, validation and the one-time old-log deletion run
   // here, off the CAN/UI loop. A failed card/NVS operation is retried without
@@ -701,10 +1105,13 @@ void writerTask(void *) {
       uint32_t lookupId = 0;
       const TickType_t wait = pendingLookup(lookupKm, lookupId) ?
           pdMS_TO_TICKS(1) :
+          historyRequested() ? pdMS_TO_TICKS(1) :
           hasPendingTrip() ? pdMS_TO_TICKS(1) : pdMS_TO_TICKS(100);
       if (xQueueReceive(sampleQueue, &event, wait) == pdTRUE)
         writeOdometer(event);
       if (!stopRequested.load()) processLookupStep();
+      if (!stopRequested.load() && !pendingLookup(lookupKm, lookupId))
+        processTripHistoryStep();
       const uint32_t now = millis();
       if (odometerFile && now - lastFlushMs >= kOdometerFlushIntervalMs) {
         CardGuard card;
@@ -713,7 +1120,8 @@ void writerTask(void *) {
           lastFlushMs = now;
         }
       }
-      if (pendingLookup(lookupKm, lookupId)) vTaskDelay(1);
+      if (pendingLookup(lookupKm, lookupId) || historyRequested())
+        vTaskDelay(1);
     }
   } else {
     while (xQueueReceive(sampleQueue, &event, 0) == pdTRUE) countDropped(true);
@@ -722,6 +1130,7 @@ void writerTask(void *) {
   uint32_t lookupId = 0;
   if (pendingLookup(lookupKm, lookupId))
     finishLookup(lookupId, LookupStatus::NotReady);
+  if (historyRequested()) finishTripHistory(TripFuelHistoryStatus::NotReady);
   {
     CardGuard card;
     if (card.held && odometerFile) {
@@ -757,6 +1166,10 @@ bool begin() {
   currentLookup = {LookupStatus::Idle, 0, 0};
   requestedLookupKm = 0;
   portEXIT_CRITICAL(&lookupLock);
+  tripHistoryScan = {};
+  portENTER_CRITICAL(&tripHistoryLock);
+  currentTripHistory = {TripFuelHistoryStatus::Idle};
+  portEXIT_CRITICAL(&tripHistoryLock);
   portENTER_CRITICAL(&tripLock);
   currentTrip = {TripAppendStatus::Idle, 0};
   requestedTrip = {};
@@ -784,14 +1197,24 @@ bool submitTrip(const TripRecord &record) {
       TripEndOdometerValid | TripStartFuelValid | TripEndFuelValid |
       TripStartTimeValid | TripEndTimeValid | TripPumpLitersValid |
       TripFuelSplitEstimated | TripPumpRevision;
-  const bool valid = record.id != 0 && record.tripIndex < 3 &&
+  const bool topUp = record.tripIndex == 3;
+  const bool valid = record.id != 0 && record.tripIndex < 4 &&
       (record.flags & ~kKnownFlags) == 0 &&
       (!(record.flags & TripPumpRevision) ||
-       (record.flags & TripPumpLitersValid)) &&
+       (record.tripIndex == 0 && (record.flags & TripPumpLitersValid))) &&
       isfinite(record.distanceKm) && record.distanceKm >= 0 &&
       isfinite(record.fuelLiters) && record.fuelLiters >= 0 &&
       (!(record.flags & TripPumpLitersValid) ||
-       (isfinite(record.pumpLiters) && record.pumpLiters >= 0));
+       (isfinite(record.pumpLiters) && record.pumpLiters >= 0)) &&
+      (!topUp ||
+       ((record.flags & (TripPumpLitersValid | TripEndFuelValid |
+                         TripEndOdometerValid)) ==
+            (TripPumpLitersValid | TripEndFuelValid |
+             TripEndOdometerValid) &&
+        isfinite(record.pumpLiters) && record.pumpLiters > 0 &&
+        record.pumpLiters <= double(kMaxSinglePumpMl) / 1000.0 &&
+        record.endFuelRaw < kMaximumEcmFuelRaw &&
+        record.endOdometerRaw < kMaximumEcmFuelRaw));
   bool ready = false;
   portENTER_CRITICAL(&statsLock);
   ready = counters.startupComplete && counters.tripFileReady;
@@ -833,6 +1256,10 @@ bool stop(uint32_t timeoutMs) {
     currentLookup = {LookupStatus::NotReady, 0, 0};
   }
   portEXIT_CRITICAL(&lookupLock);
+  portENTER_CRITICAL(&tripHistoryLock);
+  if (currentTripHistory.status == TripFuelHistoryStatus::Scanning)
+    currentTripHistory.status = TripFuelHistoryStatus::NotReady;
+  portEXIT_CRITICAL(&tripHistoryLock);
   setStartupComplete(false);
   if (!workerStopped || xSemaphoreTake(workerStopped, pdMS_TO_TICKS(timeoutMs)) != pdTRUE)
     return false;
@@ -983,6 +1410,40 @@ void cancelLookup() {
   ++lookupGeneration;
   currentLookup = {LookupStatus::Idle, 0, 0};
   portEXIT_CRITICAL(&lookupLock);
+}
+
+bool requestTripFuelHistoryScan() {
+  bool ready = false;
+  portENTER_CRITICAL(&statsLock);
+  ready = counters.tripFileReady && counters.startupComplete;
+  portEXIT_CRITICAL(&statsLock);
+  if (!isRunning.load() || stopRequested.load() || !ready) {
+    portENTER_CRITICAL(&tripHistoryLock);
+    if (currentTripHistory.status != TripFuelHistoryStatus::Scanning)
+      currentTripHistory = {TripFuelHistoryStatus::NotReady};
+    portEXIT_CRITICAL(&tripHistoryLock);
+    return false;
+  }
+  portENTER_CRITICAL(&tripHistoryLock);
+  if (currentTripHistory.status == TripFuelHistoryStatus::Scanning) {
+    portEXIT_CRITICAL(&tripHistoryLock);
+    return false;
+  }
+  if (!isRunning.load() || stopRequested.load()) {
+    currentTripHistory = {TripFuelHistoryStatus::NotReady};
+    portEXIT_CRITICAL(&tripHistoryLock);
+    return false;
+  }
+  currentTripHistory = {TripFuelHistoryStatus::Scanning};
+  portEXIT_CRITICAL(&tripHistoryLock);
+  return true;
+}
+
+TripFuelHistoryResult tripFuelHistoryResult() {
+  portENTER_CRITICAL(&tripHistoryLock);
+  const TripFuelHistoryResult result = currentTripHistory;
+  portEXIT_CRITICAL(&tripHistoryLock);
+  return result;
 }
 
 } // namespace storage_log

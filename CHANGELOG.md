@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.51.0 — 2026-12-03
+
+- Rebuild automatic fuel correction from verified `tripdata.bin` history. A bounded SD worker scan deduplicates revised trip records, pairs successive same-level full refills, includes logged top-ups, and calculates a weighted pump/ECM factor. Turning auto correction back on rescans entries saved while it was off. Fewer than two full refill boundaries keep the active factor unchanged.
+- Save and reset Refuel Trip before showing a proposed factor. APPLY FACTOR and KEEP CURRENT record the decision; failed SD/NVS work leaves the active factor unchanged or offers a retry. The pre-reset factor remains in each fixed 160-byte trip record at byte 36.
+- Add TOP UP to Refuel Trip. A second tap confirms the litres. It logs each partial fill as a fixed tripdata entry with its own ECM odometer/fuel snapshot and pump litres, without resetting the counter. The next full refill's calibration includes those top-up litres.
+- Add read-only `/diag/fuel-auto` status for verifying scan totals and proposal state over local Wi-Fi.
+
 ## 0.50.1 — 2026-12-03
 
 - Add a bounded read-only diagnostic route for the newest 160-byte `tripdata.bin` record, available only while the unlocked LCD shows Storage → Logs. It lets the saved refill be verified over local Wi-Fi without removing the SD card. The read holds the SD mutex briefly, validates the record CRC, and sends it after releasing the card.

@@ -42,7 +42,7 @@ enum TripRecordFlags : uint16_t {
 
 struct TripRecord {
   uint32_t id; // Stable nonzero ID, retained unchanged across reset retries.
-  uint8_t tripIndex; // 0: Refuel Trip; 1/2: Point to Point 1/2.
+  uint8_t tripIndex; // 0: Refuel Trip; 1/2: Point to Point; 3: TOP UP.
   uint16_t flags;
   uint32_t startUtcSeconds;
   uint32_t endUtcSeconds;
@@ -85,6 +85,35 @@ struct LookupResult {
   uint32_t odometerRaw;
   uint32_t fuelRaw;
   uint32_t utcSeconds; // Time stored with the matched kilometre, or zero.
+};
+
+// Rebuild fuel calibration from the TRP1 archive without reading the card in
+// the CAN/UI loop. Each Refuel Trip reset is a full-refill boundary, including
+// a reset whose pump amount was skipped. Revisions of the same trip ID count
+// once. TOP UP litres between full refills join the final fill's pump amount.
+// A bad CRC/header fails the scan; an implausible numeric sample is counted
+// as rejected and the next full-refill boundary can still be used.
+enum class TripFuelHistoryStatus : uint8_t {
+  Idle, Scanning, Ready, Insufficient, Invalid, TooLarge, NotReady, IoError
+};
+struct TripFuelHistoryResult {
+  TripFuelHistoryStatus status;
+  uint32_t fileBytes; // Snapshot size, including the 16-byte TRP1 header.
+  uint32_t scannedBytes;
+  uint32_t logicalRecords;
+  uint32_t logicalRefuels;
+  uint32_t logicalTopUps;
+  uint32_t usableIntervals;
+  uint32_t rejectedIntervals;
+  uint32_t usedTopUps;
+  uint32_t ignoredTopUps;
+  uint32_t latestRefuelId;
+  uint32_t latestSampleRefuelId;
+  uint32_t tailCrc32; // Last physical record's CRC, or zero for an empty log.
+  uint64_t totalRawMl;
+  uint64_t totalPumpMl;
+  uint64_t totalTopUpMl; // Included in totalPumpMl, not an additional amount.
+  uint32_t suggestedPpm; // Weighted pump/raw ratio, rounded to 0.00001.
 };
 
 // One record for each observed integer-kilometre advance. Values are a snapshot
@@ -138,5 +167,10 @@ bool requestLookup(uint32_t wholeKm);
 LookupResult lookupResult();
 // Discard any pending/result lookup. A later request may start immediately.
 void cancelLookup();
+// Scan at most 5 MiB of tripdata.bin, in small worker-task reads. A second
+// request is rejected while a scan is active; completed results may be read
+// repeatedly. Ready requires at least one usable full-to-full interval.
+bool requestTripFuelHistoryScan();
+TripFuelHistoryResult tripFuelHistoryResult();
 
 } // namespace storage_log
