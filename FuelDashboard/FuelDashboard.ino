@@ -47,12 +47,12 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.51.1";
+static constexpr char APP_VERSION[] = "0.52.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
   TyreManagement, TyreUnit, TyreDetail, TyreConfirm,
-  Update, Storage, LogFiles,
+  Connections, Update, Storage, LogFiles,
   Settings, FuelCorrection, RefuelPrompt, TripResetChoice, TyreSettings, ScreenLock, NumberEntry,
   WifiScan, WifiKeyboard,
   Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm
@@ -1082,6 +1082,7 @@ static const char *pageTitle(Page page) {
       return title;
     }
     case Page::TyreConfirm: return "CONFIRM TYRE CHANGE";
+    case Page::Connections: return "CONNECTIONS";
     case Page::Update: return "WIRELESS UPDATE";
     case Page::Storage: return "STORAGE";
     case Page::LogFiles: return "LOGS";
@@ -1182,6 +1183,7 @@ static void drawHeader() {
                          currentPage == Page::TyreConfirm ?
                          "REVIEW AND HOLD TO CONFIRM" :
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
+                          currentPage == Page::Connections ? "CHOOSE UPDATE OR WI-FI" :
                           currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
                           currentPage == Page::Storage ? "SD CARD SPACE / FILE CATEGORIES" :
                           currentPage == Page::LogFiles ? "ODOMETER AND FUEL LOG" :
@@ -1216,7 +1218,9 @@ static void drawHeader() {
   if (currentPage != Page::Home && !selectingTyres) {
     fillRect(490, 15, 118, 70, GREEN);
     fillRect(493, 18, 112, 64, CARD);
-    bool back = currentPage == Page::EnginePicker ||
+    bool back = currentPage == Page::Connections ||
+                currentPage == Page::Update ||
+                currentPage == Page::EnginePicker ||
                 currentPage == Page::UdaDetail ||
                 currentPage == Page::FuelCorrection ||
                 currentPage == Page::RefuelPrompt ||
@@ -1276,7 +1280,7 @@ static void drawHomeStatic() {
     drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1], "AFTERTREATMENT", "DEF / NOx DATA", AMBER);
     drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1], "DIAGNOSTICS", "FAULTS / SERVICE", WHITE);
   } else {
-    drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[0], "UPDATE", "WI-FI FIRMWARE", CYAN);
+    drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[0], "CONNECTION", "UPDATE / WI-FI", CYAN);
     drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[0], "TYRE MANAGEMENT", "TYRE LIFE / POSITIONS", GREEN);
     drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1], "STORAGE", "SD / FILES / LOGS", AMBER);
     drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1], "SETTINGS", "FUEL / TYRE OPTIONS", WHITE);
@@ -1316,6 +1320,26 @@ static void drawSettingsHubStatic() {
                  "TYRE MANAGEMENT", "LIFE LIMITS", GREEN);
   drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1],
                  "SCREEN LOCK", "ON / OFF + PIN", AMBER);
+}
+
+static void drawConnectionsStatic() {
+  drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[0],
+                 "UPDATE", "CHECK / INSTALL", CYAN);
+  drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[0],
+                 "WIFI", "SET OR CHANGE NETWORK", GREEN);
+}
+
+static void drawConnectionsStatusLive() {
+  const ota::Snapshot state = ota::snapshot();
+  char buf[96];
+  drawCard3D(20, 243, 760, 112);
+  drawText(42, 259, "WI-FI STATUS", 2, CYAN);
+  snprintf(buf, sizeof(buf), "%.32s / %s",
+           state.wifi[0] ? state.wifi : "NO NETWORK SET",
+           state.connected ? "CONNECTED" : "OFFLINE");
+  drawText(42, 289, buf, 2, state.connected ? GREEN : WHITE);
+  drawText(42, 321, state.status, 1,
+           state.phase == ota::Phase::Failed ? AMBER : MUTED);
 }
 
 static void drawScreenLockStatic() {
@@ -1496,7 +1520,9 @@ static void drawTripResetChoiceStatic() {
              "WHERE DID YOU REFUEL?" : "WHERE SHOULD THIS TRIP START?",
              2, WHITE);
     drawText(42, 182, "ENTER ODO USES THE MATCHING LOGGED FUEL TOTAL", 1, MUTED);
-    drawText(42, 214, "BOTH CHOICES SAVE THIS TRIP TO TRIPDATA.BIN", 1, MUTED);
+    drawText(42, 214, selectedTrip == 2 ?
+             "POINT TO POINT 2 RESETS WITHOUT A TRIP LOG" :
+             "BOTH CHOICES SAVE THIS TRIP TO TRIPDATA.BIN", 1, MUTED);
     drawSettingsButton(42, 262, 340, 58, "CURRENT ODO", CYAN);
     drawSettingsButton(410, 262, 348, 58, "ENTER START ODO", GREEN);
     if (tripResetNotice[0]) drawText(42, 239, tripResetNotice, 1, AMBER);
@@ -1530,6 +1556,7 @@ static void drawTripResetChoiceStatic() {
              tripResetNotice[0] ? AMBER : MUTED);
     drawSettingsButton(42, 275, 340, 56,
                        selectedTrip == 0 ? "HOLD NEXT: PUMP FUEL" :
+                       selectedTrip == 2 ? "HOLD APPLY START" :
                                            "HOLD SAVE + APPLY",
                        resetHoldMs ? AMBER : GREEN);
     drawSettingsButton(410, 275, 348, 56, "CHANGE ODO", CYAN);
@@ -1937,9 +1964,12 @@ static void drawAftertreatmentStatic() {
   drawText(428, 309, "MODE ONLY / NOT MEASURED FLOW", 1, MUTED);
   drawText(428, 359, "TAP FOR ALL STATUS", 1, MUTED);
   drawText(20, 379, "UDA RATE IS AN ESTIMATE, NOT MEASURED FLOW", 1, MUTED);
-  drawCard3D(20, 399, 760, 74);
+  drawCard3D(20, 399, 515, 74);
   drawText(38, 409, "DEF ESTIMATED USED", 2, GREEN);
-  drawText(488, 410, "FROM UDA RATE / RESET ABOVE", 1, MUTED);
+  drawText(300, 410, "FROM UDA RATE", 1, MUTED);
+  fillRoundRect(545, 399, 235, 74, 9, CYAN);
+  fillRoundRect(548, 402, 229, 68, 7, BG);
+  drawText(581, 425, "UDA TOOLS", 3, CYAN);
 }
 
 static void drawDefAccumulatedLive() {
@@ -2579,10 +2609,10 @@ static void drawScaledPhoto(int x, int y, int width, int height,
 static void drawTyreOverviewNav() {
   const uint16_t prevEdge = tyreOverviewPage == 0 ? MUTED : CYAN;
   const uint16_t nextEdge = tyreOverviewPage == 1 ? MUTED : CYAN;
-  fillRect(20, TYRE_PAGE_NAV_Y, 140, TYRE_PAGE_NAV_H, prevEdge);
-  fillRect(23, TYRE_PAGE_NAV_Y + 3, 134, TYRE_PAGE_NAV_H - 6, CARD);
-  fillRect(640, TYRE_PAGE_NAV_Y, 140, TYRE_PAGE_NAV_H, nextEdge);
-  fillRect(643, TYRE_PAGE_NAV_Y + 3, 134, TYRE_PAGE_NAV_H - 6, CARD);
+  fillRoundRect(20, TYRE_PAGE_NAV_Y, 140, TYRE_PAGE_NAV_H, 9, prevEdge);
+  fillRoundRect(23, TYRE_PAGE_NAV_Y + 3, 134, TYRE_PAGE_NAV_H - 6, 7, BG);
+  fillRoundRect(640, TYRE_PAGE_NAV_Y, 140, TYRE_PAGE_NAV_H, 9, nextEdge);
+  fillRoundRect(643, TYRE_PAGE_NAV_Y + 3, 134, TYRE_PAGE_NAV_H - 6, 7, BG);
   drawText(66, TYRE_PAGE_NAV_Y + 25, "PREV", 2,
            tyreOverviewPage == 0 ? MUTED : WHITE);
   drawText(686, TYRE_PAGE_NAV_Y + 25, "NEXT", 2,
@@ -2972,15 +3002,12 @@ static void drawUpdateLive(uint32_t now) {
   } else {
     drawText(42, 284, "DISPLAY RESTARTS AFTER INSTALL", 1, MUTED);
   }
-  fillRect(40, 318, 225, 50, ota::busy() ? MUTED : CYAN);
-  drawText(state.configured ? 72 : 86, 333,
-           state.configured ? "CHANGE WI-FI" : "SET WI-FI", 2, BG);
-  fillRect(285, 318, 225, 50,
+  fillRect(40, 318, 350, 50,
            state.configured && !ota::busy() && state.phase != ota::Phase::Connecting ? GREEN : MUTED);
-  drawText(359, 333, "CHECK", 2, BG);
-  fillRect(530, 318, 230, 50,
+  drawText(185, 333, "CHECK", 2, BG);
+  fillRect(410, 318, 350, 50,
            state.phase == ota::Phase::Available ? AMBER : MUTED);
-  drawText(554, 333, otaInstallHoldMs ? "HOLD 2S" : "INSTALL", 2, BG);
+  drawText(543, 333, otaInstallHoldMs ? "HOLD 2S" : "INSTALL", 2, BG);
 }
 
 static void drawWifiButton(int x, int y, int w, int h, const char *label,
@@ -3096,6 +3123,7 @@ static void drawPageStatic() {
   else if (currentPage == Page::DiagnosticsHistoryDetail) drawSavedScanDetailStatic();
   else if (currentPage == Page::DiagnosticsClear) drawClearMenuStatic();
   else if (currentPage == Page::DiagnosticsConfirm) drawClearConfirmStatic();
+  else if (currentPage == Page::Connections) drawConnectionsStatic();
   else if (currentPage == Page::Update) { /* Dynamic card below. */ }
   else if (currentPage == Page::Storage) drawStorageStatic();
   else if (currentPage == Page::LogFiles) drawLogFilesStatic();
@@ -3208,7 +3236,8 @@ static void drawTripDetailLive(uint32_t now) {
         "TRIP LOG FAILED - HOLD TO RETRY" :
         resetFeedbackMs && now - resetFeedbackMs < 2500 ?
         (refuelFeedback[0] ? refuelFeedback : "TRIP RESET") :
-        "HOLD 1.5S TO SAVE + RESET TRIP";
+        selectedTrip == 2 ? "HOLD 1.5S TO RESET TRIP" :
+                            "HOLD 1.5S TO SAVE + RESET TRIP";
     drawText(resetX + resetW / 2 - static_cast<int>(strlen(label)) * 6,
              343, label, 2, BG);
     if (selectedTrip == 0) {
@@ -3482,10 +3511,17 @@ static void drawLive() {
       (currentPage == Page::TripLocationKeyboard ||
        currentPage == Page::WifiKeyboard);
   uint32_t now = millis();
+  static uint32_t lastConnectionsDrawMs = 0;
+  const bool connectionsDue = currentPage == Page::Connections &&
+      (fullRedraw || now - lastConnectionsDrawMs >= 1000);
   bool tripCardsDue = currentPage == Page::TripEconomy &&
                       (fullRedraw || now - lastTripCardsDrawMs >= 1000);
   if (fullRedraw) {
     drawPageStatic();
+  }
+  if (connectionsDue) {
+    drawConnectionsStatusLive();
+    lastConnectionsDrawMs = now;
   }
   const bool statusDotsDue = canDotVisible() &&
       (lastCanDotState != (canTrafficFresh(now) ? 1 : 0) ||
@@ -3526,6 +3562,8 @@ static void drawLive() {
   }
   if (currentPage == Page::TripEconomy) {
     if (tripCardsDue) flushRows(160, 210);
+  } else if (currentPage == Page::Connections) {
+    if (connectionsDue) flushRows(243, 112);
   } else if (currentPage == Page::TripDetail) {
     flushRows(159, 226);
   } else if (currentPage == Page::TripLocationKeyboard) {
@@ -5881,7 +5919,7 @@ static bool ensureTripArchived(uint8_t index, TripArchiveMode mode,
     }
   }
   if (!tripArchiveIntent.version) {
-    if (!storage_log::stats().tripFileReady) {
+    if (index != 2 && !storage_log::stats().tripFileReady) {
       tripArchiveMessage("SD TRIP LOG NOT READY - RETRY");
       return false;
     }
@@ -5936,6 +5974,12 @@ static bool ensureTripArchived(uint8_t index, TripArchiveMode mode,
       return false;
     }
     tripArchiveIntent = staged;
+  }
+  // Point to Point 2 keeps the same NVS reset intent and rollback path, but
+  // its resets do not add records to tripdata.bin.
+  if (index == 2) {
+    tripArchiveFlow = TripArchiveFlow::Confirmed;
+    return true;
   }
   if (tripArchiveFlow == TripArchiveFlow::Confirmed) return true;
   if (tripArchiveFlow == TripArchiveFlow::Pending) return false;
@@ -6553,7 +6597,8 @@ static bool resetTripCounter(uint8_t index, uint32_t now,
   if (tripArchiveFlow != TripArchiveFlow::Confirmed ||
       tripArchiveIntent.version != 1 || tripArchiveIntent.tripIndex != index ||
       tripArchiveIntent.mode != static_cast<uint8_t>(TripArchiveMode::Current)) {
-    tripArchiveMessage("SAVE TRIP TO SD BEFORE RESET");
+    tripArchiveMessage(index == 2 ? "TRIP RESET NOT READY" :
+                       "SAVE TRIP TO SD BEFORE RESET");
     return false;
   }
   // Preserve the old totals before touching this counter. The composite NVS
@@ -6590,8 +6635,8 @@ static bool resetTripCounter(uint8_t index, uint32_t now,
     tripExtras.to[index - 1][0] = '\0';
     tripExtrasDirty = true;
   }
-  // Accepted CAN increments received during the SD write belong to the new
-  // trip. A known ECM anchor lets subsequent deltas continue without a skip.
+  // Accepted CAN increments received while preparing the reset belong to the
+  // new trip. A known ECM anchor lets subsequent deltas continue without a skip.
   if (tripArchiveIntent.reserved & 1)
     cumulativeAnchors.skipDistanceMask &= ~(1 << index);
   else cumulativeAnchors.skipDistanceMask |= 1 << index;
@@ -7530,9 +7575,11 @@ static void pollTouch(uint32_t now) {
     else if (currentPage == Page::TyreUnit) openPage(Page::TyreManagement);
     else if (currentPage == Page::DiagnosticsClear ||
                currentPage == Page::DiagnosticsHistoryDetail) openPage(Page::Diagnostics);
+    else if (currentPage == Page::Connections) openPage(Page::Home);
+    else if (currentPage == Page::Update) openPage(Page::Connections);
     else if (currentPage == Page::WifiScan) {
       ota::resumeSavedWifi();
-      openPage(Page::Update);
+      openPage(Page::Connections);
     } else if (currentPage == Page::WifiKeyboard) {
       openPage(Page::WifiScan);
     } else openPage(currentPage == Page::EnginePicker ? Page::Engine : Page::Home);
@@ -7578,13 +7625,25 @@ static void pollTouch(uint32_t now) {
         openPage(Page::Diagnostics);
     } else {
       if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
-        openPage(Page::Update);
+        openPage(Page::Connections);
       else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
         openPage(Page::TyreManagement);
       else if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
         openPage(Page::Storage);
       else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
         openPage(Page::Settings);
+    }
+    return;
+  }
+  if (currentPage == Page::Connections) {
+    if (!touched) return;
+    if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
+      openPage(Page::Update);
+    else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H) &&
+             !ota::busy()) {
+      wifiScanPage = 0;
+      wifiInputError[0] = '\0';
+      if (ota::startWifiScan()) openPage(Page::WifiScan);
     }
     return;
   }
@@ -8001,7 +8060,7 @@ static void pollTouch(uint32_t now) {
       wifiCaps = false;
       wifiShowPassword = false;
       if (wifiSelectedSecured) openPage(Page::WifiKeyboard);
-      else if (ota::saveWifiCredentials(wifiSelectedSsid, "")) openPage(Page::Update);
+      else if (ota::saveWifiCredentials(wifiSelectedSsid, "")) openPage(Page::Connections);
       return;
     }
     return;
@@ -8037,7 +8096,7 @@ static void pollTouch(uint32_t now) {
         else if (ota::saveWifiCredentials(wifiSelectedSsid, wifiPassword)) {
           memset(wifiPassword, 0, sizeof(wifiPassword));
           wifiShowPassword = false;
-          openPage(Page::Update);
+          openPage(Page::Connections);
         } else snprintf(wifiInputError, sizeof(wifiInputError), "WI-FI SETTINGS COULD NOT BE SAVED");
       }
     } else if (inside(point, 42, 295, 68, 38)) wifiCaps = !wifiCaps;
@@ -8071,21 +8130,14 @@ static void pollTouch(uint32_t now) {
       otaInstallHoldMs = 0;
       return;
     }
-    if (inside(point, 40, 318, 225, 50) && !ota::busy()) {
-      wifiScanPage = 0;
-      wifiInputError[0] = '\0';
-      ota::startWifiScan();
-      openPage(Page::WifiScan);
-      return;
-    }
-    if (inside(point, 285, 318, 225, 50) && state.configured &&
+    if (inside(point, 40, 318, 350, 50) && state.configured &&
         state.phase != ota::Phase::Connecting && !ota::busy()) {
       ota::check();
       ignoreTouchUntilRelease = true;
       pageNeedsRedraw = true;
       return;
     }
-    if (inside(point, 530, 318, 230, 50) &&
+    if (inside(point, 410, 318, 350, 50) &&
         state.phase == ota::Phase::Available) {
       if (!otaInstallHoldMs) otaInstallHoldMs = now;
       if (now - otaInstallHoldMs >= 2000) {
@@ -8308,7 +8360,8 @@ static void pollTouch(uint32_t now) {
         defResetHoldMs = 0;
         defResetLatched = false;
       }
-      if (touched && inside(point, 410, 243, 370, 132))
+      if (touched && (inside(point, 410, 243, 370, 132) ||
+                      inside(point, 545, 399, 235, 74)))
         openPage(Page::UdaDetail);
     }
     return;

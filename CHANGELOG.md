@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.52.0 — 2026-12-03
+
+- Stop writing Point to Point 2 resets to `tripdata.bin`. Refuel Trip and Point to Point 1 keep their trip records. Current and entered-odometer resets still preserve their counters, location clearing, and restart recovery.
+- Give the Tyre Management PREV/NEXT buttons the same rounded outline shape as the Home pager while retaining their size and touch areas.
+- Add a UDA TOOLS button beside a narrower DEF ESTIMATED USED card in Aftertreatment. The DEF value stays in its current position; the new button opens the UDA detail screen.
+- Replace the Home page 2 UPDATE card with CONNECTION. Its CONNECTIONS folder has UPDATE and WIFI cards for their respective update and network setup screens, with nested back navigation.
+
 ## 0.51.1 — 2026-12-03
 
 - Show SD mount state as a second green/red dot beside the CAN traffic dot. The two dots refresh when their states change and remain hidden while selecting tyres.
