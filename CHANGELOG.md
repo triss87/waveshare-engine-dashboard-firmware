@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.54.0 — 2026-12-03
+
+- Match the four UDA TOOLS cards to the Aftertreatment card dimensions. Show the same live UDA STATUS card in both places, with the same tap route to its detail page.
+- Make CONNECT an in-place control with a large red/green connection indicator and CONNECT/CONNECTED label. It remains disconnected until the future tool supplies a verified connection; tapping it now does not claim success.
+- Make CLICK TEST an in-place button with AIR SOLENOID beneath it in smaller text. Rename DOSER SAMPLING to DOSE SAMPLING and keep that card as the placeholder folder. No solenoid or dosing command is sent.
+
 ## 0.53.0 — 2026-12-03
 
 - Make Aftertreatment's UDA TOOLS button open its own folder rather than the UDA STATUS detail.

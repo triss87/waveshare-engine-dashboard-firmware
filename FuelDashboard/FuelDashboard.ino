@@ -47,7 +47,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.53.0";
+static constexpr char APP_VERSION[] = "0.54.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -56,10 +56,15 @@ enum class Page : uint8_t {
   Settings, FuelCorrection, RefuelPrompt, TripResetChoice, TyreSettings, ScreenLock, NumberEntry,
   WifiScan, WifiKeyboard,
   Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm,
-  UdaTools, UdaConnect, UdaClickAirSolenoid, UdaDoserSampling
+  UdaTools, UdaDoserSampling
 };
 static Page currentPage = Page::Home;
 static Page udaDetailReturnPage = Page::Aftertreatment;
+// The external tool protocol has not been implemented. Only a verified tool
+// acknowledgement may change this state to connected in a future revision.
+static bool udaToolConnected = false;
+enum class UdaToolNotice : uint8_t { None, ConnectUnavailable, ClickUnavailable };
+static UdaToolNotice udaToolNotice = UdaToolNotice::None;
 static uint8_t homePage = 0; // Two pages of four equal Home slots.
 static uint8_t selectedTyre = 1; // Stable number used by each tyre's own folder.
 static uint8_t selectedTyreUnit = 0; // Prime mover, trailer 1, dolly, trailer 2.
@@ -1083,9 +1088,7 @@ static const char *pageTitle(Page page) {
     case Page::Aftertreatment: return "AFTERTREATMENT";
     case Page::UdaDetail: return "UDA STATUS";
     case Page::UdaTools: return "UDA TOOLS";
-    case Page::UdaConnect: return "CONNECT";
-    case Page::UdaClickAirSolenoid: return "CLICK AIR SOLENOID";
-    case Page::UdaDoserSampling: return "DOSER SAMPLING";
+    case Page::UdaDoserSampling: return "DOSE SAMPLING";
     case Page::TyreManagement: return "TYRE MANAGEMENT";
     case Page::TyreUnit: return tyreUnitName(selectedTyreUnit);
     case Page::TyreDetail: {
@@ -1186,10 +1189,8 @@ static void drawHeader() {
                          currentPage == Page::Engine ? "TAP WINDOW TO CHOOSE PARAMETER" :
                          currentPage == Page::Aftertreatment ? "LIVE NOx / DEF / UDA STATUS" :
                          currentPage == Page::UdaDetail ? "UDA REPORTED MODE / CIRCUIT STATUS" :
-                         currentPage == Page::UdaTools ? "CHOOSE A UDA FOLDER" :
-                         (currentPage == Page::UdaConnect ||
-                          currentPage == Page::UdaClickAirSolenoid ||
-                          currentPage == Page::UdaDoserSampling) ?
+                          currentPage == Page::UdaTools ? "CONNECT / TEST / DOSE / STATUS" :
+                          currentPage == Page::UdaDoserSampling ?
                          "PLACEHOLDER / NO CONTROLS YET" :
                          currentPage == Page::TyreManagement ?
                          (tyreOverviewPage == 0 ?
@@ -1241,8 +1242,6 @@ static void drawHeader() {
                 currentPage == Page::EnginePicker ||
                 currentPage == Page::UdaDetail ||
                 currentPage == Page::UdaTools ||
-                currentPage == Page::UdaConnect ||
-                currentPage == Page::UdaClickAirSolenoid ||
                 currentPage == Page::UdaDoserSampling ||
                 currentPage == Page::FuelCorrection ||
                 currentPage == Page::RefuelPrompt ||
@@ -1962,20 +1961,26 @@ static void formatUdaDm1(uint32_t now, char *out, size_t size) {
   snprintf(out, size, "NO RECENT DM1");
 }
 
+static void drawUdaStatusCardStatic() {
+  drawCard3D(410, 243, 370, 132);
+  drawText(428, 254, "UDA STATUS", 2, WHITE);
+  drawText(428, 309, "MODE ONLY / NOT MEASURED FLOW", 1, MUTED);
+  drawText(428, 359, "TAP FOR ALL STATUS", 1, MUTED);
+}
+
 static void drawAftertreatmentStatic() {
   const int xs[2] = {20, 410};
   const int ys[2] = {103, 243};
   for (int y : ys)
-    for (int x : xs) drawCard3D(x, y, 370, 132);
+    for (int x : xs)
+      if (x != 410 || y != 243) drawCard3D(x, y, 370, 132);
+  drawUdaStatusCardStatic();
   drawText(38, 127, "NOx", 2, AMBER);
   drawText(428, 127, "DEF REQUESTED", 2, CYAN);
   drawText(38, 254, "UDA ESTIMATED", 2, GREEN);
-  drawText(428, 254, "UDA STATUS", 2, WHITE);
   drawText(38, 191, "PPM", 2, MUTED);
   drawText(428, 191, "ML/MIN", 2, MUTED);
   drawText(38, 313, "ML/MIN", 2, MUTED);
-  drawText(428, 309, "MODE ONLY / NOT MEASURED FLOW", 1, MUTED);
-  drawText(428, 359, "TAP FOR ALL STATUS", 1, MUTED);
   drawText(20, 379, "UDA RATE IS AN ESTIMATE, NOT MEASURED FLOW", 1, MUTED);
   drawCard3D(20, 399, 515, 74);
   drawText(38, 409, "DEF ESTIMATED USED", 2, GREEN);
@@ -1985,19 +1990,28 @@ static void drawAftertreatmentStatic() {
 }
 
 static void drawUdaToolsStatic() {
-  drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[0],
-                 "CONNECT", "PLACEHOLDER", CYAN);
-  // This long title uses the smaller text size inside the same card shape.
-  const int x = HOME_TILE_X[1];
-  const int y = HOME_TILE_Y[0];
-  drawCard3D(x, y, HOME_TILE_W, HOME_TILE_H);
-  drawText(x + 20, y + 32, "CLICK AIR SOLENOID", 2, GREEN);
-  drawText(x + 20, y + 76, "PLACEHOLDER", 2, MUTED);
-  drawText(x + HOME_TILE_W - 38, y + 58, ">", 3, GREEN);
-  drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1],
-                 "DOSER SAMPLING", "PLACEHOLDER", AMBER);
-  drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1],
-                 "UDA STATUS", "REPORTED MODE / CIRCUIT", WHITE);
+  drawOutlineButton(20, 103, 370, 132, CYAN);
+  drawText(38, 127, udaToolConnected ? "CONNECTED" : "CONNECT", 3, CYAN);
+  drawText(38, 181, "EXTERNAL UDA TOOL", 2, MUTED);
+  drawText(38, 211,
+           udaToolNotice == UdaToolNotice::ConnectUnavailable ?
+           "TOOL NOT CONFIGURED" : "TAP TO CONNECT", 1, MUTED);
+  fillCircle(349, 146, 21, MUTED);
+  fillCircle(349, 146, 18,
+             udaToolConnected ? STATUS_DOT_GREEN : STATUS_DOT_RED);
+
+  drawOutlineButton(410, 103, 370, 132, GREEN);
+  drawText(428, 127, "CLICK TEST", 3, GREEN);
+  drawText(428, 181, "AIR SOLENOID", 2, MUTED);
+  drawText(428, 211,
+           udaToolNotice == UdaToolNotice::ClickUnavailable ?
+           "TEST NOT CONFIGURED" : "TAP TO TEST", 1, MUTED);
+
+  drawCard3D(20, 243, 370, 132);
+  drawText(38, 267, "DOSE SAMPLING", 3, AMBER);
+  drawText(38, 327, "PLACEHOLDER", 2, MUTED);
+  drawText(352, 298, ">", 3, AMBER);
+  drawUdaStatusCardStatic();
 }
 
 static void drawUdaPlaceholderStatic() {
@@ -3143,9 +3157,7 @@ static void drawPageStatic() {
   else if (currentPage == Page::Aftertreatment) drawAftertreatmentStatic();
   else if (currentPage == Page::UdaDetail) drawUdaDetailStatic();
   else if (currentPage == Page::UdaTools) drawUdaToolsStatic();
-  else if (currentPage == Page::UdaConnect ||
-           currentPage == Page::UdaClickAirSolenoid ||
-           currentPage == Page::UdaDoserSampling) drawUdaPlaceholderStatic();
+  else if (currentPage == Page::UdaDoserSampling) drawUdaPlaceholderStatic();
   else if (currentPage == Page::Engine) drawEngineStatic();
   else if (currentPage == Page::EnginePicker) drawEnginePickerStatic();
   else if (currentPage == Page::Diagnostics) drawDiagStatic();
@@ -3285,6 +3297,22 @@ static void drawTripDetailLive(uint32_t now) {
   }
 }
 
+static void drawUdaStatusCardLive(uint32_t now) {
+  char buf[48];
+  fillRect(428, 279, 332, 27, CARD);
+  fillRect(428, 327, 332, 20, CARD);
+  if (udaStatusFresh(now)) {
+    const char *mode = udaModeLabel(udaMode());
+    drawText(428, 280, mode, strlen(mode) <= 17 ? 3 : 2,
+             udaMode() == 15 ? AMBER : WHITE);
+  } else {
+    drawText(428, 280, udaFrameFresh(now) ? "UNKNOWN" : "--", 3, MUTED);
+  }
+  formatUdaFaultSummary(now, buf, sizeof(buf));
+  drawText(428, 330, buf, 2, strncmp(buf, "FAULT ", 6) == 0 ? AMBER :
+           strcmp(buf, "NO REPORTED FAULT") == 0 ? GREEN : MUTED);
+}
+
 static void drawAftertreatmentLive(uint32_t now) {
   const AftertreatmentReading *readings[3] = {&outletNox, &defRequested, &defEstimated};
   const int xs[3] = {38, 428, 38};
@@ -3312,18 +3340,7 @@ static void drawAftertreatmentLive(uint32_t now) {
   drawText(defResetFeedbackMs && now - defResetFeedbackMs < 2500 ? 226 : 196,
            347, defResetFeedbackMs && now - defResetFeedbackMs < 2500 ?
            "DEF RESET" : "HOLD DEF RESET", 2, resetColor);
-  fillRect(428, 279, 332, 27, CARD);
-  fillRect(428, 327, 332, 20, CARD);
-  if (udaStatusFresh(now)) {
-    const char *mode = udaModeLabel(udaMode());
-    drawText(428, 280, mode, strlen(mode) <= 17 ? 3 : 2,
-             udaMode() == 15 ? AMBER : WHITE);
-  } else {
-    drawText(428, 280, udaFrameFresh(now) ? "UNKNOWN" : "--", 3, MUTED);
-  }
-  formatUdaFaultSummary(now, buf, sizeof(buf));
-  drawText(428, 330, buf, 2, strncmp(buf, "FAULT ", 6) == 0 ? AMBER :
-           strcmp(buf, "NO REPORTED FAULT") == 0 ? GREEN : MUTED);
+  drawUdaStatusCardLive(now);
 }
 
 static void drawUdaDetailLive(uint32_t now) {
@@ -3573,6 +3590,7 @@ static void drawLive() {
   else if (currentPage == Page::TripDetail) drawTripDetailLive(now);
   else if (currentPage == Page::TripLocationKeyboard) drawTripLocationKeyboardLive();
   else if (currentPage == Page::Aftertreatment) drawAftertreatmentLive(now);
+  else if (currentPage == Page::UdaTools) drawUdaStatusCardLive(now);
   else if (currentPage == Page::UdaDetail) drawUdaDetailLive(now);
   else if (currentPage == Page::Engine) drawEngineLive(now);
   else if (currentPage == Page::Update) drawUpdateLive(now);
@@ -3608,6 +3626,8 @@ static void drawLive() {
     flushRows(155, 78);    // Top-row readings and freshness.
     flushRows(279, 92);    // Bottom-row reading, UDA status and DEF reset.
     if (defAccumDue) flushRows(399, 74);
+  } else if (currentPage == Page::UdaTools) {
+    flushRows(279, 92);    // The same live UDA status card as Aftertreatment.
   } else if (currentPage == Page::UdaDetail) {
     flushRows(112, 21);    // UDA mode.
     flushRows(182, 204);   // Status fields, DM1 and raw bytes.
@@ -4541,6 +4561,7 @@ static void decodeAftertreatmentFrame(uint32_t pgn, uint8_t sa, const twai_messa
   // The UDA estimate also feeds the persistent trip total, even on other pages.
   if (msg.rtr) return;
   if (currentPage != Page::Aftertreatment && currentPage != Page::UdaDetail &&
+      currentPage != Page::UdaTools &&
       !(pgn == FFC3 && sa == UDA_SA)) return;
   const uint8_t *data = msg.data;
   uint8_t length = msg.data_length_code;
@@ -7604,9 +7625,7 @@ static void pollTouch(uint32_t now) {
     else if (currentPage == Page::TyreDetail) openPage(tyreDetailReturnPage);
     else if (currentPage == Page::UdaDetail) openPage(udaDetailReturnPage);
     else if (currentPage == Page::UdaTools) openPage(Page::Aftertreatment);
-    else if (currentPage == Page::UdaConnect ||
-             currentPage == Page::UdaClickAirSolenoid ||
-             currentPage == Page::UdaDoserSampling) openPage(Page::UdaTools);
+    else if (currentPage == Page::UdaDoserSampling) openPage(Page::UdaTools);
     else if (currentPage == Page::TyreUnit) openPage(Page::TyreManagement);
     else if (currentPage == Page::DiagnosticsClear ||
                currentPage == Page::DiagnosticsHistoryDetail) openPage(Page::Diagnostics);
@@ -8376,23 +8395,27 @@ static void pollTouch(uint32_t now) {
   }
   if (currentPage == Page::UdaTools) {
     if (!touched) return;
-    const Page targets[4] = {
-        Page::UdaConnect, Page::UdaClickAirSolenoid,
-        Page::UdaDoserSampling, Page::UdaDetail};
-    for (uint8_t slot = 0; slot < 4; ++slot) {
-      const int x = HOME_TILE_X[slot % 2];
-      const int y = HOME_TILE_Y[slot / 2];
-      if (!inside(point, x, y, HOME_TILE_W, HOME_TILE_H)) continue;
-      if (targets[slot] == Page::UdaDetail)
-        udaDetailReturnPage = Page::UdaTools;
-      openPage(targets[slot]);
-      break;
+    if (inside(point, 20, 103, 370, 132)) {
+      // No tool transport or handshake exists yet: never imply a connection.
+      if (udaToolNotice != UdaToolNotice::ConnectUnavailable) {
+        udaToolNotice = UdaToolNotice::ConnectUnavailable;
+        pageNeedsRedraw = true;
+      }
+    } else if (inside(point, 410, 103, 370, 132)) {
+      // An actuator command must not be sent until a real tool is configured.
+      if (udaToolNotice != UdaToolNotice::ClickUnavailable) {
+        udaToolNotice = UdaToolNotice::ClickUnavailable;
+        pageNeedsRedraw = true;
+      }
+    } else if (inside(point, 20, 243, 370, 132)) {
+      openPage(Page::UdaDoserSampling);
+    } else if (inside(point, 410, 243, 370, 132)) {
+      udaDetailReturnPage = Page::UdaTools;
+      openPage(Page::UdaDetail);
     }
     return;
   }
-  if (currentPage == Page::UdaConnect ||
-      currentPage == Page::UdaClickAirSolenoid ||
-      currentPage == Page::UdaDoserSampling) return;
+  if (currentPage == Page::UdaDoserSampling) return;
   if (currentPage == Page::Aftertreatment) {
     bool hit = touched && inside(point, 190, 337, 180, 34);
     if (hit) {
