@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.49.1 — 2026-12-03
+
+- Fix Refuel Trip's CURRENT ODO reset so it always offers ENTER PUMP LITRES or SKIP, regardless of the Auto Fuel Correction setting. The first refill after enabling auto correction also offers pump entry.
+- Record an entered actual pump amount in the existing optional `tripdata.bin` field before resetting. Auto correction remains optional: only a valid full-to-full ECM interval proposes a new factor; unavailable or out-of-range calibration leaves the factor unchanged without blocking the pump record.
+- Keep the SD archive and trip-reset retry flow, prevent changing the pump choice after its archive intent has been saved, and rebuild a pending auto-correction proposal after a restart when the saved ECM snapshot permits it.
+
 ## 0.49.0 — 2026-12-03
 
 - Add `/logs/tripdata.bin` with fixed-size, CRC-protected records for the three resettable trip cards. Each reset waits for the SD worker to flush and verify the trip record before changing its counters; an unavailable card leaves the trip intact. Show the new file in Storage → Logs.

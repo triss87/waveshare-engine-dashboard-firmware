@@ -48,7 +48,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.49.0";
+static constexpr char APP_VERSION[] = "0.49.1";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -330,6 +330,8 @@ static bool numberReplaceOnDigit = false;
 static bool numberKeyHeld = false;
 static fuel_calibration::Proposal fuelProposal = {};
 static bool fuelProposalReady = false;
+static double refuelPumpLitres = 0;
+static bool refuelPumpReady = false;
 enum class RefuelProgress : uint8_t { None, FactorSave, ResetSave };
 static RefuelProgress refuelProgress = RefuelProgress::None;
 static const char *refuelResetSuccess = "TRIP RESET";
@@ -575,6 +577,10 @@ static bool keyFlashMatches(KeyFlashKind kind, int x, int y, int w, int h) {
   return keyFlashPhase && keyFlashKind == kind &&
          keyFlashX == x && keyFlashY == y &&
          keyFlashW == w && keyFlashH == h;
+}
+static bool refuelArchiveIntentActive() {
+  return tripArchiveIntent.version == 1 && tripArchiveIntent.tripIndex == 0 &&
+         tripArchiveIntent.mode == static_cast<uint8_t>(TripArchiveMode::Current);
 }
 static char wifiSelectedSsid[33] = {};
 static char wifiPassword[64] = {};
@@ -1328,12 +1334,17 @@ static void drawRefuelPromptStatic() {
     drawSettingsButton(42, 264, 340, 55,
                        refuelProgress == RefuelProgress::FactorSave ?
                        "RETRY FACTOR" : "RETRY RESET", CYAN);
-  } else if (!refuelRawReady) {
-    drawText(42, 159, "NO FRESH ECM FUEL TOTAL", 2, AMBER);
-    drawText(42, 190, "RESET WITHOUT A NEW AUTO SAMPLE?", 2, MUTED);
-    drawSettingsButton(42, 264, 340, 55, "RESET WITHOUT AUTO", AMBER);
-    drawSettingsButton(410, 264, 348, 55, "CANCEL RESET", MUTED);
-    drawSettingsButton(42, 327, 340, 43, "RETRY ECM", CYAN);
+  } else if (refuelArchiveIntentActive() &&
+             tripArchiveFlow == TripArchiveFlow::Error) {
+    drawText(42, 159, "TRIP ARCHIVE NEEDS RETRY", 2, AMBER);
+    drawText(42, 190,
+             refuelPumpReady ? "PUMP FUEL KEPT IN PENDING RECORD" :
+                               "PUMP FUEL WAS SKIPPED", 1, MUTED);
+    drawSettingsButton(42, 264, 340, 55, "RETRY SAVE", CYAN);
+  } else if (refuelArchiveIntentActive() && !refuelPumpReady) {
+    drawText(42, 159, "PUMP FUEL WAS SKIPPED", 2, AMBER);
+    drawText(42, 190, "TRIP RECORD ALREADY QUEUED", 1, MUTED);
+    drawSettingsButton(42, 264, 340, 55, "FINISH RESET", CYAN);
   } else if (fuelProposalReady) {
     snprintf(line, sizeof(line), "ECM %.3f L    PUMP %.3f L",
              fuelProposal.rawMl / 1000.0, fuelProposal.actualMl / 1000.0);
@@ -1342,22 +1353,38 @@ static void drawRefuelPromptStatic() {
     snprintf(line, sizeof(line), "PROPOSED FACTOR %s", factor);
     drawText(42, 189, line, 2, GREEN);
     drawSettingsButton(42, 264, 340, 55, "APPLY & RESET", GREEN);
-    drawSettingsButton(410, 264, 348, 55, "EDIT LITRES", CYAN);
-    drawSettingsButton(42, 327, 340, 43, "SKIP & RESET", AMBER);
-    drawSettingsButton(410, 327, 348, 43, "CANCEL RESET", MUTED);
-  } else {
-    const fuel_calibration::Snapshot record = fuel_calibration::snapshot();
-    const double rawLitres = refuelEndRaw >= record.baselineRaw ?
-        (refuelEndRaw - record.baselineRaw) / 1000.0 : 0.0;
-    snprintf(line, sizeof(line), "ECM USED SINCE LAST FULL FILL %.3f L", rawLitres);
+    if (!refuelArchiveIntentActive())
+      drawSettingsButton(410, 264, 348, 55, "EDIT LITRES", CYAN);
+    if (!refuelArchiveIntentActive())
+      drawSettingsButton(42, 327, 340, 43, "SKIP & RESET", AMBER);
+    if (!refuelArchiveIntentActive())
+      drawSettingsButton(410, 327, 348, 43, "CANCEL RESET", MUTED);
+  } else if (refuelPumpReady) {
+    snprintf(line, sizeof(line), "ACTUAL PUMP FUEL %.3f L", refuelPumpLitres);
     drawText(42, 157, line, 2, CYAN);
-    drawText(42, 189, "PUMP LITRES CAN BE ENTERED OR SKIPPED", 2, MUTED);
+    drawText(42, 189, refuelArchiveIntentActive() ?
+             "PUMP FUEL HELD IN TRIP RECORD / FACTOR UNCHANGED" :
+             "PUMP FUEL WILL BE SAVED / FACTOR UNCHANGED", 1, MUTED);
+    drawSettingsButton(42, 264, 340, 55, "SAVE & RESET", GREEN);
+    if (!refuelArchiveIntentActive())
+      drawSettingsButton(410, 264, 348, 55, "EDIT LITRES", CYAN);
+    if (!refuelArchiveIntentActive())
+      drawSettingsButton(42, 327, 340, 43, "SKIP & RESET", AMBER);
+    if (!refuelArchiveIntentActive())
+      drawSettingsButton(410, 327, 348, 43, "CANCEL RESET", MUTED);
+  } else {
+    drawText(42, 157, "ENTER ACTUAL PUMP FUEL OR SKIP", 2, CYAN);
+    drawText(42, 189, autoFuelCorrectionEnabled ?
+             "AUTO CORRECTION ON / ONLY VALID FILLS CHANGE FACTOR" :
+             "AUTO CORRECTION OFF / FACTOR UNCHANGED", 1, MUTED);
     drawSettingsButton(42, 264, 340, 55, "ENTER PUMP LITRES", CYAN);
     drawSettingsButton(410, 264, 348, 55, "SKIP & RESET", AMBER);
-    drawSettingsButton(410, 327, 348, 43, "CANCEL RESET", MUTED);
+    if (!refuelArchiveIntentActive())
+      drawSettingsButton(410, 327, 348, 43, "CANCEL RESET", MUTED);
   }
   if (refuelNotice[0]) drawText(42, 231, refuelNotice, 1, AMBER);
-  else drawText(42, 231, "SAME-LEVEL FULL REFILLS ONLY", 1, MUTED);
+  else if (autoFuelCorrectionEnabled)
+    drawText(42, 231, "AUTO CORRECTION: SAME-LEVEL FULL REFILLS ONLY", 1, MUTED);
 }
 
 static void drawTripResetChoiceStatic() {
@@ -1434,7 +1461,7 @@ static void drawNumberEntryStatic() {
       "0.90000-1.20000 / FIVE DECIMALS" :
       numberTarget == NumberTarget::StartOdometer ?
       "WHOLE KM OR LOGGED ODO / 3 DECIMALS" :
-      "100.000-2500.000 L / FULL REFILL ONLY";
+      "0.001-10,000.000 L / ACTUAL PUMP FUEL";
   drawText(42, 122, range, 2, CYAN);
   fillRoundRect(42, 150, 716, 43, 5, rgb565(39, 57, 82));
   drawText(54, 159, numberInput[0] ? numberInput : "_", 3, WHITE);
@@ -5977,22 +6004,41 @@ static void saveNumberEntry() {
     return;
   }
   if (numberTarget == NumberTarget::PumpLitres) {
-    if (!refuelRawReady) {
-      snprintf(numberNotice, sizeof(numberNotice), "REFILL ECM SNAPSHOT UNAVAILABLE");
+    if (value < 0.001 || value > 10000.0) {
+      snprintf(numberNotice, sizeof(numberNotice), "USE 0.001 TO 10,000.000 L");
       pageNeedsRedraw = true;
       return;
     }
-    fuel_calibration::Proposal proposed = {};
-    const fuel_calibration::Result result = fuel_calibration::preview(
-        refuelEndRaw, value, proposed);
-    if (result != fuel_calibration::Result::Ok) {
-      snprintf(numberNotice, sizeof(numberNotice), "%s", fuelCalibrationResultText(result));
+    if (refuelArchiveIntentActive()) {
+      snprintf(numberNotice, sizeof(numberNotice), "PUMP FUEL ALREADY SAVED IN TRIP LOG");
       pageNeedsRedraw = true;
       return;
     }
-    fuelProposal = proposed;
-    fuelProposalReady = true;
+    refuelPumpLitres = value;
+    refuelPumpReady = true;
+    fuelProposalReady = false;
     refuelNotice[0] = '\0';
+    if (autoFuelCorrectionEnabled) {
+      if (!fuelAutoMarkerReady || !fuel_calibration::ready())
+        snprintf(refuelNotice, sizeof(refuelNotice),
+                 "AUTO UNAVAILABLE / FACTOR UNCHANGED");
+      else if (!refuelRawReady)
+        snprintf(refuelNotice, sizeof(refuelNotice),
+                 "NO FRESH ECM TOTAL / FACTOR UNCHANGED");
+      else if (!fuel_calibration::snapshot().intervalActive)
+        snprintf(refuelNotice, sizeof(refuelNotice),
+                 "FIRST FILL STARTS AUTO BASELINE / FACTOR UNCHANGED");
+      else {
+        fuel_calibration::Proposal proposed = {};
+        const fuel_calibration::Result result = fuel_calibration::preview(
+            refuelEndRaw, value, proposed);
+        if (result == fuel_calibration::Result::Ok) {
+          fuelProposal = proposed;
+          fuelProposalReady = true;
+        } else snprintf(refuelNotice, sizeof(refuelNotice), "AUTO: %s",
+                        fuelCalibrationResultText(result));
+      }
+    }
     openPage(Page::RefuelPrompt);
   }
 }
@@ -6175,10 +6221,36 @@ static bool requireRefuelTripArchive(const TouchPoint &point) {
   tripArchiveResume = TripArchiveResume::RefuelTouch;
   tripArchiveTouchX = point.x;
   tripArchiveTouchY = point.y;
-  const double pumpLiters = fuelProposalReady &&
-      inside(point, 42, 264, 340, 55) ?
-      fuelProposal.actualMl / 1000.0 : -1.0;
-  return ensureTripArchived(0, TripArchiveMode::Current, 0, 0, pumpLiters);
+  const double pumpLiters = refuelPumpReady &&
+      inside(point, 42, 264, 340, 55) ? refuelPumpLitres : -1.0;
+  const bool archived = ensureTripArchived(0, TripArchiveMode::Current,
+                                           0, 0, pumpLiters);
+  if (refuelArchiveIntentActive()) {
+    refuelPumpReady =
+        tripArchiveIntent.record.flags & storage_log::TripPumpLitersValid;
+    refuelPumpLitres = refuelPumpReady ?
+        tripArchiveIntent.record.pumpLiters : 0;
+    if (!refuelPumpReady) fuelProposalReady = false;
+  }
+  return archived;
+}
+
+static bool advanceRefuelAutoInterval() {
+  if (!autoFuelCorrectionEnabled) return true;
+  if (!fuel_calibration::ready()) return false;
+  if (!refuelRawReady)
+    return fuel_calibration::invalidateInterval() == fuel_calibration::Result::Ok;
+  const fuel_calibration::Snapshot record = fuel_calibration::snapshot();
+  fuel_calibration::Result result = record.intervalActive ?
+      fuel_calibration::skipAt(refuelEndRaw) :
+      fuel_calibration::startAt(refuelEndRaw);
+  if (result == fuel_calibration::Result::CounterRolledBack) {
+    result = fuel_calibration::invalidateInterval();
+    if (result == fuel_calibration::Result::Ok)
+      result = fuel_calibration::startAt(refuelEndRaw);
+  }
+  return result == fuel_calibration::Result::Ok ||
+         result == fuel_calibration::Result::NoNewFuel;
 }
 
 static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
@@ -6196,77 +6268,48 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
     if (upperLeft) finishRefuellingReset(now, refuelResetSuccess);
     return;
   }
-  if (!refuelRawReady) {
-    if (upperRight) openPage(Page::TripDetail);
-    else if (upperLeft) {
-      if (!requireRefuelTripArchive(point)) return;
-      const fuel_calibration::Result result = fuel_calibration::invalidateInterval();
-      if (result == fuel_calibration::Result::Ok) {
-        refuelProgress = RefuelProgress::ResetSave;
-        refuelResetSuccess = "TRIP RESET / AUTO BASELINE MISSED";
-        finishRefuellingReset(now, refuelResetSuccess);
-      }
-      else if (tripPrefsReady &&
-               prefs.putBool("fuelAuto", false) == sizeof(bool)) {
-        autoFuelCorrectionEnabled = false;
-        refuelProgress = RefuelProgress::ResetSave;
-        refuelResetSuccess = "TRIP RESET / AUTO DISABLED";
-        finishRefuellingReset(now, refuelResetSuccess);
-      } else refuelError(result);
-    } else if (lowerLeft) {
-      if (!fuel_calibration::ready()) {
-        refuelError(fuel_calibration::health());
-      } else if (!freshCalibrationFuel(now)) {
-        snprintf(refuelNotice, sizeof(refuelNotice), "ECM TOTAL STILL UNAVAILABLE");
-        pageNeedsRedraw = true;
-        ignoreTouchUntilRelease = true;
-      } else {
-        refuelEndRaw = cumulativeAnchors.fuelRaw;
-        refuelRawReady = true;
-        const fuel_calibration::Snapshot record = fuel_calibration::snapshot();
-        if (!record.intervalActive) {
-          if (!requireRefuelTripArchive(point)) return;
-          const fuel_calibration::Result result = fuel_calibration::startAt(refuelEndRaw);
-          if (result == fuel_calibration::Result::Ok) {
-            refuelProgress = RefuelProgress::ResetSave;
-            refuelResetSuccess = "BASELINE SET / TRIP RESET";
-            finishRefuellingReset(now, refuelResetSuccess);
-          }
-          else refuelError(result);
-        } else {
-          refuelNotice[0] = '\0';
-          pageNeedsRedraw = true;
-          ignoreTouchUntilRelease = true;
-        }
-      }
+  if (refuelArchiveIntentActive() && tripArchiveFlow == TripArchiveFlow::Error) {
+    if (upperLeft) {
+      TouchPoint retry = point;
+      if (!refuelPumpReady) retry.x = 500;
+      requireRefuelTripArchive(retry);
     }
     return;
   }
-  if (lowerRight) {
+  if (refuelArchiveIntentActive() && !refuelPumpReady && upperLeft) {
+    TouchPoint retry = point;
+    retry.x = 500;
+    if (requireRefuelTripArchive(retry))
+      pollRefuelPromptTouch(retry, true, now);
+    return;
+  }
+  if (lowerRight && !refuelArchiveIntentActive()) {
     openPage(Page::TripDetail); // Cancel leaves the trip and calibration untouched.
     return;
   }
-  if ((fuelProposalReady && lowerLeft) || (!fuelProposalReady && upperRight)) {
+  if (((fuelProposalReady || refuelPumpReady) && lowerLeft &&
+       !refuelArchiveIntentActive()) || (!refuelPumpReady && upperRight)) {
     if (!requireRefuelTripArchive(point)) return;
-    fuel_calibration::Result result = fuel_calibration::skipAt(refuelEndRaw);
-    if (result == fuel_calibration::Result::CounterRolledBack) {
-      result = fuel_calibration::invalidateInterval();
-      if (result == fuel_calibration::Result::Ok)
-        result = fuel_calibration::startAt(refuelEndRaw);
-    }
-    if (result == fuel_calibration::Result::Ok ||
-        result == fuel_calibration::Result::NoNewFuel) {
-      refuelProgress = RefuelProgress::ResetSave;
-      refuelResetSuccess = "TRIP RESET / FACTOR UNCHANGED";
-      finishRefuellingReset(now, refuelResetSuccess);
-    }
-    else refuelError(result);
+    const bool autoReady = advanceRefuelAutoInterval();
+    refuelProgress = RefuelProgress::ResetSave;
+    refuelResetSuccess = autoReady ? "TRIP RESET / FACTOR UNCHANGED" :
+        "TRIP RESET / AUTO BASELINE FAILED";
+    finishRefuellingReset(now, refuelResetSuccess);
     return;
   }
-  if (fuelProposalReady) {
-    if (upperRight) openNumberEntry(NumberTarget::PumpLitres);
+  if (refuelPumpReady) {
+    if (upperRight && !refuelArchiveIntentActive())
+      openNumberEntry(NumberTarget::PumpLitres);
     else if (upperLeft) {
       if (!requireRefuelTripArchive(point)) return;
+      if (!fuelProposalReady) {
+        const bool autoReady = advanceRefuelAutoInterval();
+        refuelProgress = RefuelProgress::ResetSave;
+        refuelResetSuccess = autoReady ? "TRIP RESET / PUMP FUEL LOGGED" :
+            "TRIP RESET / PUMP LOGGED / AUTO FAILED";
+        finishRefuellingReset(now, refuelResetSuccess);
+        return;
+      }
       const fuel_calibration::Result result = fuel_calibration::commit(fuelProposal);
       if (result != fuel_calibration::Result::Ok) {
         refuelError(result);
@@ -6294,47 +6337,36 @@ static void startCurrentTripReset(uint32_t now) {
              "SAVED REFILL FACTOR NEEDS RETRY");
     return;
   }
-  if (selectedTrip == 0 && autoFuelCorrectionEnabled) {
-    if (!fuelAutoMarkerReady) {
-      openPage(Page::TripDetail);
-      resetLatched = true;
-      resetFeedbackMs = now;
-      snprintf(refuelFeedback, sizeof(refuelFeedback), "AUTO SAVE UNAVAILABLE");
-      pageNeedsRedraw = true;
-      return;
-    }
-    const bool ready = fuel_calibration::ready();
-    refuelRawReady = ready && freshCalibrationFuel(now);
+  if (selectedTrip == 0) {
+    refuelRawReady = freshCalibrationFuel(now);
     refuelEndRaw = refuelRawReady ? cumulativeAnchors.fuelRaw : 0;
-    if (!refuelRawReady) {
-      refuelProgress = RefuelProgress::None;
-      openPage(Page::RefuelPrompt);
-      snprintf(refuelNotice, sizeof(refuelNotice), "%s", ready ?
-               "WAIT FOR A FRESH ECM TOTAL OR RESET WITHOUT AUTO" :
-               fuelCalibrationResultText(fuel_calibration::health()));
-      return;
+    refuelProgress = RefuelProgress::None;
+    fuelProposalReady = false;
+    openPage(Page::RefuelPrompt);
+    refuelPumpReady = refuelArchiveIntentActive() &&
+        (tripArchiveIntent.record.flags & storage_log::TripPumpLitersValid);
+    refuelPumpLitres = refuelPumpReady ?
+        tripArchiveIntent.record.pumpLiters : 0;
+    if (refuelArchiveIntentActive()) {
+      // A reboot can interrupt the gap between the trip archive and the
+      // optional factor commit. Rebuild its review from the saved ECM snapshot.
+      refuelRawReady = tripArchiveIntent.record.flags &
+          storage_log::TripEndFuelValid;
+      refuelEndRaw = refuelRawReady ? tripArchiveIntent.cutFuelRaw : 0;
     }
-    const fuel_calibration::Snapshot calibration = fuel_calibration::snapshot();
-    if (!calibration.intervalActive) {
-      tripArchiveResume = TripArchiveResume::Current;
-      if (!ensureTripArchived(0, TripArchiveMode::Current)) return;
-      const fuel_calibration::Result result =
-          fuel_calibration::startAt(refuelEndRaw);
-      if (result == fuel_calibration::Result::Ok) {
-        refuelProgress = RefuelProgress::ResetSave;
-        refuelResetSuccess = "BASELINE SET / TRIP RESET";
-        finishRefuellingReset(now, refuelResetSuccess);
-      } else {
-        openPage(Page::TripDetail);
-        resetLatched = true;
-        resetFeedbackMs = now;
-        snprintf(refuelFeedback, sizeof(refuelFeedback), "%s",
-                 fuelCalibrationResultText(result));
-        pageNeedsRedraw = true;
+    if (refuelPumpReady) {
+      snprintf(refuelNotice, sizeof(refuelNotice),
+               "PUMP FUEL ALREADY SAVED / FINISH RESET");
+      if (autoFuelCorrectionEnabled && fuelAutoMarkerReady &&
+          fuel_calibration::ready() && refuelRawReady &&
+          fuel_calibration::snapshot().intervalActive) {
+        fuel_calibration::Proposal proposed = {};
+        if (fuel_calibration::preview(refuelEndRaw, refuelPumpLitres,
+                                      proposed) == fuel_calibration::Result::Ok) {
+          fuelProposal = proposed;
+          fuelProposalReady = true;
+        }
       }
-    } else {
-      refuelProgress = RefuelProgress::None;
-      openPage(Page::RefuelPrompt);
     }
     return;
   }
@@ -6900,7 +6932,8 @@ static void pollTouch(uint32_t now) {
       inside(point, 490, 15, 118, 70)) {
     if (currentPage == Page::Update && ota::installing()) return;
     if (currentPage == Page::RefuelPrompt &&
-        refuelProgress != RefuelProgress::None) return;
+        (refuelProgress != RefuelProgress::None ||
+         refuelArchiveIntentActive())) return;
     if (currentPage == Page::DiagnosticsConfirm) {
       if (clearJob.phase == ClearPhase::Confirm) openPage(Page::DiagnosticsClear);
       else if (clearJob.phase != ClearPhase::ReadyToSend &&
