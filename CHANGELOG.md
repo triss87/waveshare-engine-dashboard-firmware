@@ -2,6 +2,14 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.49.0 — 2026-12-03
+
+- Add `/logs/tripdata.bin` with fixed-size, CRC-protected records for the three resettable trip cards. Each reset waits for the SD worker to flush and verify the trip record before changing its counters; an unavailable card leaves the trip intact. Show the new file in Storage → Logs.
+- Make the first card permanently **Refuel Trip** and replace its name and footer explanation fields with editable From and To locations. Point to Point 1 and 2 keep their custom names and existing From/To editors.
+- Save the card name, locations, distance, corrected fuel, optional entered pump litres, and available ECM odometer/fuel snapshots at reset; economy can be derived from the distance and fuel. Clear From/To with the reset. An entered earlier start inside the current trip splits the archived trip at the matched logged odometer/fuel snapshot and keeps the existing backdated new-trip calculation. Flag the corrected fuel split as an estimate if the factor may have changed during that trip. Lifespan and DEF accumulation are unchanged.
+- Require fresh ECM odometer and total-fuel readings when starting a current-odometer archive. Carry any accepted CAN increments that arrive while the SD worker writes into the new trip.
+- Journal each archive intent in NVS and mark the committed reset in the existing trip snapshot so interrupted writes or reboot retries cannot silently duplicate a completed reset.
+
 ## 0.48.0 — 2026-12-03
 
 - Give dashboard cards a raised, beveled edge with a light top and left side and shadowed bottom and right side. Apply the treatment to Home and Settings folders, trip cards, engine parameters, aftertreatment and DEF cards, diagnostics, and other plain panels.

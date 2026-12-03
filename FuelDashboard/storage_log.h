@@ -19,6 +19,54 @@ constexpr uint32_t kMissingFuelRaw = UINT32_MAX;
 // Bound each HTTP read so CAN service is not held up by a whole-file transfer.
 constexpr uint16_t kDownloadChunkBytes = 512U;
 
+// TRP1 trip archive. The 16-byte header is followed by fixed 160-byte
+// records. Integers and IEEE-754 doubles are written little-endian, with a
+// CRC32 over each record's first 156 bytes. A trip reset must not commit until
+// the worker reports Written or AlreadyPresent for its stable transaction ID.
+constexpr uint32_t kTripMagic = 0x31505254U; // Bytes "TRP1".
+constexpr uint32_t kTripVersion = 1U;
+constexpr uint32_t kTripHeaderBytes = 16U;
+constexpr uint32_t kTripRecordBytes = 160U;
+
+enum TripRecordFlags : uint16_t {
+  TripStartOdometerValid = 1U << 0,
+  TripEndOdometerValid = 1U << 1,
+  TripStartFuelValid = 1U << 2,
+  TripEndFuelValid = 1U << 3,
+  TripStartTimeValid = 1U << 4,
+  TripEndTimeValid = 1U << 5,
+  TripPumpLitersValid = 1U << 6,
+  TripFuelSplitEstimated = 1U << 7, // Earlier cut uses the current factor.
+};
+
+struct TripRecord {
+  uint32_t id; // Stable nonzero ID, retained unchanged across reset retries.
+  uint8_t tripIndex; // 0: Refuel Trip; 1/2: Point to Point 1/2.
+  uint16_t flags;
+  uint32_t startUtcSeconds;
+  uint32_t endUtcSeconds;
+  uint32_t startOdometerRaw;
+  uint32_t endOdometerRaw;
+  uint32_t startFuelRaw;
+  uint32_t endFuelRaw;
+  uint32_t fuelFactorPpm;
+  double distanceKm;
+  double fuelLiters;
+  double pumpLiters;
+  char name[25];
+  char from[25];
+  char to[25];
+};
+
+enum class TripAppendStatus : uint8_t {
+  Idle, Pending, Writing, Written, AlreadyPresent, NotReady, IoError,
+  Conflict, Invalid
+};
+struct TripAppendResult {
+  TripAppendStatus status;
+  uint32_t id;
+};
+
 enum class ReadStatus : uint8_t { Ok, NotReady, Busy, OutOfRange, IoError };
 struct ReadResult {
   ReadStatus status;
@@ -60,12 +108,19 @@ struct Stats {
   bool fileReady; // Valid /logs/odometer-v1.bin exists on the mounted card.
   bool startupComplete; // File ready and one-time legacy cleanup verified.
   uint32_t fileBytes; // Cached byte length; no SD read is needed for the UI.
+  bool tripFileReady; // Valid /logs/tripdata.bin exists on the mounted card.
+  uint32_t tripFileBytes; // Cached size, including the 16-byte header.
 };
 
 // Call begin only after SD.begin and /logs creation have succeeded.
 bool begin();
 // Nonblocking; returns false if logging is stopped or its bounded queue is full.
 bool submitOdometer(const OdometerEvent &event);
+// One pending archive at a time. Copies the snapshot and returns immediately.
+// Do not clear/reset a trip until tripResult() reports Written or
+// AlreadyPresent for the same ID. Reuse an identical snapshot on retry.
+bool submitTrip(const TripRecord &record);
+TripAppendResult tripResult();
 // Flushes and closes the active file. Only unmount SD after this succeeds.
 bool stop(uint32_t timeoutMs = 5000);
 Stats stats();

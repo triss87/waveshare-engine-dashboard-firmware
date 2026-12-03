@@ -9,6 +9,7 @@
 #include <freertos/task.h>
 
 #include <atomic>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -22,6 +23,9 @@ constexpr uint32_t kMaxLookupScanBytes = 5U * 1024U * 1024U;
 constexpr uint16_t kLookupChunkBytes = 1024U; // Whole 16-byte records only.
 constexpr char kBinaryPath[] = "/logs/odometer-v1.bin";
 constexpr char kVfsBinaryPath[] = "/sdcard/logs/odometer-v1.bin";
+constexpr char kTripPath[] = "/logs/tripdata.bin";
+constexpr char kVfsTripPath[] = "/sdcard/logs/tripdata.bin";
+constexpr uint32_t kTripRecordMagic = 0x31525054U; // Bytes "TPR1".
 constexpr char kLegacyNamespace[] = "sdlog";
 constexpr char kLegacyMarker[] = "format";
 constexpr uint32_t kCurrentLogFormat = 2U; // v1 was the segmented binary writer.
@@ -38,6 +42,66 @@ uint32_t getLe32(const uint8_t *data) {
          (static_cast<uint32_t>(data[1]) << 8) |
          (static_cast<uint32_t>(data[2]) << 16) |
          (static_cast<uint32_t>(data[3]) << 24);
+}
+
+void putLe16(uint8_t *out, uint16_t value) {
+  out[0] = static_cast<uint8_t>(value);
+  out[1] = static_cast<uint8_t>(value >> 8);
+}
+
+void putLe64(uint8_t *out, uint64_t value) {
+  putLe32(out, static_cast<uint32_t>(value));
+  putLe32(out + 4, static_cast<uint32_t>(value >> 32));
+}
+
+void putLeDouble(uint8_t *out, double value) {
+  static_assert(sizeof(double) == sizeof(uint64_t), "TRP1 needs 64-bit double");
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  putLe64(out, bits);
+}
+
+uint32_t recordCrc32(const uint8_t *data, size_t count) {
+  uint32_t crc = UINT32_MAX;
+  for (size_t i = 0; i < count; ++i) {
+    crc ^= data[i];
+    for (uint8_t bit = 0; bit < 8; ++bit)
+      crc = (crc >> 1) ^ ((crc & 1U) ? 0xEDB88320U : 0U);
+  }
+  return ~crc;
+}
+
+void putTripText(uint8_t *out, const char *source) {
+  // A fixed 25-byte slot, always NUL terminated and zero padded.
+  for (size_t i = 0; i < 24 && source[i]; ++i) out[i] = source[i];
+}
+
+void encodeTripRecord(const TripRecord &source, uint8_t *out) {
+  memset(out, 0, kTripRecordBytes);
+  putLe32(out, kTripRecordMagic);              // 0
+  putLe32(out + 4, source.id);                 // 4
+  out[8] = source.tripIndex;
+  putLe16(out + 10, source.flags);
+  putLe32(out + 12, source.startUtcSeconds);
+  putLe32(out + 16, source.endUtcSeconds);
+  putLe32(out + 20, source.startOdometerRaw);
+  putLe32(out + 24, source.endOdometerRaw);
+  putLe32(out + 28, source.startFuelRaw);
+  putLe32(out + 32, source.endFuelRaw);
+  putLe32(out + 36, source.fuelFactorPpm);
+  putLeDouble(out + 40, source.distanceKm);
+  putLeDouble(out + 48, source.fuelLiters);
+  putLeDouble(out + 56, source.pumpLiters);
+  putTripText(out + 64, source.name);
+  putTripText(out + 89, source.from);
+  putTripText(out + 114, source.to);
+  putLe32(out + 156, recordCrc32(out, 156));
+}
+
+bool validTripRecord(const uint8_t *record) {
+  return getLe32(record) == kTripRecordMagic &&
+         getLe32(record + 4) != 0 &&
+         getLe32(record + 156) == recordCrc32(record, 156);
 }
 
 QueueHandle_t sampleQueue = nullptr;
@@ -67,6 +131,9 @@ struct LookupScan {
   bool hasNewerFuel;
 };
 LookupScan lookupScan = {};
+portMUX_TYPE tripLock = portMUX_INITIALIZER_UNLOCKED;
+TripRecord requestedTrip = {};
+TripAppendResult currentTrip = {TripAppendStatus::Idle, 0};
 
 struct CardGuard {
   bool held;
@@ -140,10 +207,50 @@ void setFileState(bool ready, uint32_t bytes) {
   portEXIT_CRITICAL(&statsLock);
 }
 
+void setTripFileState(bool ready, uint32_t bytes) {
+  portENTER_CRITICAL(&statsLock);
+  counters.tripFileReady = ready;
+  counters.tripFileBytes = bytes;
+  portEXIT_CRITICAL(&statsLock);
+}
+
 void setStartupComplete(bool complete) {
   portENTER_CRITICAL(&statsLock);
   counters.startupComplete = complete && !stopRequested.load();
   portEXIT_CRITICAL(&statsLock);
+}
+
+bool hasPendingTrip() {
+  portENTER_CRITICAL(&tripLock);
+  const bool pending = currentTrip.status == TripAppendStatus::Pending;
+  portEXIT_CRITICAL(&tripLock);
+  return pending;
+}
+
+bool hasActiveTrip() {
+  portENTER_CRITICAL(&tripLock);
+  const bool active = currentTrip.status == TripAppendStatus::Pending ||
+                      currentTrip.status == TripAppendStatus::Writing;
+  portEXIT_CRITICAL(&tripLock);
+  return active;
+}
+
+bool takePendingTrip(TripRecord &record) {
+  portENTER_CRITICAL(&tripLock);
+  const bool pending = currentTrip.status == TripAppendStatus::Pending;
+  if (pending) {
+    record = requestedTrip;
+    currentTrip.status = TripAppendStatus::Writing;
+  }
+  portEXIT_CRITICAL(&tripLock);
+  return pending;
+}
+
+void finishTrip(uint32_t id, TripAppendStatus status) {
+  portENTER_CRITICAL(&tripLock);
+  if (currentTrip.id == id && currentTrip.status == TripAppendStatus::Writing)
+    currentTrip.status = status;
+  portEXIT_CRITICAL(&tripLock);
 }
 
 bool isLegacyLog(const String &name) {
@@ -285,6 +392,106 @@ bool openPersistentFile() {
   setFileState(true, static_cast<uint32_t>(bytes));
   lastFlushMs = millis();
   return true;
+}
+
+// Only the fixed header and final record are inspected. A torn short append
+// is trimmed; a complete record with a bad CRC is preserved for diagnosis and
+// blocks further appends rather than silently discarding trip history.
+bool validateOrCreateTripFile(uint32_t &bytes) {
+  bytes = 0;
+  if (!SD.exists(kTripPath)) {
+    File created = SD.open(kTripPath, FILE_WRITE);
+    if (!created) { countFailure(); return false; }
+    uint8_t header[kTripHeaderBytes] = {};
+    putLe32(header, kTripMagic);
+    putLe32(header + 4, kTripVersion);
+    putLe32(header + 8, kTripRecordBytes);
+    const bool wrote = created.write(header, sizeof(header)) == sizeof(header);
+    created.flush();
+    created.close();
+    if (!wrote) { countFailure(); return false; }
+  }
+  File reader = SD.open(kTripPath, FILE_READ);
+  if (!reader) { countFailure(); return false; }
+  const size_t size = reader.size();
+  uint8_t header[kTripHeaderBytes];
+  const bool valid = size >= kTripHeaderBytes && size <= UINT32_MAX &&
+      reader.read(header, sizeof(header)) == sizeof(header) &&
+      getLe32(header) == kTripMagic &&
+      getLe32(header + 4) == kTripVersion &&
+      getLe32(header + 8) == kTripRecordBytes &&
+      getLe32(header + 12) == 0;
+  reader.close();
+  if (!valid) { countFailure(); return false; }
+
+  uint32_t aligned = static_cast<uint32_t>(size);
+  aligned -= (aligned - kTripHeaderBytes) % kTripRecordBytes;
+  if (aligned != size) {
+    if (::truncate(kVfsTripPath, aligned) != 0) {
+      countFailure();
+      return false;
+    }
+  }
+  if (aligned > kTripHeaderBytes) {
+    reader = SD.open(kTripPath, FILE_READ);
+    uint8_t tail[kTripRecordBytes];
+    const bool tailValid = reader && reader.size() == aligned &&
+        reader.seek(aligned - kTripRecordBytes) &&
+        reader.read(tail, sizeof(tail)) == sizeof(tail) &&
+        validTripRecord(tail);
+    if (reader) reader.close();
+    if (!tailValid) { countFailure(); return false; }
+  }
+  bytes = aligned;
+  return true;
+}
+
+TripAppendStatus writeTrip(const TripRecord &record) {
+  CardGuard card;
+  if (!card.held) return TripAppendStatus::IoError;
+  uint32_t size = 0;
+  if (!validateOrCreateTripFile(size)) {
+    setTripFileState(false, 0);
+    return TripAppendStatus::IoError;
+  }
+  uint8_t encoded[kTripRecordBytes];
+  encodeTripRecord(record, encoded);
+  if (size > kTripHeaderBytes) {
+    File reader = SD.open(kTripPath, FILE_READ);
+    uint8_t tail[kTripRecordBytes];
+    const bool read = reader && reader.seek(size - kTripRecordBytes) &&
+        reader.read(tail, sizeof(tail)) == sizeof(tail);
+    if (reader) reader.close();
+    if (!read) { countFailure(); return TripAppendStatus::IoError; }
+    if (getLe32(tail + 4) == record.id) {
+      if (memcmp(tail, encoded, sizeof(tail)) == 0)
+        return TripAppendStatus::AlreadyPresent;
+      return TripAppendStatus::Conflict;
+    }
+  }
+  if (size > UINT32_MAX - kTripRecordBytes) {
+    countFailure();
+    return TripAppendStatus::IoError;
+  }
+  File writer = SD.open(kTripPath, FILE_APPEND);
+  if (!writer) { countFailure(); return TripAppendStatus::IoError; }
+  const bool wrote = writer.size() == size &&
+      writer.write(encoded, sizeof(encoded)) == sizeof(encoded);
+  writer.flush();
+  writer.close();
+  if (!wrote) { countFailure(); return TripAppendStatus::IoError; }
+  // Arduino File::flush has no error return. Reopen and verify the last record
+  // before acknowledging a reset. This is the strongest check the API offers.
+  File verify = SD.open(kTripPath, FILE_READ);
+  uint8_t tail[kTripRecordBytes];
+  const bool verified = verify && verify.size() == size + kTripRecordBytes &&
+      verify.seek(size) && verify.read(tail, sizeof(tail)) == sizeof(tail) &&
+      memcmp(tail, encoded, sizeof(tail)) == 0;
+  if (verify) verify.close();
+  if (!verified) { countFailure(); return TripAppendStatus::IoError; }
+  setTripFileState(true, size + kTripRecordBytes);
+  countWritten();
+  return TripAppendStatus::Written;
 }
 
 void writeOdometer(const OdometerEvent &event) {
@@ -448,6 +655,14 @@ void writerTask(void *) {
     }
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
+  // The trip archive is independent of the kilometre logger. A damaged trip
+  // file must block a trip reset, but must not stop odometer logging or lookup.
+  if (!stopRequested.load()) {
+    CardGuard card;
+    uint32_t tripBytes = 0;
+    if (card.held && validateOrCreateTripFile(tripBytes))
+      setTripFileState(true, tripBytes);
+  }
   bool cleanupComplete = false;
   while (!stopRequested.load() && !cleanupComplete) {
     cleanupComplete = clearLegacyLogsOnce();
@@ -457,11 +672,16 @@ void writerTask(void *) {
     setStartupComplete(true);
   OdometerEvent event;
   if (cleanupComplete) {
-    while (!stopRequested.load() || uxQueueMessagesWaiting(sampleQueue) > 0) {
+    while (!stopRequested.load() || uxQueueMessagesWaiting(sampleQueue) > 0 ||
+           hasActiveTrip()) {
+      TripRecord tripRecord;
+      if (takePendingTrip(tripRecord))
+        finishTrip(tripRecord.id, writeTrip(tripRecord));
       uint32_t lookupKm = 0;
       uint32_t lookupId = 0;
       const TickType_t wait = pendingLookup(lookupKm, lookupId) ?
-          pdMS_TO_TICKS(1) : pdMS_TO_TICKS(100);
+          pdMS_TO_TICKS(1) :
+          hasPendingTrip() ? pdMS_TO_TICKS(1) : pdMS_TO_TICKS(100);
       if (xQueueReceive(sampleQueue, &event, wait) == pdTRUE)
         writeOdometer(event);
       if (!stopRequested.load()) processLookupStep();
@@ -490,6 +710,7 @@ void writerTask(void *) {
     }
   }
   setStartupComplete(false);
+  setTripFileState(false, 0);
   xSemaphoreGive(workerStopped);
   isRunning.store(false);
   vTaskDelete(nullptr);
@@ -508,6 +729,7 @@ bool begin() {
   xSemaphoreTake(workerStopped, 0);
   stopRequested.store(false);
   setFileState(false, 0);
+  setTripFileState(false, 0);
   setStartupComplete(false);
   lookupScan.active = false;
   portENTER_CRITICAL(&lookupLock);
@@ -515,6 +737,10 @@ bool begin() {
   currentLookup = {LookupStatus::Idle, 0, 0};
   requestedLookupKm = 0;
   portEXIT_CRITICAL(&lookupLock);
+  portENTER_CRITICAL(&tripLock);
+  currentTrip = {TripAppendStatus::Idle, 0};
+  requestedTrip = {};
+  portEXIT_CRITICAL(&tripLock);
   isRunning.store(true);
   if (xTaskCreate(writerTask, "sd_log", 8192, nullptr, 0, &workerHandle) != pdPASS) {
     isRunning.store(false);
@@ -531,6 +757,46 @@ bool submitOdometer(const OdometerEvent &event) {
     return false;
   }
   return true;
+}
+
+bool submitTrip(const TripRecord &record) {
+  constexpr uint16_t kKnownFlags = TripStartOdometerValid |
+      TripEndOdometerValid | TripStartFuelValid | TripEndFuelValid |
+      TripStartTimeValid | TripEndTimeValid | TripPumpLitersValid |
+      TripFuelSplitEstimated;
+  const bool valid = record.id != 0 && record.tripIndex < 3 &&
+      (record.flags & ~kKnownFlags) == 0 &&
+      isfinite(record.distanceKm) && record.distanceKm >= 0 &&
+      isfinite(record.fuelLiters) && record.fuelLiters >= 0 &&
+      (!(record.flags & TripPumpLitersValid) ||
+       (isfinite(record.pumpLiters) && record.pumpLiters >= 0));
+  bool ready = false;
+  portENTER_CRITICAL(&statsLock);
+  ready = counters.startupComplete && counters.tripFileReady;
+  portEXIT_CRITICAL(&statsLock);
+  portENTER_CRITICAL(&tripLock);
+  if (currentTrip.status == TripAppendStatus::Pending ||
+      currentTrip.status == TripAppendStatus::Writing) {
+    portEXIT_CRITICAL(&tripLock);
+    return false;
+  }
+  if (!valid || !ready || !isRunning.load() || stopRequested.load()) {
+    currentTrip = {valid ? TripAppendStatus::NotReady :
+                   TripAppendStatus::Invalid, record.id};
+    portEXIT_CRITICAL(&tripLock);
+    return false;
+  }
+  requestedTrip = record;
+  currentTrip = {TripAppendStatus::Pending, record.id};
+  portEXIT_CRITICAL(&tripLock);
+  return true;
+}
+
+TripAppendResult tripResult() {
+  portENTER_CRITICAL(&tripLock);
+  const TripAppendResult result = currentTrip;
+  portEXIT_CRITICAL(&tripLock);
+  return result;
 }
 
 bool stop(uint32_t timeoutMs) {

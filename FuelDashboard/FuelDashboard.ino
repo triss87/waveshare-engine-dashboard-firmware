@@ -48,7 +48,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.48.0";
+static constexpr char APP_VERSION[] = "0.49.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -367,6 +367,9 @@ static bool tripExtrasDirty = false;
 // Saved separately so older firmware can still read TripExtras and cumtrip.
 struct TripNames { uint32_t version; char name[3][25]; };
 static TripNames tripNames = {1};
+// Keep the legacy TripExtras/cumtrip byte layout intact for OTA rollback.
+struct RefuelLocations { uint32_t version; char from[25]; char to[25]; };
+static RefuelLocations refuelLocations = {1};
 // A separate key preserves the legacy trip/cumtrip byte layouts. Older trips
 // have no trustworthy start odometer until their next reset.
 struct TripStartRecord {
@@ -377,6 +380,8 @@ struct TripStartRecord {
 };
 static TripStartRecord tripStarts = {1};
 static constexpr uint8_t TRIP_START_MASK = 0x07;
+static constexpr uint8_t TRIP_ARCHIVE_EPOCH_SHIFT = 3;
+static constexpr uint8_t TRIP_ARCHIVE_EPOCH_MASK = 0xF8;
 static bool tripStartOdometer(uint8_t index, double &km);
 // One NVS value contains every trip total and its matching ECM raw anchors.
 // Saving the totals and anchors together prevents a reboot from counting the
@@ -388,7 +393,7 @@ struct CumulativeAnchors {
   uint8_t validMask; // Bit 0: FEC1; bit 1: FD09.
   uint8_t skipDistanceMask; // One bit per trip, set by an independent reset.
   uint8_t skipFuelMask;
-  uint8_t reserved; // Bits 0..2: trip start is pending the next distance sample.
+  uint8_t reserved; // Bits 0..2: pending trip start; bits 3..7: last archive epoch.
 };
 struct CumulativeTripSnapshot {
   uint32_t version;
@@ -400,6 +405,26 @@ struct CumulativeTripSnapshot {
 static constexpr uint32_t CUMULATIVE_SNAPSHOT_VERSION = 1;
 static CumulativeAnchors cumulativeAnchors = {};
 static uint32_t cumulativeSaveSequence = 0;
+enum class TripArchiveMode : uint8_t { Current = 0, Historical = 1 };
+enum class TripArchiveFlow : uint8_t { Idle, Pending, Confirmed, Error };
+enum class TripArchiveResume : uint8_t { None, Current, Historical, RefuelTouch };
+struct TripArchiveIntent {
+  uint32_t version;
+  uint8_t mode;
+  uint8_t tripIndex;
+  uint8_t epoch;
+  uint8_t reserved;
+  uint32_t cutOdometerRaw;
+  uint32_t cutFuelRaw;
+  storage_log::TripRecord record;
+};
+static TripArchiveIntent tripArchiveIntent = {};
+static TripArchiveFlow tripArchiveFlow = TripArchiveFlow::Idle;
+static uint32_t tripArchiveRequestedMs = 0;
+static TripArchiveResume tripArchiveResume = TripArchiveResume::None;
+static int16_t tripArchiveTouchX = 0;
+static int16_t tripArchiveTouchY = 0;
+static char tripArchiveNotice[64] = {};
 static bool anchorsDirty = false;
 static bool loadedCumulativeSnapshot = false;
 static bool distanceSeenThisBoot = false;
@@ -946,13 +971,21 @@ static void drawPinScreen() {
 }
 
 static const char *tripDisplayName(uint8_t index) {
+  if (index == 0) return "REFUEL TRIP";
   if (index < 3 && tripNames.name[index][0]) return tripNames.name[index];
   switch (index) {
-    case 0: return "TRIP ECONOMY";
+    case 0: return "REFUEL TRIP";
     case 1: return "POINT TO POINT 1";
     case 2: return "POINT TO POINT 2";
     default: return "LIFESPAN";
   }
+}
+
+static char *tripLocation(uint8_t index, bool from) {
+  if (index == 0) return from ? refuelLocations.from : refuelLocations.to;
+  if (index < 3) return from ? tripExtras.from[index - 1] :
+                               tripExtras.to[index - 1];
+  return nullptr;
 }
 
 static const char *pageTitle(Page page) {
@@ -1333,10 +1366,10 @@ static void drawTripResetChoiceStatic() {
   if (tripResetStage == TripResetStage::Choose) {
     drawText(42, 135, "WHERE SHOULD THIS TRIP START?", 2, WHITE);
     drawText(42, 182, "ENTER ODO USES THE MATCHING LOGGED FUEL TOTAL", 1, MUTED);
-    if (selectedTrip == 0 && autoFuelCorrectionEnabled)
-      drawText(42, 214, "LOG START LEAVES REFILL CALIBRATION UNCHANGED", 1, MUTED);
+    drawText(42, 214, "BOTH CHOICES SAVE THIS TRIP TO TRIPDATA.BIN", 1, MUTED);
     drawSettingsButton(42, 262, 340, 58, "CURRENT ODO", CYAN);
     drawSettingsButton(410, 262, 348, 58, "ENTER START ODO", GREEN);
+    if (tripResetNotice[0]) drawText(42, 239, tripResetNotice, 1, AMBER);
   } else if (tripResetStage == TripResetStage::Looking) {
     snprintf(line, sizeof(line), "FINDING KM %lu IN THE SD LOG",
              static_cast<unsigned long>(tripResetRequestedKm));
@@ -1358,8 +1391,10 @@ static void drawTripResetChoiceStatic() {
       snprintf(line, sizeof(line), "TRIP %.3f KM / %.3f L", km, liters);
       drawText(42, 198, line, 2, GREEN);
     } else drawText(42, 198, "ECM TOTALS MOVED BACK / DO NOT APPLY", 2, AMBER);
-    drawText(42, 233, "FUEL USES THE CURRENT CORRECTION FACTOR", 1, MUTED);
-    drawSettingsButton(42, 275, 340, 56, "HOLD TO APPLY",
+    drawText(42, 233, tripResetNotice[0] ? tripResetNotice :
+             "FUEL USES THE CURRENT CORRECTION FACTOR", 1,
+             tripResetNotice[0] ? AMBER : MUTED);
+    drawSettingsButton(42, 275, 340, 56, "HOLD SAVE + APPLY",
                        resetHoldMs ? AMBER : GREEN);
     drawSettingsButton(410, 275, 348, 56, "CHANGE ODO", CYAN);
   } else {
@@ -1368,7 +1403,10 @@ static void drawTripResetChoiceStatic() {
              "TRIP UPDATED / START ODO MAY BE HIDDEN" : "TRIP UNCHANGED",
              2, MUTED);
     drawSettingsButton(42, 262, 340, 58,
-                       tripResetNeedsFinalSave ? "RETRY SAVE" : "TRY ANOTHER KM", CYAN);
+                       tripResetNeedsFinalSave ? "RETRY SAVE" :
+                       tripArchiveIntent.version &&
+                       tripArchiveFlow == TripArchiveFlow::Confirmed ?
+                       "RETRY RESET" : "TRY ANOTHER KM", CYAN);
     if (!tripResetNeedsFinalSave)
       drawSettingsButton(410, 262, 348, 58, "CURRENT ODO", GREEN);
   }
@@ -1477,16 +1515,25 @@ static void drawLogFilesStatic() {
     drawText(44, 210, "SD CARD UNAVAILABLE", 2, AMBER);
     return;
   }
-  fillRect(36, 150, 728, 90, BG);
+  fillRect(36, 145, 728, 91, BG);
   drawText(50, 164, "odometer-v1.bin", 2, WHITE);
   drawText(50, 198, stats.fileReady ? "READY" : "PREPARING LOG", 1,
            stats.fileReady ? GREEN : AMBER);
   char details[96];
-  snprintf(details, sizeof(details), "%lu BYTES / %lu RECORDS THIS BOOT",
-           static_cast<unsigned long>(stats.fileBytes),
-           static_cast<unsigned long>(stats.odometerWritten));
-  drawText(50, 258, details, 2, MUTED);
-  drawText(50, 297, "ONE BINARY RECORD PER WHOLE KM", 1, MUTED);
+  snprintf(details, sizeof(details), "%lu BYTES / ONE RECORD PER WHOLE KM",
+           static_cast<unsigned long>(stats.fileBytes));
+  drawText(50, 222, details, 1, MUTED);
+  fillRect(36, 255, 728, 91, BG);
+  drawText(50, 270, "tripdata.bin", 2, WHITE);
+  drawText(50, 304, stats.tripFileReady ? "READY" : "PREPARING LOG", 1,
+           stats.tripFileReady ? GREEN : AMBER);
+  const uint32_t savedTrips = stats.tripFileBytes >= storage_log::kTripHeaderBytes ?
+      (stats.tripFileBytes - storage_log::kTripHeaderBytes) /
+          storage_log::kTripRecordBytes : 0;
+  snprintf(details, sizeof(details), "%lu BYTES / %lu SAVED TRIPS",
+           static_cast<unsigned long>(stats.tripFileBytes),
+           static_cast<unsigned long>(savedTrips));
+  drawText(50, 329, details, 1, MUTED);
 }
 
 static void drawTripStatic() {
@@ -1555,20 +1602,19 @@ static void drawTripDetailStatic() {
     drawText(xs[i] + 16, 122, labels[i], 2, i == 0 ? CYAN : i == 1 ? GREEN : AMBER);
   }
   if (selectedTrip < 3) {
-    drawCard3D(20, 222, 760, 42);
-    drawText(36, 228, "NAME", 1, CYAN);
-    drawText(754, 236, ">", 2, CYAN);
-    if (selectedTrip == 1 || selectedTrip == 2) {
-      drawCard3D(20, 270, 370, 47);
-      drawCard3D(410, 270, 370, 47);
-      drawText(36, 273, "FROM", 1, CYAN);
-      drawText(426, 273, "TO", 1, GREEN);
-      drawText(364, 291, ">", 2, CYAN);
-      drawText(754, 291, ">", 2, GREEN);
-    } else {
-      drawCard3D(20, 270, 760, 47);
-      drawText(36, 286, "THIS TRIP FEEDS THE FOOTER TRIP + FUEL", 2, MUTED);
+    if (selectedTrip != 0) {
+      drawCard3D(20, 222, 760, 42);
+      drawText(36, 228, "NAME", 1, CYAN);
+      drawText(754, 236, ">", 2, CYAN);
     }
+    const int routeY = selectedTrip == 0 ? 222 : 270;
+    const int routeH = selectedTrip == 0 ? 95 : 47;
+    drawCard3D(20, routeY, 370, routeH);
+    drawCard3D(410, routeY, 370, routeH);
+    drawText(36, routeY + 3, "FROM", 1, CYAN);
+    drawText(426, routeY + 3, "TO", 1, GREEN);
+    drawText(364, routeY + (selectedTrip == 0 ? 48 : 21), ">", 2, CYAN);
+    drawText(754, routeY + (selectedTrip == 0 ? 48 : 21), ">", 2, GREEN);
   } else {
     drawText(36, 257, "LIFETIME READINGS FROM ENGINE MODULE", 2, MUTED);
   }
@@ -2987,18 +3033,22 @@ static void drawTripDetailLive(uint32_t now) {
     snprintf(buf, sizeof(buf), "%.2f KM/L", km / liters);
   else snprintf(buf, sizeof(buf), "-- KM/L");
   drawText(556, 165, buf, 2, WHITE);
-  if (selectedTrip < 3) {
+  if (selectedTrip > 0 && selectedTrip < 3) {
     fillRect(110, 239, 608, 21, CARD);
     drawText(110, 241, tripDisplayName(selectedTrip), 2, WHITE);
   }
-  if (selectedTrip == 1 || selectedTrip == 2) {
-    const uint8_t route = selectedTrip - 1;
-    fillRect(36, 291, 312, 23, CARD);
-    fillRect(426, 291, 312, 23, CARD);
-    drawText(36, 294, tripExtras.from[route][0] ? tripExtras.from[route] : "TAP TO SET", 2,
-             tripExtras.from[route][0] ? WHITE : MUTED);
-    drawText(426, 294, tripExtras.to[route][0] ? tripExtras.to[route] : "TAP TO SET", 2,
-             tripExtras.to[route][0] ? WHITE : MUTED);
+  if (selectedTrip < 3) {
+    const char *from = selectedTrip == 0 ? refuelLocations.from :
+                       tripExtras.from[selectedTrip - 1];
+    const char *to = selectedTrip == 0 ? refuelLocations.to :
+                     tripExtras.to[selectedTrip - 1];
+    const int valueY = selectedTrip == 0 ? 265 : 291;
+    fillRect(36, valueY, 312, 23, CARD);
+    fillRect(426, valueY, 312, 23, CARD);
+    drawText(36, valueY + 3, from[0] ? from : "TAP TO SET", 2,
+             from[0] ? WHITE : MUTED);
+    drawText(426, valueY + 3, to[0] ? to : "TAP TO SET", 2,
+             to[0] ? WHITE : MUTED);
   }
   if (lifespan) {
     drawCard3D(20, 315, 760, 60);
@@ -3011,9 +3061,13 @@ static void drawTripDetailLive(uint32_t now) {
   } else {
     const uint16_t resetColor = resetHoldMs ? AMBER : rgb565(67, 81, 106);
     fillRect(20, 325, 760, 54, resetColor);
-    const char *label = resetFeedbackMs && now - resetFeedbackMs < 2500 ?
+    const char *label = tripArchiveFlow == TripArchiveFlow::Pending ?
+        "SAVING TRIP TO SD LOG..." :
+        tripArchiveFlow == TripArchiveFlow::Error ?
+        "TRIP LOG FAILED - HOLD TO RETRY" :
+        resetFeedbackMs && now - resetFeedbackMs < 2500 ?
         (refuelFeedback[0] ? refuelFeedback : "TRIP RESET") :
-        "HOLD 1.5S TO RESET THIS TRIP";
+        "HOLD 1.5S TO SAVE + RESET TRIP";
     drawText(400 - static_cast<int>(strlen(label)) * 6, 343, label, 2, BG);
   }
 }
@@ -5218,6 +5272,230 @@ static void saveTripNames() {
     Serial.println("Trip name NVS save failed");
 }
 
+static bool saveRefuelLocations() {
+  if (!tripPrefsReady) return false;
+  refuelLocations.version = 1;
+  return prefs.putBytes("refuelRoute", &refuelLocations,
+                        sizeof(refuelLocations)) == sizeof(refuelLocations);
+}
+
+static void tripArchiveMessage(const char *message) {
+  snprintf(tripArchiveNotice, sizeof(tripArchiveNotice), "%s", message);
+  if (currentPage == Page::TripResetChoice)
+    snprintf(tripResetNotice, sizeof(tripResetNotice), "%s", message);
+  else if (currentPage == Page::RefuelPrompt)
+    snprintf(refuelNotice, sizeof(refuelNotice), "%s", message);
+  else {
+    resetLatched = true;
+    resetFeedbackMs = millis();
+    snprintf(refuelFeedback, sizeof(refuelFeedback), "%s", message);
+  }
+  pageNeedsRedraw = true;
+}
+
+static bool tripArchiveResetApplied(const TripArchiveIntent &intent) {
+  return intent.version == 1 && intent.tripIndex < 3 &&
+         intent.epoch == ((cumulativeAnchors.reserved &
+                           TRIP_ARCHIVE_EPOCH_MASK) >>
+                          TRIP_ARCHIVE_EPOCH_SHIFT);
+}
+
+static bool finishTripArchive() {
+  if (!tripArchiveIntent.version) return true;
+  if (tripArchiveIntent.tripIndex == 0) {
+    RefuelLocations cleared = {1};
+    if (prefs.putBytes("refuelRoute", &cleared, sizeof(cleared)) !=
+        sizeof(cleared)) return false;
+    refuelLocations = cleared;
+  }
+  if (!prefs.remove("tripArcIntent")) return false;
+  tripArchiveIntent = {};
+  tripArchiveFlow = TripArchiveFlow::Idle;
+  tripArchiveResume = TripArchiveResume::None;
+  tripArchiveNotice[0] = '\0';
+  return true;
+}
+
+static bool completeCommittedTripReset() {
+  if (!tripArchiveIntent.version ||
+      !tripArchiveResetApplied(tripArchiveIntent)) return false;
+  const uint8_t index = tripArchiveIntent.tripIndex;
+  const uint8_t bit = 1U << index;
+  const bool hasStart =
+      tripArchiveIntent.mode == static_cast<uint8_t>(TripArchiveMode::Historical) ||
+      (tripArchiveIntent.reserved & 1);
+  if (hasStart) {
+    if (!(tripStarts.validMask & bit) ||
+        tripStarts.raw[index] != tripArchiveIntent.cutOdometerRaw) {
+      TripStartRecord updated = tripStarts;
+      updated.raw[index] = tripArchiveIntent.cutOdometerRaw;
+      updated.validMask |= bit;
+      if (!saveTripStarts(updated)) return false;
+      tripStarts = updated;
+    }
+    if (cumulativeAnchors.reserved & bit) {
+      cumulativeAnchors.reserved &= ~bit;
+      anchorsDirty = true;
+      if (!saveTrip()) return false;
+    }
+  }
+  return finishTripArchive();
+}
+
+static bool buildTripArchive(storage_log::TripRecord &record,
+                             uint8_t index, TripArchiveMode mode,
+                             uint32_t cutOdo, uint32_t cutFuel,
+                             double &nextKm, double &nextLiters) {
+  if (index >= 3) return false;
+  double currentKm = 0, currentLiters = 0;
+  tripValues(index, currentKm, currentLiters);
+  nextKm = 0;
+  nextLiters = 0;
+  if (mode == TripArchiveMode::Historical) {
+    if (!(cumulativeAnchors.validMask & 3) ||
+        cutOdo > cumulativeAnchors.distanceRaw ||
+        cutFuel > cumulativeAnchors.fuelRaw) return false;
+    const uint8_t bit = 1U << index;
+    if ((tripStarts.validMask & bit) &&
+        !(cumulativeAnchors.reserved & bit) &&
+        cutOdo < tripStarts.raw[index]) return false;
+    nextKm = double(cumulativeAnchors.distanceRaw - cutOdo) * 0.005;
+    nextLiters = double(cumulativeAnchors.fuelRaw - cutFuel) * 0.001 *
+                 (double(tripFuelFactorPpm) / 1000000.0);
+    if (nextKm > currentKm + 0.02 ||
+        nextLiters > currentLiters + 0.02) return false;
+  }
+  record = {};
+  record.tripIndex = index;
+  record.fuelFactorPpm = tripFuelFactorPpm;
+  record.distanceKm = max(0.0, currentKm - nextKm);
+  record.fuelLiters = max(0.0, currentLiters - nextLiters);
+  if (mode == TripArchiveMode::Historical)
+    record.flags |= storage_log::TripFuelSplitEstimated;
+  snprintf(record.name, sizeof(record.name), "%s", tripDisplayName(index));
+  snprintf(record.from, sizeof(record.from), "%s", tripLocation(index, true));
+  snprintf(record.to, sizeof(record.to), "%s", tripLocation(index, false));
+  double startKm = 0;
+  if (tripStartOdometer(index, startKm)) {
+    record.startOdometerRaw = tripStarts.raw[index];
+    record.flags |= storage_log::TripStartOdometerValid;
+  }
+  if (mode == TripArchiveMode::Historical) {
+    record.endOdometerRaw = cutOdo;
+    record.endFuelRaw = cutFuel;
+    record.flags |= storage_log::TripEndOdometerValid |
+                    storage_log::TripEndFuelValid;
+  } else {
+    const uint32_t now = millis();
+    if (lifespanDistanceFresh(now)) {
+      record.endOdometerRaw = cumulativeAnchors.distanceRaw;
+      record.flags |= storage_log::TripEndOdometerValid;
+    }
+    if (lifespanFuelFresh(now)) {
+      record.endFuelRaw = cumulativeAnchors.fuelRaw;
+      record.flags |= storage_log::TripEndFuelValid;
+    }
+  }
+  const time_t wallTime = time(nullptr);
+  if (wallTime >= 1700000000LL && wallTime <= UINT32_MAX) {
+    record.endUtcSeconds = static_cast<uint32_t>(wallTime);
+    record.flags |= storage_log::TripEndTimeValid;
+  }
+  return isfinite(record.distanceKm) && isfinite(record.fuelLiters) &&
+         record.distanceKm < 10000000.0 && record.fuelLiters < 10000000.0;
+}
+
+static bool ensureTripArchived(uint8_t index, TripArchiveMode mode,
+                               uint32_t cutOdo = 0,
+                               uint32_t cutFuel = 0,
+                               double pumpLiters = -1.0) {
+  if (tripArchiveIntent.version) {
+    if (tripArchiveResetApplied(tripArchiveIntent)) {
+      if (!completeCommittedTripReset()) {
+        tripArchiveMessage("FINISHING PREVIOUS TRIP SAVE");
+        return false;
+      }
+      tripArchiveMessage("PREVIOUS TRIP RESET COMPLETE");
+      return false;
+    } else if (tripArchiveIntent.tripIndex != index ||
+               tripArchiveIntent.mode != static_cast<uint8_t>(mode) ||
+               (mode == TripArchiveMode::Historical &&
+                (tripArchiveIntent.cutOdometerRaw != cutOdo ||
+                 tripArchiveIntent.cutFuelRaw != cutFuel))) {
+      tripArchiveMessage("FINISH PREVIOUS TRIP RESET FIRST");
+      return false;
+    }
+  }
+  if (!tripArchiveIntent.version) {
+    if (!storage_log::stats().tripFileReady) {
+      tripArchiveMessage("SD TRIP LOG NOT READY - RETRY");
+      return false;
+    }
+    if (mode == TripArchiveMode::Current &&
+        (!lifespanDistanceFresh(millis()) || !lifespanFuelFresh(millis()))) {
+      tripArchiveMessage("WAIT FOR FRESH ECM ODO + FUEL");
+      return false;
+    }
+    if (!saveTrip()) {
+      tripArchiveMessage("TRIP SAVE FAILED - RETRY");
+      return false;
+    }
+    TripArchiveIntent staged = {};
+    staged.version = 1;
+    staged.mode = static_cast<uint8_t>(mode);
+    staged.tripIndex = index;
+    staged.epoch = ((cumulativeAnchors.reserved &
+                     TRIP_ARCHIVE_EPOCH_MASK) >>
+                    TRIP_ARCHIVE_EPOCH_SHIFT) + 1;
+    staged.epoch &= 31;
+    staged.cutOdometerRaw = mode == TripArchiveMode::Historical ? cutOdo :
+        cumulativeAnchors.distanceRaw;
+    staged.cutFuelRaw = mode == TripArchiveMode::Historical ? cutFuel :
+        cumulativeAnchors.fuelRaw;
+    const uint8_t bit = 1U << index;
+    staged.reserved =
+        (lifespanDistanceFresh(millis()) &&
+         !(cumulativeAnchors.skipDistanceMask & bit) ? 1 : 0) |
+        (lifespanFuelFresh(millis()) &&
+         !(cumulativeAnchors.skipFuelMask & bit) ? 2 : 0);
+    double nextKm = 0, nextLiters = 0;
+    if (!buildTripArchive(staged.record, index, mode, cutOdo, cutFuel,
+                          nextKm, nextLiters)) {
+      tripArchiveMessage("START ODO CANNOT SPLIT THIS TRIP");
+      return false;
+    }
+    if (isfinite(pumpLiters) && pumpLiters >= 0) {
+      staged.record.pumpLiters = pumpLiters;
+      staged.record.flags |= storage_log::TripPumpLitersValid;
+    }
+    if (!tripPrefsReady) {
+      tripArchiveMessage("TRIP STORAGE UNAVAILABLE");
+      return false;
+    }
+    uint32_t nextId = prefs.getUInt("tripArcNext", 0) + 1;
+    if (!nextId) nextId = 1;
+    staged.record.id = nextId;
+    if (prefs.putUInt("tripArcNext", nextId) != sizeof(nextId) ||
+        prefs.putBytes("tripArcIntent", &staged, sizeof(staged)) !=
+            sizeof(staged)) {
+      tripArchiveMessage("TRIP ARCHIVE INTENT SAVE FAILED");
+      return false;
+    }
+    tripArchiveIntent = staged;
+  }
+  if (tripArchiveFlow == TripArchiveFlow::Confirmed) return true;
+  if (tripArchiveFlow == TripArchiveFlow::Pending) return false;
+  if (!storage_log::submitTrip(tripArchiveIntent.record)) {
+    tripArchiveFlow = TripArchiveFlow::Error;
+    tripArchiveMessage("SD TRIP LOG UNAVAILABLE - RETRY");
+    return false;
+  }
+  tripArchiveFlow = TripArchiveFlow::Pending;
+  tripArchiveRequestedMs = millis();
+  tripArchiveMessage("SAVING TRIP TO SD LOG...");
+  return false;
+}
+
 static void saveEngineLayout() {
   if (!enginePrefsReady) return;
   engineLayout.version = 1;
@@ -5776,6 +6054,12 @@ static void pollNumberTouch(const TouchPoint &point, bool touched, uint32_t now)
 
 static bool resetTripCounter(uint8_t index, uint32_t now,
                              const char *feedback = "TRIP RESET") {
+  if (tripArchiveFlow != TripArchiveFlow::Confirmed ||
+      tripArchiveIntent.version != 1 || tripArchiveIntent.tripIndex != index ||
+      tripArchiveIntent.mode != static_cast<uint8_t>(TripArchiveMode::Current)) {
+    tripArchiveMessage("SAVE TRIP TO SD BEFORE RESET");
+    return false;
+  }
   // Preserve the old totals before touching this counter. The composite NVS
   // snapshot is the rollback point if the reset snapshot cannot be written.
   if (!saveTrip()) {
@@ -5791,22 +6075,39 @@ static bool resetTripCounter(uint8_t index, uint32_t now,
   const bool priorTripDirty = tripDirty;
   const bool priorExtrasDirty = tripExtrasDirty;
   const bool priorAnchorsDirty = anchorsDirty;
+  double liveKm = 0, liveLiters = 0;
+  tripValues(index, liveKm, liveLiters);
+  const double carryKm = liveKm - tripArchiveIntent.record.distanceKm;
+  const double carryLiters = liveLiters - tripArchiveIntent.record.fuelLiters;
+  if (carryKm < -0.02 || carryLiters < -0.02) {
+    tripArchiveMessage("TRIP COUNTER CHANGED - RESET HELD");
+    return false;
+  }
   if (index == 0) {
-    trip.km = 0;
-    trip.liters = 0;
+    trip.km = max(0.0, carryKm);
+    trip.liters = max(0.0, carryLiters);
     tripDirty = true;
   } else {
-    tripExtras.pointToPoint[index - 1] = {0, 0};
+    tripExtras.pointToPoint[index - 1] =
+        {max(0.0, carryKm), max(0.0, carryLiters)};
+    tripExtras.from[index - 1][0] = '\0';
+    tripExtras.to[index - 1][0] = '\0';
     tripExtrasDirty = true;
   }
-  // The next ECM delta may include usage before this touch. Skip it only for
-  // this counter; the other trip counters continue accumulating normally.
-  cumulativeAnchors.skipDistanceMask |= 1 << index;
-  cumulativeAnchors.skipFuelMask |= 1 << index;
-  // This flag and the zeroed counter commit together in cumtrip. The old
-  // separate start value stays hidden until a fresh accepted distance sample
-  // gives this reset an exact ECM odometer reference.
+  // Accepted CAN increments received during the SD write belong to the new
+  // trip. A known ECM anchor lets subsequent deltas continue without a skip.
+  if (tripArchiveIntent.reserved & 1)
+    cumulativeAnchors.skipDistanceMask &= ~(1 << index);
+  else cumulativeAnchors.skipDistanceMask |= 1 << index;
+  if (tripArchiveIntent.reserved & 2)
+    cumulativeAnchors.skipFuelMask &= ~(1 << index);
+  else cumulativeAnchors.skipFuelMask |= 1 << index;
+  // The pending bit hides the separate start reading until it is saved.
+  // Both the new counter and the archive epoch commit in the same snapshot.
   cumulativeAnchors.reserved |= 1 << index;
+  cumulativeAnchors.reserved =
+      (cumulativeAnchors.reserved & TRIP_START_MASK) |
+      (tripArchiveIntent.epoch << TRIP_ARCHIVE_EPOCH_SHIFT);
   anchorsDirty = true;
   if (!saveTrip()) {
     trip = priorTrip;
@@ -5823,7 +6124,11 @@ static bool resetTripCounter(uint8_t index, uint32_t now,
   }
   resetLatched = true;
   resetFeedbackMs = now;
-  snprintf(refuelFeedback, sizeof(refuelFeedback), "%s", feedback);
+  if (completeCommittedTripReset())
+    snprintf(refuelFeedback, sizeof(refuelFeedback), "%s", feedback);
+  else
+    snprintf(refuelFeedback, sizeof(refuelFeedback),
+             "TRIP RESET / FINISH SAVE RETRY");
   pageNeedsRedraw = true;
   Serial.printf("Trip counter %u reset by touch\n", index);
   return true;
@@ -5840,7 +6145,9 @@ static bool finishRefuellingReset(uint32_t now, const char *feedback) {
   openPage(Page::TripDetail);
   resetLatched = true;
   resetFeedbackMs = now;
-  snprintf(refuelFeedback, sizeof(refuelFeedback), "%s", feedback);
+  snprintf(refuelFeedback, sizeof(refuelFeedback), "%s",
+           tripArchiveIntent.version ? "TRIP RESET / FINISH SAVE RETRY" :
+           feedback);
   ignoreTouchUntilRelease = true;
   return true;
 }
@@ -5864,6 +6171,16 @@ static void refuelError(fuel_calibration::Result result) {
   ignoreTouchUntilRelease = true;
 }
 
+static bool requireRefuelTripArchive(const TouchPoint &point) {
+  tripArchiveResume = TripArchiveResume::RefuelTouch;
+  tripArchiveTouchX = point.x;
+  tripArchiveTouchY = point.y;
+  const double pumpLiters = fuelProposalReady &&
+      inside(point, 42, 264, 340, 55) ?
+      fuelProposal.actualMl / 1000.0 : -1.0;
+  return ensureTripArchived(0, TripArchiveMode::Current, 0, 0, pumpLiters);
+}
+
 static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
                                   uint32_t now) {
   if (!touched) return;
@@ -5882,6 +6199,7 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
   if (!refuelRawReady) {
     if (upperRight) openPage(Page::TripDetail);
     else if (upperLeft) {
+      if (!requireRefuelTripArchive(point)) return;
       const fuel_calibration::Result result = fuel_calibration::invalidateInterval();
       if (result == fuel_calibration::Result::Ok) {
         refuelProgress = RefuelProgress::ResetSave;
@@ -5907,6 +6225,7 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
         refuelRawReady = true;
         const fuel_calibration::Snapshot record = fuel_calibration::snapshot();
         if (!record.intervalActive) {
+          if (!requireRefuelTripArchive(point)) return;
           const fuel_calibration::Result result = fuel_calibration::startAt(refuelEndRaw);
           if (result == fuel_calibration::Result::Ok) {
             refuelProgress = RefuelProgress::ResetSave;
@@ -5928,6 +6247,7 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
     return;
   }
   if ((fuelProposalReady && lowerLeft) || (!fuelProposalReady && upperRight)) {
+    if (!requireRefuelTripArchive(point)) return;
     fuel_calibration::Result result = fuel_calibration::skipAt(refuelEndRaw);
     if (result == fuel_calibration::Result::CounterRolledBack) {
       result = fuel_calibration::invalidateInterval();
@@ -5946,6 +6266,7 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
   if (fuelProposalReady) {
     if (upperRight) openNumberEntry(NumberTarget::PumpLitres);
     else if (upperLeft) {
+      if (!requireRefuelTripArchive(point)) return;
       const fuel_calibration::Result result = fuel_calibration::commit(fuelProposal);
       if (result != fuel_calibration::Result::Ok) {
         refuelError(result);
@@ -5964,6 +6285,8 @@ static void startCurrentTripReset(uint32_t now) {
     return;
   }
   if (selectedTrip == 0 && fuelAutoRecoveryPending) {
+    tripArchiveResume = TripArchiveResume::Current;
+    if (!ensureTripArchived(0, TripArchiveMode::Current)) return;
     refuelProgress = RefuelProgress::FactorSave;
     fuelProposal.suggestedPpm = fuel_calibration::snapshot().suggestedPpm;
     openPage(Page::RefuelPrompt);
@@ -5993,6 +6316,8 @@ static void startCurrentTripReset(uint32_t now) {
     }
     const fuel_calibration::Snapshot calibration = fuel_calibration::snapshot();
     if (!calibration.intervalActive) {
+      tripArchiveResume = TripArchiveResume::Current;
+      if (!ensureTripArchived(0, TripArchiveMode::Current)) return;
       const fuel_calibration::Result result =
           fuel_calibration::startAt(refuelEndRaw);
       if (result == fuel_calibration::Result::Ok) {
@@ -6013,6 +6338,8 @@ static void startCurrentTripReset(uint32_t now) {
     }
     return;
   }
+  tripArchiveResume = TripArchiveResume::Current;
+  if (!ensureTripArchived(selectedTrip, TripArchiveMode::Current)) return;
   openPage(Page::TripDetail);
   resetTripCounter(selectedTrip, now);
 }
@@ -6036,6 +6363,7 @@ static void pollTripResetLookup(uint32_t now) {
         tripResetStartRaw = result.odometerRaw;
         tripResetFuelRaw = result.fuelRaw;
         tripResetStage = TripResetStage::Ready;
+        tripResetNotice[0] = '\0';
       }
       break;
     case storage_log::LookupStatus::MissingFuel:
@@ -6077,7 +6405,16 @@ static void applyHistoricalTripReset(uint32_t now) {
   const double liters = double(cumulativeAnchors.fuelRaw - tripResetFuelRaw) *
                         0.001 * (double(tripFuelFactorPpm) / 1000000.0);
   if (!isfinite(km) || !isfinite(liters) || km >= 10000000.0 ||
-      liters >= 10000000.0 || !saveTrip()) {
+      liters >= 10000000.0) {
+    tripResetStage = TripResetStage::Error;
+    snprintf(tripResetNotice, sizeof(tripResetNotice), "TRIP SAVE FAILED / NO CHANGE");
+    pageNeedsRedraw = true;
+    return;
+  }
+  tripArchiveResume = TripArchiveResume::Historical;
+  if (!ensureTripArchived(selectedTrip, TripArchiveMode::Historical,
+                          tripResetStartRaw, tripResetFuelRaw)) return;
+  if (!saveTrip()) {
     tripResetStage = TripResetStage::Error;
     snprintf(tripResetNotice, sizeof(tripResetNotice), "TRIP SAVE FAILED / NO CHANGE");
     pageNeedsRedraw = true;
@@ -6096,6 +6433,8 @@ static void applyHistoricalTripReset(uint32_t now) {
     tripDirty = true;
   } else {
     tripExtras.pointToPoint[selectedTrip - 1] = {km, liters};
+    tripExtras.from[selectedTrip - 1][0] = '\0';
+    tripExtras.to[selectedTrip - 1][0] = '\0';
     tripExtrasDirty = true;
   }
   cumulativeAnchors.skipDistanceMask &= ~bit;
@@ -6103,6 +6442,9 @@ static void applyHistoricalTripReset(uint32_t now) {
   // Commit the new trip with START ODO hidden. A power cut before both NVS
   // records are saved cannot display a new start with old trip totals.
   cumulativeAnchors.reserved |= bit;
+  cumulativeAnchors.reserved =
+      (cumulativeAnchors.reserved & TRIP_START_MASK) |
+      (tripArchiveIntent.epoch << TRIP_ARCHIVE_EPOCH_SHIFT);
   anchorsDirty = true;
   if (!saveTrip()) {
     trip = oldTrip;
@@ -6153,10 +6495,15 @@ static void applyHistoricalTripReset(uint32_t now) {
     pageNeedsRedraw = true;
     return;
   }
+  if (!completeCommittedTripReset())
+    snprintf(tripResetNotice, sizeof(tripResetNotice),
+             "START SET / ROUTE CLEANUP RETRY");
   openPage(Page::TripDetail);
   resetLatched = true;
   resetFeedbackMs = now;
-  snprintf(refuelFeedback, sizeof(refuelFeedback), "START ODO SET FROM LOG");
+  snprintf(refuelFeedback, sizeof(refuelFeedback), "%s",
+           tripArchiveIntent.version ? "START SET / ROUTE CLEANUP RETRY" :
+           "START ODO SET FROM LOG");
   Serial.printf("Trip counter %u backdated to %.3f km using logged fuel %.3f L\n",
                 selectedTrip, tripResetStartRaw * 0.005, tripResetFuelRaw * 0.001);
 }
@@ -6190,6 +6537,9 @@ static void pollTripResetChoiceTouch(const TouchPoint &point, bool touched,
       ignoreTouchUntilRelease = true;
       if (saveTrip()) {
         tripResetNeedsFinalSave = false;
+        if (!completeCommittedTripReset())
+          snprintf(tripResetNotice, sizeof(tripResetNotice),
+                   "ROUTE CLEANUP WILL RETRY");
         openPage(Page::TripDetail);
         resetLatched = true;
         resetFeedbackMs = now;
@@ -6198,9 +6548,55 @@ static void pollTripResetChoiceTouch(const TouchPoint &point, bool touched,
         snprintf(tripResetNotice, sizeof(tripResetNotice), "FINAL SAVE STILL FAILED");
         pageNeedsRedraw = true;
       }
+    } else if (tripArchiveIntent.version &&
+               tripArchiveFlow == TripArchiveFlow::Confirmed &&
+               tripArchiveIntent.mode ==
+                   static_cast<uint8_t>(TripArchiveMode::Historical)) {
+      tripResetStage = TripResetStage::Ready;
+      applyHistoricalTripReset(now);
     } else openNumberEntry(NumberTarget::StartOdometer);
   } else if (!tripResetNeedsFinalSave && inside(point, 410, 262, 348, 58))
     startCurrentTripReset(now);
+}
+
+static void pollTripArchive(uint32_t now) {
+  if (tripArchiveFlow != TripArchiveFlow::Pending) return;
+  const storage_log::TripAppendResult result = storage_log::tripResult();
+  if (result.id != tripArchiveIntent.record.id) {
+    if (!storage_log::stats().running ||
+        result.status == storage_log::TripAppendStatus::Idle) {
+      tripArchiveFlow = TripArchiveFlow::Error;
+      tripArchiveMessage("SD LOG RESTARTED - RETRY RESET");
+    }
+    return;
+  }
+  if (result.status == storage_log::TripAppendStatus::Pending ||
+      result.status == storage_log::TripAppendStatus::Writing) {
+    if (now - tripArchiveRequestedMs > 10000) {
+      tripArchiveFlow = TripArchiveFlow::Error;
+      tripArchiveMessage("SD LOG SLOW - RETRY RESET");
+    }
+    return;
+  }
+  if (result.status != storage_log::TripAppendStatus::Written &&
+      result.status != storage_log::TripAppendStatus::AlreadyPresent) {
+    tripArchiveFlow = TripArchiveFlow::Error;
+    tripArchiveMessage("TRIP LOG WRITE FAILED - RETRY RESET");
+    return;
+  }
+  tripArchiveFlow = TripArchiveFlow::Confirmed;
+  const TripArchiveResume resume = tripArchiveResume;
+  if (resume == TripArchiveResume::Historical) {
+    applyHistoricalTripReset(now);
+  } else if (resume == TripArchiveResume::RefuelTouch) {
+    TouchPoint point = {};
+    point.x = tripArchiveTouchX;
+    point.y = tripArchiveTouchY;
+    pollRefuelPromptTouch(point, true, now);
+  } else if (resume == TripArchiveResume::Current) {
+    selectedTrip = tripArchiveIntent.tripIndex;
+    startCurrentTripReset(now);
+  }
 }
 
 static void toggleAutoFuelCorrection() {
@@ -6496,6 +6892,9 @@ static void pollTouch(uint32_t now) {
     pollPinTouch(point, touched, now);
     return;
   }
+  // Keep the reset context stable until the SD worker confirms its write.
+  // The global DIM action above remains available.
+  if (tripArchiveFlow == TripArchiveFlow::Pending) return;
   if (touched && currentPage != Page::Home &&
       !(tyreToolbarPage() && tyrePickMode != TyrePickMode::None) &&
       inside(point, 490, 15, 118, 70)) {
@@ -6793,7 +7192,22 @@ static void pollTouch(uint32_t now) {
       resetLatched = false;
       return;
     }
-    if (touched && inside(point, 20, 222, 760, 42)) {
+    const int routeY = selectedTrip == 0 ? 222 : 270;
+    const int routeH = selectedTrip == 0 ? 95 : 47;
+    const bool nameHit = touched && selectedTrip != 0 &&
+        inside(point, 20, 222, 760, 42);
+    const bool routeHit = touched && selectedTrip < 3 &&
+        (inside(point, 20, routeY, 370, routeH) ||
+         inside(point, 410, routeY, 370, routeH));
+    if ((nameHit || routeHit) && tripArchiveIntent.version &&
+        tripArchiveIntent.tripIndex == selectedTrip) {
+      if (!tripArchiveResetApplied(tripArchiveIntent) ||
+          !completeCommittedTripReset()) {
+        tripArchiveMessage("FINISH PENDING TRIP RESET FIRST");
+        return;
+      }
+    }
+    if (nameHit) {
       tripNameEditing = true;
       snprintf(tripLocationDraft, sizeof(tripLocationDraft), "%s",
                tripDisplayName(selectedTrip));
@@ -6803,12 +7217,10 @@ static void pollTouch(uint32_t now) {
       openPage(Page::TripLocationKeyboard);
       return;
     }
-    if (touched && (selectedTrip == 1 || selectedTrip == 2) &&
-        (inside(point, 20, 270, 370, 47) || inside(point, 410, 270, 370, 47))) {
+    if (routeHit) {
       tripNameEditing = false;
-      tripLocationFrom = inside(point, 20, 270, 370, 47);
-      const char *saved = tripLocationFrom ? tripExtras.from[selectedTrip - 1] :
-                          tripExtras.to[selectedTrip - 1];
+      tripLocationFrom = inside(point, 20, routeY, 370, routeH);
+      const char *saved = tripLocation(selectedTrip, tripLocationFrom);
       snprintf(tripLocationDraft, sizeof(tripLocationDraft), "%s", saved);
       tripLocationKeyboardMode = 0;
       tripLocationCaps = false;
@@ -6827,6 +7239,16 @@ static void pollTouch(uint32_t now) {
         }
         tripResetStage = TripResetStage::Choose;
         tripResetNotice[0] = '\0';
+        if (tripArchiveIntent.version &&
+            tripArchiveIntent.tripIndex == selectedTrip &&
+            tripArchiveIntent.mode ==
+                static_cast<uint8_t>(TripArchiveMode::Historical)) {
+          tripResetStartRaw = tripArchiveIntent.cutOdometerRaw;
+          tripResetFuelRaw = tripArchiveIntent.cutFuelRaw;
+          tripResetStage = TripResetStage::Ready;
+          snprintf(tripResetNotice, sizeof(tripResetNotice),
+                   "PREVIOUS SAVE PENDING - HOLD TO RETRY");
+        }
         tripResetChanged = false;
         tripResetNeedsFinalSave = false;
         openPage(Page::TripResetChoice);
@@ -6850,16 +7272,28 @@ static void pollTouch(uint32_t now) {
     else if (inside(point, 306, 338, 125, 38)) tripLocationKeyboardMode = 2;
     else if (inside(point, 438, 338, 144, 38)) appendTripLocationCharacter(' ');
     else if (inside(point, 590, 338, 168, 38)) {
-      if (tripNameEditing && selectedTrip < 3) {
+      if (tripNameEditing && selectedTrip > 0 && selectedTrip < 3) {
         snprintf(tripNames.name[selectedTrip], sizeof(tripNames.name[0]), "%s",
                  tripLocationDraft);
         saveTripNames();
-      } else if (selectedTrip == 1 || selectedTrip == 2) {
-        char *target = tripLocationFrom ? tripExtras.from[selectedTrip - 1] :
-                       tripExtras.to[selectedTrip - 1];
-        snprintf(target, sizeof(tripExtras.from[0]), "%s", tripLocationDraft);
-        tripExtrasDirty = true;
-        saveTrip();
+      } else if (selectedTrip < 3) {
+        char *target = tripLocation(selectedTrip, tripLocationFrom);
+        char previous[25];
+        memcpy(previous, target, sizeof(previous));
+        snprintf(target, 25, "%s", tripLocationDraft);
+        if (selectedTrip == 0) {
+          if (!saveRefuelLocations()) {
+            memcpy(target, previous, sizeof(previous));
+            tripLocationTooLong = false;
+            return;
+          }
+        } else {
+          tripExtrasDirty = true;
+          if (!saveTrip()) {
+            memcpy(target, previous, sizeof(previous));
+            return;
+          }
+        }
       }
       openPage(Page::TripDetail);
       return;
@@ -7309,6 +7743,13 @@ void setup() {
   loadPinRecord();
   tripPrefsReady = prefs.begin("fueltrip", false);
   if (tripPrefsReady) {
+    if (prefs.getBytesLength("refuelRoute") == sizeof(refuelLocations)) {
+      RefuelLocations saved = {};
+      if (prefs.getBytes("refuelRoute", &saved, sizeof(saved)) == sizeof(saved) &&
+          saved.version == 1 &&
+          memchr(saved.from, '\0', sizeof(saved.from)) &&
+          memchr(saved.to, '\0', sizeof(saved.to))) refuelLocations = saved;
+    }
     autoFuelCorrectionEnabled = prefs.getBool("fuelAuto", false);
     const uint32_t storedFactor = prefs.getUInt("fuelCorr", DEFAULT_TRIP_FUEL_FACTOR_PPM);
     if (storedFactor >= MIN_TRIP_FUEL_FACTOR_PPM &&
@@ -7391,13 +7832,8 @@ void setup() {
       tripExtrasDirty = true;
       anchorsDirty = true;
     } else {
-      // The old reserved byte was unused. Preserve all trip totals even if an
-      // older image left unrelated bits there, and normalize only these flags.
-      const uint8_t pending = cumulativeAnchors.reserved & TRIP_START_MASK;
-      if (cumulativeAnchors.reserved != pending) {
-        cumulativeAnchors.reserved = pending;
-        anchorsDirty = true;
-      }
+      // Keep the archive epoch in bits 3..7; it proves a reset committed in
+      // this same composite NVS snapshot before the journal is removed.
       if (prefs.getBytesLength("tripStarts") == sizeof(tripStarts)) {
         TripStartRecord saved = {};
         if (prefs.getBytes("tripStarts", &saved, sizeof(saved)) == sizeof(saved) &&
@@ -7405,6 +7841,24 @@ void setup() {
           tripStarts = saved;
         }
       }
+    }
+    if (prefs.getBytesLength("tripArcIntent") == sizeof(tripArchiveIntent)) {
+      TripArchiveIntent saved = {};
+      if (prefs.getBytes("tripArcIntent", &saved, sizeof(saved)) == sizeof(saved) &&
+          saved.version == 1 && saved.tripIndex < 3 &&
+          saved.mode <= static_cast<uint8_t>(TripArchiveMode::Historical) &&
+          saved.record.id && saved.record.tripIndex == saved.tripIndex &&
+          isfinite(saved.record.distanceKm) &&
+          isfinite(saved.record.fuelLiters) &&
+          memchr(saved.record.name, '\0', sizeof(saved.record.name)) &&
+          memchr(saved.record.from, '\0', sizeof(saved.record.from)) &&
+          memchr(saved.record.to, '\0', sizeof(saved.record.to))) {
+        tripArchiveIntent = saved;
+        if (tripArchiveResetApplied(saved)) {
+          if (!completeCommittedTripReset())
+            Serial.println("Trip archive cleanup will retry after reboot");
+        }
+      } else Serial.println("Invalid saved trip archive intent");
     }
   }
   if (!tyre_state::begin())
@@ -7579,6 +8033,7 @@ void loop() {
   }
   now = millis();
   pollTouch(now);
+  pollTripArchive(now);
   if (currentPage == Page::TripResetChoice) pollTripResetLookup(now);
   advanceKeyFlash(now);
   serviceStorageClock(now);
