@@ -2,6 +2,14 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.50.0 — 2026-12-03
+
+- Fix a same-loop unsigned timestamp underflow that falsely reported `SD LOG SLOW - RETRY RESET` immediately after a historical trip archive was queued. Refresh the clock after handling touch, then check archive progress.
+- Keep polling the SD worker while a genuinely slow trip append is in progress so a later verified write can finish the reset instead of stranding the trip archive intent.
+- Route a backdated Refuel Trip reset through the pumped-fuel prompt. The entered odometer is both the saved trip's end and the new trip's start, using the logged ECM fuel at that boundary.
+- Allow a pump amount to be added to an already queued backdated trip that was archived without it. Persist the amended intent and append a checked revision with the same trip ID; the latest record for that ID is authoritative.
+- For newly backdated archives, take the trip end time from the matched odometer-log row when its UTC time is valid; do not label the later reset time as the refill time.
+
 ## 0.49.1 — 2026-12-03
 
 - Fix Refuel Trip's CURRENT ODO reset so it always offers ENTER PUMP LITRES or SKIP, regardless of the Auto Fuel Correction setting. The first refill after enabling auto correction also offers pump entry.

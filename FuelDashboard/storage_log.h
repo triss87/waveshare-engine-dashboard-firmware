@@ -37,6 +37,7 @@ enum TripRecordFlags : uint16_t {
   TripEndTimeValid = 1U << 5,
   TripPumpLitersValid = 1U << 6,
   TripFuelSplitEstimated = 1U << 7, // Earlier cut uses the current factor.
+  TripPumpRevision = 1U << 8, // Same ID supersedes a pending no-pump record.
 };
 
 struct TripRecord {
@@ -83,6 +84,7 @@ struct LookupResult {
   LookupStatus status;
   uint32_t odometerRaw;
   uint32_t fuelRaw;
+  uint32_t utcSeconds; // Time stored with the matched kilometre, or zero.
 };
 
 // One record for each observed integer-kilometre advance. Values are a snapshot

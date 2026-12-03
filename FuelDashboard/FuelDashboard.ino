@@ -48,7 +48,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.49.1";
+static constexpr char APP_VERSION[] = "0.50.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -332,6 +332,7 @@ static fuel_calibration::Proposal fuelProposal = {};
 static bool fuelProposalReady = false;
 static double refuelPumpLitres = 0;
 static bool refuelPumpReady = false;
+static bool refuelHistorical = false;
 enum class RefuelProgress : uint8_t { None, FactorSave, ResetSave };
 static RefuelProgress refuelProgress = RefuelProgress::None;
 static const char *refuelResetSuccess = "TRIP RESET";
@@ -346,6 +347,7 @@ static double tripResetEnteredKm = 0;
 static bool tripResetEnteredDecimal = false;
 static uint32_t tripResetStartRaw = 0;
 static uint32_t tripResetFuelRaw = 0;
+static uint32_t tripResetCutUtcSeconds = 0;
 static char tripResetNotice[64] = {};
 static bool tripResetChanged = false;
 static bool tripResetNeedsFinalSave = false;
@@ -580,7 +582,22 @@ static bool keyFlashMatches(KeyFlashKind kind, int x, int y, int w, int h) {
 }
 static bool refuelArchiveIntentActive() {
   return tripArchiveIntent.version == 1 && tripArchiveIntent.tripIndex == 0 &&
-         tripArchiveIntent.mode == static_cast<uint8_t>(TripArchiveMode::Current);
+         tripArchiveIntent.mode == static_cast<uint8_t>(
+             refuelHistorical ? TripArchiveMode::Historical : TripArchiveMode::Current) &&
+         (!refuelHistorical ||
+          (tripArchiveIntent.cutOdometerRaw == tripResetStartRaw &&
+           tripArchiveIntent.cutFuelRaw == tripResetFuelRaw));
+}
+static bool refuelPumpPersisted() {
+  return refuelArchiveIntentActive() &&
+         (tripArchiveIntent.record.flags & storage_log::TripPumpLitersValid);
+}
+static bool canAddPumpToPendingHistorical() {
+  return refuelHistorical && refuelArchiveIntentActive() &&
+         !refuelPumpPersisted();
+}
+static bool refuelPumpChoiceUnlocked() {
+  return !refuelArchiveIntentActive() || canAddPumpToPendingHistorical();
 }
 static char wifiSelectedSsid[33] = {};
 static char wifiPassword[64] = {};
@@ -1335,13 +1352,15 @@ static void drawRefuelPromptStatic() {
                        refuelProgress == RefuelProgress::FactorSave ?
                        "RETRY FACTOR" : "RETRY RESET", CYAN);
   } else if (refuelArchiveIntentActive() &&
-             tripArchiveFlow == TripArchiveFlow::Error) {
+             tripArchiveFlow == TripArchiveFlow::Error &&
+             !canAddPumpToPendingHistorical()) {
     drawText(42, 159, "TRIP ARCHIVE NEEDS RETRY", 2, AMBER);
     drawText(42, 190,
              refuelPumpReady ? "PUMP FUEL KEPT IN PENDING RECORD" :
                                "PUMP FUEL WAS SKIPPED", 1, MUTED);
     drawSettingsButton(42, 264, 340, 55, "RETRY SAVE", CYAN);
-  } else if (refuelArchiveIntentActive() && !refuelPumpReady) {
+  } else if (refuelArchiveIntentActive() && !refuelPumpReady &&
+             !canAddPumpToPendingHistorical()) {
     drawText(42, 159, "PUMP FUEL WAS SKIPPED", 2, AMBER);
     drawText(42, 190, "TRIP RECORD ALREADY QUEUED", 1, MUTED);
     drawSettingsButton(42, 264, 340, 55, "FINISH RESET", CYAN);
@@ -1353,28 +1372,30 @@ static void drawRefuelPromptStatic() {
     snprintf(line, sizeof(line), "PROPOSED FACTOR %s", factor);
     drawText(42, 189, line, 2, GREEN);
     drawSettingsButton(42, 264, 340, 55, "APPLY & RESET", GREEN);
-    if (!refuelArchiveIntentActive())
+    if (refuelPumpChoiceUnlocked())
       drawSettingsButton(410, 264, 348, 55, "EDIT LITRES", CYAN);
-    if (!refuelArchiveIntentActive())
+    if (refuelPumpChoiceUnlocked())
       drawSettingsButton(42, 327, 340, 43, "SKIP & RESET", AMBER);
     if (!refuelArchiveIntentActive())
       drawSettingsButton(410, 327, 348, 43, "CANCEL RESET", MUTED);
   } else if (refuelPumpReady) {
     snprintf(line, sizeof(line), "ACTUAL PUMP FUEL %.3f L", refuelPumpLitres);
     drawText(42, 157, line, 2, CYAN);
-    drawText(42, 189, refuelArchiveIntentActive() ?
+    drawText(42, 189, refuelPumpPersisted() ?
              "PUMP FUEL HELD IN TRIP RECORD / FACTOR UNCHANGED" :
              "PUMP FUEL WILL BE SAVED / FACTOR UNCHANGED", 1, MUTED);
     drawSettingsButton(42, 264, 340, 55, "SAVE & RESET", GREEN);
-    if (!refuelArchiveIntentActive())
+    if (refuelPumpChoiceUnlocked())
       drawSettingsButton(410, 264, 348, 55, "EDIT LITRES", CYAN);
-    if (!refuelArchiveIntentActive())
+    if (refuelPumpChoiceUnlocked())
       drawSettingsButton(42, 327, 340, 43, "SKIP & RESET", AMBER);
     if (!refuelArchiveIntentActive())
       drawSettingsButton(410, 327, 348, 43, "CANCEL RESET", MUTED);
   } else {
     drawText(42, 157, "ENTER ACTUAL PUMP FUEL OR SKIP", 2, CYAN);
-    drawText(42, 189, autoFuelCorrectionEnabled ?
+    drawText(42, 189, refuelHistorical ?
+             "OLD TRIP ENDS / NEW TRIP STARTS AT ENTERED ODO" :
+             autoFuelCorrectionEnabled ?
              "AUTO CORRECTION ON / ONLY VALID FILLS CHANGE FACTOR" :
              "AUTO CORRECTION OFF / FACTOR UNCHANGED", 1, MUTED);
     drawSettingsButton(42, 264, 340, 55, "ENTER PUMP LITRES", CYAN);
@@ -1391,7 +1412,9 @@ static void drawTripResetChoiceStatic() {
   drawCard3D(20, 108, 760, 270);
   char line[72];
   if (tripResetStage == TripResetStage::Choose) {
-    drawText(42, 135, "WHERE SHOULD THIS TRIP START?", 2, WHITE);
+    drawText(42, 135, selectedTrip == 0 ?
+             "WHERE DID YOU REFUEL?" : "WHERE SHOULD THIS TRIP START?",
+             2, WHITE);
     drawText(42, 182, "ENTER ODO USES THE MATCHING LOGGED FUEL TOTAL", 1, MUTED);
     drawText(42, 214, "BOTH CHOICES SAVE THIS TRIP TO TRIPDATA.BIN", 1, MUTED);
     drawSettingsButton(42, 262, 340, 58, "CURRENT ODO", CYAN);
@@ -1403,7 +1426,9 @@ static void drawTripResetChoiceStatic() {
     drawText(42, 140, line, 2, WHITE);
     drawText(42, 188, "READING RECENT RECORDS / TRIP UNCHANGED", 1, MUTED);
   } else if (tripResetStage == TripResetStage::Ready) {
-    snprintf(line, sizeof(line), "LOG START %.3f KM / %.3f L",
+    snprintf(line, sizeof(line), selectedTrip == 0 ?
+             "REFUEL ODO %.3f KM / %.3f L" :
+             "LOG START %.3f KM / %.3f L",
              tripResetStartRaw * 0.005, tripResetFuelRaw * 0.001);
     drawText(42, 128, line, 2, CYAN);
     snprintf(line, sizeof(line), "ECM NOW %.3f KM / %.3f L",
@@ -1415,13 +1440,17 @@ static void drawTripResetChoiceStatic() {
       const double km = double(cumulativeAnchors.distanceRaw - tripResetStartRaw) * 0.005;
       const double liters = double(cumulativeAnchors.fuelRaw - tripResetFuelRaw) *
                             0.001 * (double(tripFuelFactorPpm) / 1000000.0);
-      snprintf(line, sizeof(line), "TRIP %.3f KM / %.3f L", km, liters);
+      snprintf(line, sizeof(line), selectedTrip == 0 ?
+               "NEW TRIP %.3f KM / %.3f L" :
+               "TRIP %.3f KM / %.3f L", km, liters);
       drawText(42, 198, line, 2, GREEN);
     } else drawText(42, 198, "ECM TOTALS MOVED BACK / DO NOT APPLY", 2, AMBER);
     drawText(42, 233, tripResetNotice[0] ? tripResetNotice :
              "FUEL USES THE CURRENT CORRECTION FACTOR", 1,
              tripResetNotice[0] ? AMBER : MUTED);
-    drawSettingsButton(42, 275, 340, 56, "HOLD SAVE + APPLY",
+    drawSettingsButton(42, 275, 340, 56,
+                       selectedTrip == 0 ? "HOLD NEXT: PUMP FUEL" :
+                                           "HOLD SAVE + APPLY",
                        resetHoldMs ? AMBER : GREEN);
     drawSettingsButton(410, 275, 348, 56, "CHANGE ODO", CYAN);
   } else {
@@ -1554,12 +1583,12 @@ static void drawLogFilesStatic() {
   drawText(50, 270, "tripdata.bin", 2, WHITE);
   drawText(50, 304, stats.tripFileReady ? "READY" : "PREPARING LOG", 1,
            stats.tripFileReady ? GREEN : AMBER);
-  const uint32_t savedTrips = stats.tripFileBytes >= storage_log::kTripHeaderBytes ?
+  const uint32_t recordEntries = stats.tripFileBytes >= storage_log::kTripHeaderBytes ?
       (stats.tripFileBytes - storage_log::kTripHeaderBytes) /
           storage_log::kTripRecordBytes : 0;
-  snprintf(details, sizeof(details), "%lu BYTES / %lu SAVED TRIPS",
+  snprintf(details, sizeof(details), "%lu BYTES / %lu RECORD ENTRIES",
            static_cast<unsigned long>(stats.tripFileBytes),
-           static_cast<unsigned long>(savedTrips));
+           static_cast<unsigned long>(recordEntries));
   drawText(50, 329, details, 1, MUTED);
 }
 
@@ -5424,8 +5453,12 @@ static bool buildTripArchive(storage_log::TripRecord &record,
     }
   }
   const time_t wallTime = time(nullptr);
-  if (wallTime >= 1700000000LL && wallTime <= UINT32_MAX) {
-    record.endUtcSeconds = static_cast<uint32_t>(wallTime);
+  const uint32_t endUtc = mode == TripArchiveMode::Historical ?
+      tripResetCutUtcSeconds :
+      wallTime >= 1700000000LL && wallTime <= UINT32_MAX ?
+          static_cast<uint32_t>(wallTime) : 0;
+  if (endUtc >= 1700000000UL) {
+    record.endUtcSeconds = endUtc;
     record.flags |= storage_log::TripEndTimeValid;
   }
   return isfinite(record.distanceKm) && isfinite(record.fuelLiters) &&
@@ -5451,6 +5484,29 @@ static bool ensureTripArchived(uint8_t index, TripArchiveMode mode,
                  tripArchiveIntent.cutFuelRaw != cutFuel))) {
       tripArchiveMessage("FINISH PREVIOUS TRIP RESET FIRST");
       return false;
+    }
+    if (index == 0 && mode == TripArchiveMode::Historical &&
+        isfinite(pumpLiters) && pumpLiters >= 0 &&
+        !(tripArchiveIntent.record.flags & storage_log::TripPumpLitersValid)) {
+      const storage_log::TripAppendResult worker = storage_log::tripResult();
+      if (worker.id == tripArchiveIntent.record.id &&
+          (worker.status == storage_log::TripAppendStatus::Pending ||
+           worker.status == storage_log::TripAppendStatus::Writing)) {
+        tripArchiveMessage("SD STILL WRITING - WAIT");
+        return false;
+      }
+      TripArchiveIntent amended = tripArchiveIntent;
+      amended.record.pumpLiters = pumpLiters;
+      amended.record.flags |= storage_log::TripPumpLitersValid |
+                              storage_log::TripPumpRevision;
+      if (!tripPrefsReady ||
+          prefs.putBytes("tripArcIntent", &amended, sizeof(amended)) !=
+              sizeof(amended)) {
+        tripArchiveMessage("PUMP RECORD SAVE FAILED - RETRY");
+        return false;
+      }
+      tripArchiveIntent = amended;
+      tripArchiveFlow = TripArchiveFlow::Idle;
     }
   }
   if (!tripArchiveIntent.version) {
@@ -5994,6 +6050,7 @@ static void saveNumberEntry() {
     tripResetRequestedKm = static_cast<uint32_t>(floor(value));
     tripResetEnteredKm = value;
     tripResetEnteredDecimal = strchr(numberInput, '.') != nullptr;
+    tripResetCutUtcSeconds = 0;
     if (!storage_log::requestLookup(tripResetRequestedKm)) {
       snprintf(numberNotice, sizeof(numberNotice), "SD LOG BUSY OR NOT READY");
       pageNeedsRedraw = true;
@@ -6009,7 +6066,8 @@ static void saveNumberEntry() {
       pageNeedsRedraw = true;
       return;
     }
-    if (refuelArchiveIntentActive()) {
+    if (refuelArchiveIntentActive() &&
+        !canAddPumpToPendingHistorical()) {
       snprintf(numberNotice, sizeof(numberNotice), "PUMP FUEL ALREADY SAVED IN TRIP LOG");
       pageNeedsRedraw = true;
       return;
@@ -6180,7 +6238,27 @@ static bool resetTripCounter(uint8_t index, uint32_t now,
   return true;
 }
 
+static void applyHistoricalTripReset(uint32_t now);
+
 static bool finishRefuellingReset(uint32_t now, const char *feedback) {
+  if (refuelHistorical) {
+    applyHistoricalTripReset(now);
+    if (currentPage != Page::TripDetail) {
+      if (tripResetStage == TripResetStage::Error) {
+        refuelProgress = RefuelProgress::None;
+        openPage(Page::TripResetChoice);
+      }
+      return false;
+    }
+    refuelHistorical = false;
+    refuelProgress = RefuelProgress::None;
+    resetLatched = true;
+    resetFeedbackMs = now;
+    snprintf(refuelFeedback, sizeof(refuelFeedback), "%s",
+             tripArchiveIntent.version ? "START SET / ROUTE CLEANUP RETRY" :
+             feedback);
+    return true;
+  }
   if (!resetTripCounter(0, now, feedback)) {
     snprintf(refuelNotice, sizeof(refuelNotice), "TRIP SAVE FAILED - RETRY RESET");
     ignoreTouchUntilRelease = true;
@@ -6219,18 +6297,25 @@ static void refuelError(fuel_calibration::Result result) {
 
 static bool requireRefuelTripArchive(const TouchPoint &point) {
   tripArchiveResume = TripArchiveResume::RefuelTouch;
-  tripArchiveTouchX = point.x;
-  tripArchiveTouchY = point.y;
   const double pumpLiters = refuelPumpReady &&
       inside(point, 42, 264, 340, 55) ? refuelPumpLitres : -1.0;
-  const bool archived = ensureTripArchived(0, TripArchiveMode::Current,
-                                           0, 0, pumpLiters);
+  // A review-screen SKIP is lower-left; after storing a no-pump intent the
+  // callback must replay the no-pump upper-right action, not the old button.
+  const bool reviewSkip = pumpLiters < 0 &&
+      inside(point, 42, 327, 340, 43);
+  tripArchiveTouchX = reviewSkip ? 500 : point.x;
+  tripArchiveTouchY = reviewSkip ? 280 : point.y;
+  const bool archived = ensureTripArchived(
+      0, refuelHistorical ? TripArchiveMode::Historical : TripArchiveMode::Current,
+      refuelHistorical ? tripResetStartRaw : 0,
+      refuelHistorical ? tripResetFuelRaw : 0, pumpLiters);
   if (refuelArchiveIntentActive()) {
-    refuelPumpReady =
-        tripArchiveIntent.record.flags & storage_log::TripPumpLitersValid;
-    refuelPumpLitres = refuelPumpReady ?
-        tripArchiveIntent.record.pumpLiters : 0;
-    if (!refuelPumpReady) fuelProposalReady = false;
+    if (refuelPumpPersisted() || pumpLiters < 0) {
+      refuelPumpReady = refuelPumpPersisted();
+      refuelPumpLitres = refuelPumpReady ?
+          tripArchiveIntent.record.pumpLiters : 0;
+      if (!refuelPumpReady) fuelProposalReady = false;
+    }
   }
   return archived;
 }
@@ -6268,7 +6353,8 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
     if (upperLeft) finishRefuellingReset(now, refuelResetSuccess);
     return;
   }
-  if (refuelArchiveIntentActive() && tripArchiveFlow == TripArchiveFlow::Error) {
+  if (refuelArchiveIntentActive() && tripArchiveFlow == TripArchiveFlow::Error &&
+      !canAddPumpToPendingHistorical()) {
     if (upperLeft) {
       TouchPoint retry = point;
       if (!refuelPumpReady) retry.x = 500;
@@ -6276,7 +6362,8 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
     }
     return;
   }
-  if (refuelArchiveIntentActive() && !refuelPumpReady && upperLeft) {
+  if (refuelArchiveIntentActive() && !refuelPumpReady && upperLeft &&
+      !canAddPumpToPendingHistorical()) {
     TouchPoint retry = point;
     retry.x = 500;
     if (requireRefuelTripArchive(retry))
@@ -6288,7 +6375,7 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
     return;
   }
   if (((fuelProposalReady || refuelPumpReady) && lowerLeft &&
-       !refuelArchiveIntentActive()) || (!refuelPumpReady && upperRight)) {
+       refuelPumpChoiceUnlocked()) || (!refuelPumpReady && upperRight)) {
     if (!requireRefuelTripArchive(point)) return;
     const bool autoReady = advanceRefuelAutoInterval();
     refuelProgress = RefuelProgress::ResetSave;
@@ -6298,7 +6385,7 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
     return;
   }
   if (refuelPumpReady) {
-    if (upperRight && !refuelArchiveIntentActive())
+    if (upperRight && refuelPumpChoiceUnlocked())
       openNumberEntry(NumberTarget::PumpLitres);
     else if (upperLeft) {
       if (!requireRefuelTripArchive(point)) return;
@@ -6322,7 +6409,45 @@ static void pollRefuelPromptTouch(const TouchPoint &point, bool touched,
   } else if (upperLeft) openNumberEntry(NumberTarget::PumpLitres);
 }
 
+static void restoreRefuelArchiveChoice() {
+  refuelPumpReady = refuelArchiveIntentActive() &&
+      (tripArchiveIntent.record.flags & storage_log::TripPumpLitersValid);
+  refuelPumpLitres = refuelPumpReady ? tripArchiveIntent.record.pumpLiters : 0;
+  if (refuelArchiveIntentActive()) {
+    // The saved boundary is the accepted ECM reading at this refill, even if
+    // a restart makes the current live reading newer than the archive.
+    refuelRawReady = tripArchiveIntent.record.flags &
+        storage_log::TripEndFuelValid;
+    refuelEndRaw = refuelRawReady ? tripArchiveIntent.cutFuelRaw : 0;
+  }
+  if (!refuelPumpReady) return;
+  snprintf(refuelNotice, sizeof(refuelNotice),
+           "PUMP FUEL ALREADY SAVED / FINISH RESET");
+  if (autoFuelCorrectionEnabled && fuelAutoMarkerReady &&
+      fuel_calibration::ready() && refuelRawReady &&
+      fuel_calibration::snapshot().intervalActive) {
+    fuel_calibration::Proposal proposed = {};
+    if (fuel_calibration::preview(refuelEndRaw, refuelPumpLitres,
+                                  proposed) == fuel_calibration::Result::Ok) {
+      fuelProposal = proposed;
+      fuelProposalReady = true;
+    }
+  }
+}
+
 static void startCurrentTripReset(uint32_t now) {
+  refuelHistorical = false;
+  if (selectedTrip == 0 && tripArchiveIntent.version == 1 &&
+      tripArchiveIntent.tripIndex == 0 &&
+      tripArchiveIntent.mode == static_cast<uint8_t>(TripArchiveMode::Historical)) {
+    tripResetStartRaw = tripArchiveIntent.cutOdometerRaw;
+    tripResetFuelRaw = tripArchiveIntent.cutFuelRaw;
+    tripResetStage = TripResetStage::Ready;
+    snprintf(tripResetNotice, sizeof(tripResetNotice),
+             "FINISH THE EARLIER ODO RESET FIRST");
+    pageNeedsRedraw = true;
+    return;
+  }
   if (selectedTrip == 0 && refuelProgress == RefuelProgress::ResetSave) {
     finishRefuellingReset(now, refuelResetSuccess);
     return;
@@ -6343,37 +6468,25 @@ static void startCurrentTripReset(uint32_t now) {
     refuelProgress = RefuelProgress::None;
     fuelProposalReady = false;
     openPage(Page::RefuelPrompt);
-    refuelPumpReady = refuelArchiveIntentActive() &&
-        (tripArchiveIntent.record.flags & storage_log::TripPumpLitersValid);
-    refuelPumpLitres = refuelPumpReady ?
-        tripArchiveIntent.record.pumpLiters : 0;
-    if (refuelArchiveIntentActive()) {
-      // A reboot can interrupt the gap between the trip archive and the
-      // optional factor commit. Rebuild its review from the saved ECM snapshot.
-      refuelRawReady = tripArchiveIntent.record.flags &
-          storage_log::TripEndFuelValid;
-      refuelEndRaw = refuelRawReady ? tripArchiveIntent.cutFuelRaw : 0;
-    }
-    if (refuelPumpReady) {
-      snprintf(refuelNotice, sizeof(refuelNotice),
-               "PUMP FUEL ALREADY SAVED / FINISH RESET");
-      if (autoFuelCorrectionEnabled && fuelAutoMarkerReady &&
-          fuel_calibration::ready() && refuelRawReady &&
-          fuel_calibration::snapshot().intervalActive) {
-        fuel_calibration::Proposal proposed = {};
-        if (fuel_calibration::preview(refuelEndRaw, refuelPumpLitres,
-                                      proposed) == fuel_calibration::Result::Ok) {
-          fuelProposal = proposed;
-          fuelProposalReady = true;
-        }
-      }
-    }
+    restoreRefuelArchiveChoice();
     return;
   }
   tripArchiveResume = TripArchiveResume::Current;
   if (!ensureTripArchived(selectedTrip, TripArchiveMode::Current)) return;
   openPage(Page::TripDetail);
   resetTripCounter(selectedTrip, now);
+}
+
+static void startHistoricalRefuelPrompt() {
+  if (tripResetStage != TripResetStage::Ready || selectedTrip != 0) return;
+  ignoreTouchUntilRelease = true;
+  refuelHistorical = true;
+  refuelRawReady = true; // The selected SD row contains a validated ECM total.
+  refuelEndRaw = tripResetFuelRaw;
+  refuelProgress = RefuelProgress::None;
+  fuelProposalReady = false;
+  openPage(Page::RefuelPrompt);
+  restoreRefuelArchiveChoice();
 }
 
 static void pollTripResetLookup(uint32_t now) {
@@ -6394,6 +6507,7 @@ static void pollTripResetLookup(uint32_t now) {
       else {
         tripResetStartRaw = result.odometerRaw;
         tripResetFuelRaw = result.fuelRaw;
+        tripResetCutUtcSeconds = result.utcSeconds;
         tripResetStage = TripResetStage::Ready;
         tripResetNotice[0] = '\0';
       }
@@ -6556,7 +6670,10 @@ static void pollTripResetChoiceTouch(const TouchPoint &point, bool touched,
     if (inside(point, 410, 275, 348, 56)) openNumberEntry(NumberTarget::StartOdometer);
     else if (inside(point, 42, 275, 340, 56)) {
       if (!resetHoldMs) { resetHoldMs = now; pageNeedsRedraw = true; }
-      if (now - resetHoldMs >= 1500) applyHistoricalTripReset(now);
+      if (now - resetHoldMs >= 1500) {
+        if (selectedTrip == 0) startHistoricalRefuelPrompt();
+        else applyHistoricalTripReset(now);
+      }
     } else resetHoldMs = 0;
     return;
   }
@@ -6604,10 +6721,9 @@ static void pollTripArchive(uint32_t now) {
   }
   if (result.status == storage_log::TripAppendStatus::Pending ||
       result.status == storage_log::TripAppendStatus::Writing) {
-    if (now - tripArchiveRequestedMs > 10000) {
-      tripArchiveFlow = TripArchiveFlow::Error;
-      tripArchiveMessage("SD LOG SLOW - RETRY RESET");
-    }
+    if (millis() - tripArchiveRequestedMs > 10000 &&
+        strcmp(tripArchiveNotice, "SD STILL WRITING - WAIT") != 0)
+      tripArchiveMessage("SD STILL WRITING - WAIT");
     return;
   }
   if (result.status != storage_log::TripAppendStatus::Written &&
@@ -8066,6 +8182,7 @@ void loop() {
   }
   now = millis();
   pollTouch(now);
+  now = millis(); // A touch can queue an SD write after the prior timestamp.
   pollTripArchive(now);
   if (currentPage == Page::TripResetChoice) pollTripResetLookup(now);
   advanceKeyFlash(now);

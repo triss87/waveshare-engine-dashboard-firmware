@@ -155,7 +155,8 @@ bool pendingLookup(uint32_t &wholeKm, uint32_t &generation) {
 
 void finishLookup(uint32_t generation, LookupStatus status,
                   uint32_t odometerRaw = 0,
-                  uint32_t fuelRaw = 0) {
+                   uint32_t fuelRaw = 0,
+                   uint32_t utcSeconds = 0) {
   lookupScan.active = false;
   portENTER_CRITICAL(&lookupLock);
   if (currentLookup.status == LookupStatus::Searching &&
@@ -163,6 +164,7 @@ void finishLookup(uint32_t generation, LookupStatus status,
     currentLookup.status = status;
     currentLookup.odometerRaw = odometerRaw;
     currentLookup.fuelRaw = fuelRaw;
+    currentLookup.utcSeconds = utcSeconds;
   }
   portEXIT_CRITICAL(&lookupLock);
 }
@@ -446,6 +448,23 @@ bool validateOrCreateTripFile(uint32_t &bytes) {
   return true;
 }
 
+bool isPumpRevisionOf(const uint8_t *oldRecord, const uint8_t *newRecord) {
+  const uint16_t oldFlags = static_cast<uint16_t>(oldRecord[10]) |
+                            (static_cast<uint16_t>(oldRecord[11]) << 8);
+  const uint16_t newFlags = static_cast<uint16_t>(newRecord[10]) |
+                            (static_cast<uint16_t>(newRecord[11]) << 8);
+  constexpr uint16_t added = TripPumpLitersValid | TripPumpRevision;
+  if ((oldFlags & added) || newFlags != (oldFlags | added)) return false;
+  // Only the pump amount and its two flags may change. The archive boundary,
+  // trip values, name, route and ID must still match the first flushed record.
+  if (memcmp(oldRecord, newRecord, 10) != 0 ||
+      memcmp(oldRecord + 12, newRecord + 12, 44) != 0 ||
+      memcmp(oldRecord + 64, newRecord + 64, 92) != 0) return false;
+  for (uint8_t i = 56; i < 64; ++i)
+    if (oldRecord[i] != 0) return false;
+  return true;
+}
+
 TripAppendStatus writeTrip(const TripRecord &record) {
   CardGuard card;
   if (!card.held) return TripAppendStatus::IoError;
@@ -466,7 +485,7 @@ TripAppendStatus writeTrip(const TripRecord &record) {
     if (getLe32(tail + 4) == record.id) {
       if (memcmp(tail, encoded, sizeof(tail)) == 0)
         return TripAppendStatus::AlreadyPresent;
-      return TripAppendStatus::Conflict;
+      if (!isPumpRevisionOf(tail, encoded)) return TripAppendStatus::Conflict;
     }
   }
   if (size > UINT32_MAX - kTripRecordBytes) {
@@ -630,7 +649,8 @@ void processLookupStep() {
       if (fuelRaw == kMissingFuelRaw)
         finishLookup(generation, LookupStatus::MissingFuel, odometerRaw);
       else
-        finishLookup(generation, LookupStatus::Found, odometerRaw, fuelRaw);
+        finishLookup(generation, LookupStatus::Found, odometerRaw, fuelRaw,
+                     getLe32(record));
       return;
     }
     if (recordKm < lookupScan.wholeKm) {
@@ -763,9 +783,11 @@ bool submitTrip(const TripRecord &record) {
   constexpr uint16_t kKnownFlags = TripStartOdometerValid |
       TripEndOdometerValid | TripStartFuelValid | TripEndFuelValid |
       TripStartTimeValid | TripEndTimeValid | TripPumpLitersValid |
-      TripFuelSplitEstimated;
+      TripFuelSplitEstimated | TripPumpRevision;
   const bool valid = record.id != 0 && record.tripIndex < 3 &&
       (record.flags & ~kKnownFlags) == 0 &&
+      (!(record.flags & TripPumpRevision) ||
+       (record.flags & TripPumpLitersValid)) &&
       isfinite(record.distanceKm) && record.distanceKm >= 0 &&
       isfinite(record.fuelLiters) && record.fuelLiters >= 0 &&
       (!(record.flags & TripPumpLitersValid) ||
