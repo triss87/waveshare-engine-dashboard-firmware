@@ -26,6 +26,7 @@
 #include "storage_log.h"
 #include "tyre_sync.h"
 #include "tyre_state.h"
+#include "maintenance_state.h"
 #include "drive_diff_photo.h"
 #include "drive_diff_unit_photo_v2.h"
 #include "engine_eaton_unit_photo.h"
@@ -49,12 +50,13 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.62.0";
+static constexpr char APP_VERSION[] = "0.63.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
   TyreManagement, TyreUnit, TyreDetail, TyreConfirm,
   Connections, Update, TyreSyncPair, Storage, LogFiles,
+  Maintenance, MaintenanceDetail,
   Settings, FuelCorrection, DefCorrection, DefRefill, DefReview, RefuelPrompt,
   TripResetChoice, TyreSettings, ScreenLock, NumberEntry,
   WifiScan, WifiKeyboard,
@@ -71,7 +73,13 @@ enum class UdaToolNotice : uint8_t {
   None, ConnectUnavailable, ClickUnavailable, DoseUnavailable
 };
 static UdaToolNotice udaToolNotice = UdaToolNotice::None;
-static uint8_t homePage = 0; // Two pages of four equal Home slots.
+static uint8_t homePage = 0; // Three pages of four equal Home slots.
+static uint8_t selectedMaintenanceItem = 0;
+static constexpr const char *MAINTENANCE_NAMES[maintenance_state::kItems] = {
+  "A SERVICE", "B SERVICE", "C SERVICE", "TRANSMISSION", "DIFFERENTIAL"
+};
+static char maintenanceNotice[48] = {};
+static bool maintenanceSaveOk = false;
 static uint8_t selectedTyre = 1; // Stable number used by each tyre's own folder.
 static uint8_t selectedTyreUnit = 0; // Prime mover, trailer 1, dolly, trailer 2.
 static uint8_t tyreOverviewPage = 0; // 0: steer through trailer 1; 1: dolly and trailer 2.
@@ -393,7 +401,8 @@ enum class SettingsNotice : uint8_t { None, Saved, StorageError, TripSaveError }
 static SettingsNotice settingsNotice = SettingsNotice::None;
 enum class NumberTarget : uint8_t {
   None, TyreLife, FuelFactor, DefFactor, PumpLitres, TopUpLitres,
-  DefPumpLitres, StartOdometer
+  DefPumpLitres, StartOdometer, MaintenanceDate,
+  MaintenanceLastOdo, MaintenanceDueOdo
 };
 static NumberTarget numberTarget = NumberTarget::None;
 static Page numberReturnPage = Page::Settings;
@@ -1186,6 +1195,8 @@ static const char *pageTitle(Page page) {
     case Page::TyreSyncPair: return "TYRE WEBSITE SETUP";
     case Page::Storage: return "STORAGE";
     case Page::LogFiles: return "LOGS";
+    case Page::Maintenance: return "MAINTENANCE";
+    case Page::MaintenanceDetail: return MAINTENANCE_NAMES[selectedMaintenanceItem];
     case Page::Settings: return "SETTINGS";
     case Page::FuelCorrection: return "FUEL CORRECTION";
     case Page::DefCorrection: return "DEF CORRECTION";
@@ -1205,7 +1216,10 @@ static const char *pageTitle(Page page) {
         "ENTER DEF FACTOR" : numberTarget == NumberTarget::DefPumpLitres ?
         "ENTER DEF LITRES" : numberTarget == NumberTarget::StartOdometer ?
         "ENTER START ODOMETER" : numberTarget == NumberTarget::TopUpLitres ?
-        "ENTER TOP UP LITRES" : "ENTER PUMP LITRES";
+        "ENTER TOP UP LITRES" : numberTarget == NumberTarget::MaintenanceDate ?
+        "ENTER SERVICE DATE" : numberTarget == NumberTarget::MaintenanceLastOdo ?
+        "ENTER LAST SERVICE ODO" : numberTarget == NumberTarget::MaintenanceDueOdo ?
+        "ENTER NEXT DUE ODO" : "ENTER PUMP LITRES";
     case Page::WifiScan: return "SELECT WI-FI";
     case Page::WifiKeyboard: return wifiEnteringSsid ? "ENTER NETWORK NAME" : "ENTER WI-FI PASSWORD";
     case Page::Diagnostics: return "DIAGNOSTICS";
@@ -1266,7 +1280,8 @@ static void drawHeader() {
   drawStatusDots(millis());
   const char *subtitle = currentPage == Page::Home ?
                          (homePage == 0 ? "SELECT AN AREA" :
-                          "MORE AREAS") :
+                          homePage == 1 ? "MORE AREAS" :
+                          "MAINTENANCE & MORE") :
                          currentPage == Page::TripEconomy ?
                          "TAP A CARD TO VIEW DETAILS" :
                          currentPage == Page::TripDetail ?
@@ -1297,6 +1312,9 @@ static void drawHeader() {
                           currentPage == Page::TyreSyncPair ? "PAIR FROM A PC ON THE SAME WI-FI" :
                           currentPage == Page::Storage ? "SD CARD SPACE / FILE CATEGORIES" :
                           currentPage == Page::LogFiles ? "ODOMETER / TRIP / TYRE / DEF LOGS" :
+                          currentPage == Page::Maintenance ? "TAP A SERVICE RECORD TO EDIT" :
+                          currentPage == Page::MaintenanceDetail ?
+                          "LAST SERVICE / NEXT DUE ODOMETER" :
                           currentPage == Page::Settings ? "CHOOSE A SETTINGS FOLDER" :
                           currentPage == Page::FuelCorrection ? "ADJUST TRIP FUEL CORRECTION" :
                           currentPage == Page::DefCorrection ? "ADJUST DEF ESTIMATE CORRECTION" :
@@ -1322,6 +1340,11 @@ static void drawHeader() {
                            "ENTER ACTUAL DEF ADDED" :
                            numberTarget == NumberTarget::StartOdometer ?
                            "ENTER A WHOLE KM FROM THE SD LOG" :
+                           numberTarget == NumberTarget::MaintenanceDate ?
+                           "DDMMYYYY / 0 CLEARS DATE" :
+                           (numberTarget == NumberTarget::MaintenanceLastOdo ||
+                            numberTarget == NumberTarget::MaintenanceDueOdo) ?
+                           "WHOLE KM / 0 CLEARS FIELD" :
                            "TYPE A VALUE AND TAP SAVE") :
                           currentPage == Page::WifiScan ? "CHOOSE A NETWORK OR ENTER ITS NAME" :
                           currentPage == Page::WifiKeyboard ? "TYPE ON THE LCD / THEN TAP NEXT OR CONNECT" :
@@ -1350,6 +1373,7 @@ static void drawHeader() {
                 currentPage == Page::RefuelPrompt ||
                 currentPage == Page::TripResetChoice ||
                 currentPage == Page::TyreSettings ||
+                currentPage == Page::MaintenanceDetail ||
                 currentPage == Page::ScreenLock ||
                 currentPage == Page::NumberEntry ||
                 currentPage == Page::TyreConfirm ||
@@ -1403,21 +1427,26 @@ static void drawHomeStatic() {
     drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[0], "ENGINE", "LIVE ENGINE DATA", GREEN);
     drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1], "AFTERTREATMENT", "DEF / NOx DATA", AMBER);
     drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1], "DIAGNOSTICS", "FAULTS / SERVICE", WHITE);
-  } else {
+  } else if (homePage == 1) {
     drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[0], "CONNECTION", "UPDATE / WI-FI", CYAN);
     drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[0], "TYRE MANAGEMENT", "TYRE LIFE / POSITIONS", GREEN);
     drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1], "STORAGE", "SD / FILES / LOGS", AMBER);
     drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1], "SETTINGS", "FUEL / TYRE OPTIONS", WHITE);
+  } else {
+    drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[0], "MAINTENANCE", "SERVICE RECORDS", CYAN);
+    drawCard3D(HOME_TILE_X[1], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H);
+    drawCard3D(HOME_TILE_X[0], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H);
+    drawCard3D(HOME_TILE_X[1], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H);
   }
   drawOutlineButton(HOME_PREV_X, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H,
                     homePage == 0 ? CARD : CYAN);
   drawOutlineButton(HOME_NEXT_X, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H,
-                    homePage == 1 ? CARD : CYAN);
+                    homePage == 2 ? CARD : CYAN);
   drawText(83, HOME_NAV_Y + 34, "< PREV", 3,
            homePage == 0 ? MUTED : CYAN);
   drawText(609, HOME_NAV_Y + 34, "NEXT >", 3,
-           homePage == 1 ? MUTED : CYAN);
-  drawPageDots(400, HOME_NAV_Y + HOME_NAV_H / 2, homePage, 2);
+           homePage == 2 ? MUTED : CYAN);
+  drawPageDots(400, HOME_NAV_Y + HOME_NAV_H / 2, homePage, 3);
 }
 
 static void formatTripFuelFactor(uint32_t ppm, char *out, size_t size) {
@@ -1832,6 +1861,11 @@ static void drawNumberEntryStatic() {
       "0.90000-1.20000 / FIVE DECIMALS" :
       numberTarget == NumberTarget::DefFactor ?
       "0.50000-2.00000 / FIVE DECIMALS" :
+      numberTarget == NumberTarget::MaintenanceDate ?
+      "DDMMYYYY / 0 TO CLEAR" :
+      (numberTarget == NumberTarget::MaintenanceLastOdo ||
+       numberTarget == NumberTarget::MaintenanceDueOdo) ?
+      "WHOLE KM / 0 TO CLEAR" :
       numberTarget == NumberTarget::StartOdometer ?
       "WHOLE KM OR LOGGED ODO / 3 DECIMALS" :
       numberTarget == NumberTarget::TopUpLitres ?
@@ -1856,7 +1890,10 @@ static void drawNumberEntryStatic() {
       const char *label = key == '<' ? "DEL" : nullptr;
       char single[2] = {key, '\0'};
       drawNumberKey(x, y, 140, 36, label ? label : single,
-                    key == '.' && numberTarget == NumberTarget::TyreLife ?
+                    key == '.' && (numberTarget == NumberTarget::TyreLife ||
+                                   numberTarget == NumberTarget::MaintenanceDate ||
+                                   numberTarget == NumberTarget::MaintenanceLastOdo ||
+                                   numberTarget == NumberTarget::MaintenanceDueOdo) ?
                     MUTED : rgb565(48, 70, 97));
     }
   }
@@ -2031,6 +2068,86 @@ static bool lifespanFuelFresh(uint32_t now) {
   return (cumulativeAnchors.validMask & 2) && lastFuelCounterValidMs &&
          now - lastFuelCounterValidMs <= LIFESPAN_DISPLAY_FRESH_MS &&
          !fuelBootCandidate;
+}
+
+static void formatMaintenanceDate(uint32_t ymd, char *out, size_t size) {
+  if (!ymd) snprintf(out, size, "TAP TO ENTER");
+  else snprintf(out, size, "%02lu/%02lu/%04lu",
+                static_cast<unsigned long>(ymd % 100),
+                static_cast<unsigned long>((ymd / 100) % 100),
+                static_cast<unsigned long>(ymd / 10000));
+}
+
+static void drawMaintenanceStatic() {
+  if (!maintenance_state::ready()) {
+    drawCard3D(20, 108, 760, 270);
+    drawText(40, 151, "SERVICE RECORDS UNAVAILABLE", 2, AMBER);
+    drawText(40, 198, "STORED DATA HAS BEEN PRESERVED", 2, MUTED);
+    return;
+  }
+  const bool liveOdo = lifespanDistanceFresh(millis()) && distanceSeenThisBoot;
+  const double currentOdo = double(cumulativeAnchors.distanceRaw) * 0.005;
+  for (uint8_t item = 0; item < maintenance_state::kItems; ++item) {
+    maintenance_state::Entry entry = {};
+    maintenance_state::get(item, entry);
+    const int y = 103 + item * 56;
+    drawCard3D(20, y, 760, 51);
+    drawText(40, y + 16, MAINTENANCE_NAMES[item], 2, WHITE);
+    char line[42];
+    if (entry.dueOdoKm)
+      snprintf(line, sizeof(line), "DUE ODO %lu KM",
+               static_cast<unsigned long>(entry.dueOdoKm));
+    else snprintf(line, sizeof(line), "SET DUE ODO");
+    drawText(290, y + 16, line, 2,
+             liveOdo && entry.dueOdoKm && currentOdo >= entry.dueOdoKm ?
+             AMBER : MUTED);
+    if (liveOdo && entry.dueOdoKm && currentOdo >= entry.dueOdoKm)
+      drawText(634, y + 16, "DUE", 2, AMBER);
+    drawText(742, y + 14, ">", 3, CYAN);
+  }
+  char current[48];
+  if (liveOdo) snprintf(current, sizeof(current), "LIVE ECM ODO %lu KM",
+                        static_cast<unsigned long>(cumulativeAnchors.distanceRaw / 200));
+  else snprintf(current, sizeof(current), "ECM ODO NOT LIVE");
+  drawText(24, 402, current, 2, liveOdo ? WHITE : MUTED);
+}
+
+static void drawMaintenanceDetailStatic() {
+  maintenance_state::Entry entry = {};
+  if (!maintenance_state::get(selectedMaintenanceItem, entry)) {
+    drawCard3D(20, 108, 760, 270);
+    drawText(40, 151, "SERVICE RECORD UNAVAILABLE", 2, AMBER);
+    return;
+  }
+  const char *labels[3] = {"LAST SERVICE DATE", "LAST SERVICE ODO", "NEXT DUE ODO"};
+  for (uint8_t field = 0; field < 3; ++field) {
+    const int y = 106 + field * 83;
+    drawCard3D(20, y, 760, 75);
+    drawText(42, y + 8, labels[field], 2, MUTED);
+    char value[48];
+    if (field == 0) formatMaintenanceDate(entry.lastDateYmd, value, sizeof(value));
+    else {
+      const uint32_t km = field == 1 ? entry.lastOdoKm : entry.dueOdoKm;
+      if (km) snprintf(value, sizeof(value), "%lu KM",
+                       static_cast<unsigned long>(km));
+      else snprintf(value, sizeof(value), "TAP TO ENTER");
+    }
+    drawText(42, y + 39, value, 2, WHITE);
+    drawText(742, y + 24, ">", 3, CYAN);
+  }
+  if (entry.dueOdoKm && lifespanDistanceFresh(millis()) && distanceSeenThisBoot) {
+    const double left = double(entry.dueOdoKm) -
+                        double(cumulativeAnchors.distanceRaw) * 0.005;
+    char line[48];
+    if (left <= 0) snprintf(line, sizeof(line), "SERVICE DUE NOW");
+    else snprintf(line, sizeof(line), "%lu KM UNTIL DUE",
+                  static_cast<unsigned long>(ceil(left)));
+    drawText(24, 381, line, 2, left <= 0 ? AMBER : WHITE);
+  }
+  if (maintenanceNotice[0])
+    drawText(24, 411, maintenanceNotice, 2,
+             maintenanceSaveOk ? GREEN : AMBER);
+  drawText(24, 445, "ENTER 0 TO CLEAR A FIELD", 1, MUTED);
 }
 
 static void drawTripDetailStatic() {
@@ -3481,6 +3598,8 @@ static void drawPageStatic() {
   else if (currentPage == Page::TyreSyncPair) drawTyreSyncPairStatic();
   else if (currentPage == Page::Storage) drawStorageStatic();
   else if (currentPage == Page::LogFiles) drawLogFilesStatic();
+  else if (currentPage == Page::Maintenance) drawMaintenanceStatic();
+  else if (currentPage == Page::MaintenanceDetail) drawMaintenanceDetailStatic();
   else if (currentPage == Page::Settings) drawSettingsHubStatic();
   else if (currentPage == Page::FuelCorrection) drawFuelCorrectionStatic();
   else if (currentPage == Page::DefCorrection) drawDefCorrectionStatic();
@@ -3866,6 +3985,17 @@ static void drawLive() {
   const bool tyreDistancePage = currentPage == Page::TyreManagement ||
                                 currentPage == Page::TyreUnit ||
                                 currentPage == Page::TyreDetail;
+  static int8_t lastMaintenanceOdoFresh = -1;
+  static uint32_t lastMaintenanceWholeKm = 0;
+  if (currentPage == Page::Maintenance || currentPage == Page::MaintenanceDetail) {
+    const int8_t fresh = lifespanDistanceFresh(millis()) &&
+                         distanceSeenThisBoot ? 1 : 0;
+    const uint32_t wholeKm = fresh ? cumulativeAnchors.distanceRaw / 200 : 0;
+    if (lastMaintenanceOdoFresh != fresh ||
+        (fresh && lastMaintenanceWholeKm != wholeKm)) pageNeedsRedraw = true;
+    lastMaintenanceOdoFresh = fresh;
+    lastMaintenanceWholeKm = wholeKm;
+  } else lastMaintenanceOdoFresh = -1;
   if (tyreDistancePage && lastTyreTrustDraw >= 0 &&
       tyreDistanceTrusted() != (lastTyreTrustDraw != 0))
     pageNeedsRedraw = true;
@@ -7327,6 +7457,24 @@ static void openNumberEntry(NumberTarget target, uint8_t group = 0) {
     formatTripFuelFactor(tripFuelFactorPpm, numberInput, sizeof(numberInput));
   else if (target == NumberTarget::DefFactor)
     formatTripFuelFactor(defFactorPpm, numberInput, sizeof(numberInput));
+  else if (target == NumberTarget::MaintenanceDate ||
+           target == NumberTarget::MaintenanceLastOdo ||
+           target == NumberTarget::MaintenanceDueOdo) {
+    maintenance_state::Entry entry = {};
+    if (maintenance_state::get(selectedMaintenanceItem, entry)) {
+      if (target == NumberTarget::MaintenanceDate && entry.lastDateYmd)
+        snprintf(numberInput, sizeof(numberInput), "%02lu%02lu%04lu",
+                 static_cast<unsigned long>(entry.lastDateYmd % 100),
+                 static_cast<unsigned long>((entry.lastDateYmd / 100) % 100),
+                 static_cast<unsigned long>(entry.lastDateYmd / 10000));
+      else if (target == NumberTarget::MaintenanceLastOdo && entry.lastOdoKm)
+        snprintf(numberInput, sizeof(numberInput), "%lu",
+                 static_cast<unsigned long>(entry.lastOdoKm));
+      else if (target == NumberTarget::MaintenanceDueOdo && entry.dueOdoKm)
+        snprintf(numberInput, sizeof(numberInput), "%lu",
+                 static_cast<unsigned long>(entry.dueOdoKm));
+    }
+  }
   openPage(Page::NumberEntry);
 }
 
@@ -7340,21 +7488,79 @@ static bool parseNumberInput(double &value) {
       if (decimalCount) ++fractionalDigits;
     } else return false;
   }
-  const uint8_t maxFraction = numberTarget == NumberTarget::TyreLife ? 0 :
+  const bool wholeNumber = numberTarget == NumberTarget::TyreLife ||
+      numberTarget == NumberTarget::MaintenanceLastOdo ||
+      numberTarget == NumberTarget::MaintenanceDueOdo;
+  const uint8_t maxFraction = wholeNumber ? 0 :
                               numberTarget == NumberTarget::FuelFactor ||
                               numberTarget == NumberTarget::DefFactor ? 5 : 3;
   if (fractionalDigits > maxFraction ||
-      (numberTarget == NumberTarget::TyreLife && decimalCount)) return false;
+      (wholeNumber && decimalCount)) return false;
   char *end = nullptr;
   value = strtod(numberInput, &end);
   return end && *end == '\0' && isfinite(value) && value >= 0.0;
 }
 
+static void finishMaintenanceSave(maintenance_state::Result result) {
+  if (result == maintenance_state::Result::Ok) {
+    maintenanceSaveOk = true;
+    snprintf(maintenanceNotice, sizeof(maintenanceNotice), "SERVICE DETAIL SAVED");
+    openPage(Page::MaintenanceDetail);
+    return;
+  }
+  const char *message = result == maintenance_state::Result::InvalidValue ?
+      "INVALID DATE OR ODOMETER" :
+      result == maintenance_state::Result::SaveFailed ?
+      "SAVE FAILED - TRY AGAIN" : "SERVICE STORAGE UNAVAILABLE";
+  snprintf(numberNotice, sizeof(numberNotice), "%s", message);
+  pageNeedsRedraw = true;
+}
+
 static void saveNumberEntry() {
+  if (numberTarget == NumberTarget::MaintenanceDate) {
+    const size_t length = strlen(numberInput);
+    uint32_t ymd = 0;
+    if (length == 1 && numberInput[0] == '0') {
+      // Zero explicitly clears an old date.
+    } else if (length == 8) {
+      for (size_t index = 0; index < length; ++index)
+        if (numberInput[index] < '0' || numberInput[index] > '9') {
+          snprintf(numberNotice, sizeof(numberNotice), "USE DDMMYYYY OR 0");
+          pageNeedsRedraw = true;
+          return;
+        }
+      const uint32_t day = (numberInput[0] - '0') * 10 + numberInput[1] - '0';
+      const uint32_t month = (numberInput[2] - '0') * 10 + numberInput[3] - '0';
+      const uint32_t year = (numberInput[4] - '0') * 1000 +
+          (numberInput[5] - '0') * 100 + (numberInput[6] - '0') * 10 +
+          numberInput[7] - '0';
+      ymd = year * 10000 + month * 100 + day;
+    } else {
+      snprintf(numberNotice, sizeof(numberNotice), "USE DDMMYYYY OR 0");
+      pageNeedsRedraw = true;
+      return;
+    }
+    finishMaintenanceSave(
+        maintenance_state::setDate(selectedMaintenanceItem, ymd));
+    return;
+  }
   double value = 0;
   if (!parseNumberInput(value)) {
     snprintf(numberNotice, sizeof(numberNotice), "ENTER A VALID NUMBER");
     pageNeedsRedraw = true;
+    return;
+  }
+  if (numberTarget == NumberTarget::MaintenanceLastOdo ||
+      numberTarget == NumberTarget::MaintenanceDueOdo) {
+    if (value > maintenance_state::kMaxOdoKm) {
+      snprintf(numberNotice, sizeof(numberNotice), "ODOMETER OUT OF RANGE");
+      pageNeedsRedraw = true;
+      return;
+    }
+    const uint32_t km = static_cast<uint32_t>(value);
+    finishMaintenanceSave(numberTarget == NumberTarget::MaintenanceLastOdo ?
+        maintenance_state::setLastOdo(selectedMaintenanceItem, km) :
+        maintenance_state::setDueOdo(selectedMaintenanceItem, km));
     return;
   }
   if (numberTarget == NumberTarget::TopUpLitres) {
@@ -7515,7 +7721,10 @@ static void pollNumberTouch(const TouchPoint &point, bool touched, uint32_t now)
       const int y = 211 + row * 40;
       if (!inside(point, x, y, 140, 36)) continue;
       const char key = digits[row][column];
-      if (key == '.' && numberTarget == NumberTarget::TyreLife) return;
+      if (key == '.' && (numberTarget == NumberTarget::TyreLife ||
+                         numberTarget == NumberTarget::MaintenanceDate ||
+                         numberTarget == NumberTarget::MaintenanceLastOdo ||
+                         numberTarget == NumberTarget::MaintenanceDueOdo)) return;
       startKeyFlash(KeyFlashKind::Number, x, y, 140, 36, now);
       topUpConfirmArmed = false;
       numberNotice[0] = '\0';
@@ -8543,6 +8752,7 @@ static void pollTouch(uint32_t now) {
                clearJob.phase != ClearPhase::WaitingAck) openPage(Page::Diagnostics);
     } else if (currentPage == Page::TripLocationKeyboard) openPage(Page::TripDetail);
     else if (currentPage == Page::LogFiles) openPage(Page::Storage);
+    else if (currentPage == Page::MaintenanceDetail) openPage(Page::Maintenance);
     else if (currentPage == Page::TripDetail) openPage(Page::TripEconomy);
     else if (currentPage == Page::NumberEntry) openPage(numberReturnPage);
     else if (currentPage == Page::RefuelPrompt) openPage(Page::TripDetail);
@@ -8597,17 +8807,17 @@ static void pollTouch(uint32_t now) {
   }
   if (currentPage == Page::Home) {
     if (!touched) return;
-    if (inside(point, HOME_PREV_X, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H) && homePage == 1) {
-      homePage = 0;
+    if (inside(point, HOME_PREV_X, HOME_NAV_Y, HOME_NAV_W, HOME_NAV_H) && homePage > 0) {
+      --homePage;
       pageNeedsRedraw = true;
       ignoreTouchUntilRelease = true;
-      Serial.println("Home page 1 of 2");
+      Serial.printf("Home page %u of 3\n", static_cast<unsigned>(homePage + 1));
     } else if (inside(point, HOME_NEXT_X, HOME_NAV_Y, HOME_NAV_W,
-                      HOME_NAV_H) && homePage == 0) {
-      homePage = 1;
+                      HOME_NAV_H) && homePage < 2) {
+      ++homePage;
       pageNeedsRedraw = true;
       ignoreTouchUntilRelease = true;
-      Serial.println("Home page 2 of 2");
+      Serial.printf("Home page %u of 3\n", static_cast<unsigned>(homePage + 1));
     } else if (homePage == 0) {
       if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
         openPage(Page::TripEconomy);
@@ -8617,7 +8827,7 @@ static void pollTouch(uint32_t now) {
         openPage(Page::Aftertreatment);
       else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
         openPage(Page::Diagnostics);
-    } else {
+    } else if (homePage == 1) {
       if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
         openPage(Page::Connections);
       else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
@@ -8626,6 +8836,33 @@ static void pollTouch(uint32_t now) {
         openPage(Page::Storage);
       else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
         openPage(Page::Settings);
+    } else if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H)) {
+      openPage(Page::Maintenance);
+    }
+    return;
+  }
+  if (currentPage == Page::Maintenance) {
+    if (!touched || !maintenance_state::ready()) return;
+    for (uint8_t item = 0; item < maintenance_state::kItems; ++item) {
+      if (!inside(point, 20, 103 + item * 56, 760, 51)) continue;
+      selectedMaintenanceItem = item;
+      maintenanceNotice[0] = '\0';
+      maintenanceSaveOk = false;
+      openPage(Page::MaintenanceDetail);
+      return;
+    }
+    return;
+  }
+  if (currentPage == Page::MaintenanceDetail) {
+    if (!touched || !maintenance_state::ready()) return;
+    for (uint8_t field = 0; field < 3; ++field) {
+      if (!inside(point, 20, 106 + field * 83, 760, 75)) continue;
+      maintenanceNotice[0] = '\0';
+      maintenanceSaveOk = false;
+      openNumberEntry(field == 0 ? NumberTarget::MaintenanceDate :
+                      field == 1 ? NumberTarget::MaintenanceLastOdo :
+                                   NumberTarget::MaintenanceDueOdo);
+      return;
     }
     return;
   }
@@ -9520,6 +9757,8 @@ void setup() {
   }
   for (int x = 0; x < LCD_W; ++x) sourceX[x] = x * W / LCD_W;
   loadPinRecord();
+  if (!maintenance_state::begin())
+    Serial.println("Maintenance records unavailable; stored data preserved");
   tripPrefsReady = prefs.begin("fueltrip", false);
   if (tripPrefsReady) {
     if (prefs.getBytesLength("refuelRoute") == sizeof(refuelLocations)) {

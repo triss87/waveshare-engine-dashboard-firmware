@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.63.0 — 2026-12-07
+
+- Add a third four-slot Home page with a Maintenance folder. Its A, B, C, transmission and differential records each allow a last service date, last service odometer and next due odometer to be entered on the LCD.
+- Save service records in a separate versioned, CRC-checked NVS record. Dates use DDMMYYYY keypad entry with calendar validation; whole-kilometre odometer entries and 0-to-clear are supported. Show live ECM odometer and due status when fresh, without changing trip or tyre counters or assuming a service interval.
+
 ## 0.62.0 — 2026-12-06
 
 - Request/decode ECM engine hours in the background at the existing 10-second request rate, independent of the visible Engine gauge. Capture the exact SPN 247 raw count with each kilometre event; readings older than 20 seconds are unavailable, not zero.
