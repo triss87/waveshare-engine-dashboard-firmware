@@ -49,7 +49,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.58.1";
+static constexpr char APP_VERSION[] = "0.59.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -118,6 +118,7 @@ static constexpr uint32_t F004 = 0xF004;
 static constexpr uint32_t FEF5 = 0xFEF5;
 static constexpr uint32_t FEF6 = 0xFEF6;
 static constexpr uint32_t FEF7 = 0xFEF7;
+static constexpr uint32_t FEE5 = 0xFEE5; // Engine hours/revolutions, SPN 247/249.
 static constexpr uint32_t FEEE = 0xFEEE;
 static constexpr uint32_t FEEF = 0xFEEF;
 static constexpr uint32_t FEDB = 0xFEDB;
@@ -152,6 +153,8 @@ static constexpr uint32_t CAN_SELECTOR_RETRY_MS = 3000;
 static constexpr uint32_t CAN_RESET_COOLDOWN_MS = 10000;
 static constexpr uint32_t ENGINE_FAST_REQUEST_MS = 200;
 static constexpr uint32_t ENGINE_SLOW_REQUEST_MS = 1000;
+static constexpr uint32_t ENGINE_HOURS_REQUEST_MS = 10000;
+static constexpr uint32_t ENGINE_HOURS_FRESH_MS = 20000;
 static constexpr uint32_t STALE_MS = 1600;
 static constexpr uint8_t MAX_ENGINE_WINDOWS = 6;
 static constexpr uint8_t ENGINE_PICKER_PAGE_SIZE = 12;
@@ -254,9 +257,9 @@ enum class EngineParam : uint8_t {
   BoostPressure, BatteryVoltage, IntakeAirTemp, ChargeAirTemp,
   HrwFrontLeft, HrwFrontRight, HrwRearLeft, HrwRearRight,
   EbcFrontLeft, EbcFrontRight, EbcRear1Left, EbcRear1Right,
-  EbcRear2Left, EbcRear2Right
+  EbcRear2Left, EbcRear2Right, EngineHours
 };
-static constexpr uint8_t ENGINE_PARAM_COUNT = 22;
+static constexpr uint8_t ENGINE_PARAM_COUNT = 23;
 static constexpr uint8_t ENGINE_PICKER_PAGE_COUNT =
     (ENGINE_PARAM_COUNT + ENGINE_PICKER_PAGE_SIZE - 1) / ENGINE_PICKER_PAGE_SIZE;
 struct ParamSpec { const char *label; const char *unit; uint8_t decimals; };
@@ -284,6 +287,7 @@ static const ParamSpec PARAMS[ENGINE_PARAM_COUNT + 1] = {
   {"EBC2 REAR1 RIGHT", "KM/H", 2},
   {"EBC2 REAR2 LEFT", "KM/H", 2},
   {"EBC2 REAR2 RIGHT", "KM/H", 2},
+  {"ENGINE HOURS", "H", 2},
 };
 struct EngineLayout { uint32_t version; uint8_t count; uint8_t params[MAX_ENGINE_WINDOWS]; };
 struct EngineReading { float value; uint32_t lastMs; };
@@ -568,6 +572,7 @@ static uint32_t lastEngineTempRequestMs = 0;
 static uint32_t lastOilPressureRequestMs = 0;
 static uint32_t lastRailActualRequestMs = 0;
 static uint32_t lastRailCommandedRequestMs = 0;
+static uint32_t lastEngineHoursRequestMs = 0;
 static uint32_t lastAmbientRequestMs = 0;
 static uint32_t lastIntakeConditionsRequestMs = 0;
 static uint32_t lastElectricalRequestMs = 0;
@@ -3492,6 +3497,7 @@ static bool currentEngineValue(EngineParam param, uint32_t now, float &value) {
                      param == EngineParam::OilPressure || param == EngineParam::BoostPressure ||
                      param == EngineParam::BatteryVoltage || param == EngineParam::IntakeAirTemp ||
                      param == EngineParam::ChargeAirTemp) ? 3000 : STALE_MS;
+  if (param == EngineParam::EngineHours) maxAge = ENGINE_HOURS_FRESH_MS;
   if (!reading.lastMs || now - reading.lastMs > maxAge) return false;
   value = reading.value;
   return true;
@@ -4727,6 +4733,18 @@ static void decodeSelectedEngineFrame(uint32_t pgn, const twai_message_t &msg) {
     // AMB: SPN 172 is byte 6. The archived ECM capture sent FF (unavailable).
     if (data[5] <= 250)
       setEngineReading(EngineParam::IntakeAirTemp, static_cast<float>(data[5]) - 40.0f);
+  } else if (pgn == FEE5 && engineParamSelected(EngineParam::EngineHours)) {
+    // HOURS: SPN 247, bytes 1-4 little-endian at 0.05 hours per bit.
+    if (msg.rtr || length != 8) {
+      invalidateEngineReading(EngineParam::EngineHours);
+      return;
+    }
+    const uint32_t raw = uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
+                         (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
+    if (raw < 0xFB000000UL)
+      setEngineReading(EngineParam::EngineHours, raw * 0.05f);
+    else
+      invalidateEngineReading(EngineParam::EngineHours);
   }
 }
 
@@ -5639,7 +5657,8 @@ static bool engineNeedsRequests(uint32_t now) {
          (engineParamSelected(EngineParam::ChargeAirTemp) &&
           (!lastIntakeConditionsRxMs || now - lastIntakeConditionsRxMs > 2500)) ||
          (engineParamSelected(EngineParam::BatteryVoltage) &&
-          (!lastElectricalRxMs || now - lastElectricalRxMs > 2500));
+          (!lastElectricalRxMs || now - lastElectricalRxMs > 2500)) ||
+         engineParamSelected(EngineParam::EngineHours);
 }
 
 static void pollEngineRequests(uint32_t now) {
@@ -5694,6 +5713,12 @@ static void pollEngineRequests(uint32_t now) {
       now - lastElectricalRequestMs >= ENGINE_SLOW_REQUEST_MS) {
     lastElectricalRequestMs = now;
     if (requestPgn(FEF7)) ++engineRequestCount;
+  }
+  if (engineParamSelected(EngineParam::EngineHours) &&
+      (!lastEngineHoursRequestMs ||
+       now - lastEngineHoursRequestMs >= ENGINE_HOURS_REQUEST_MS)) {
+    lastEngineHoursRequestMs = now;
+    if (requestPgn(FEE5)) ++engineRequestCount;
   }
 }
 

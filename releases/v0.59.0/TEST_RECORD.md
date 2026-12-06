@@ -1,0 +1,7 @@
+# v0.59.0 verification for the 800×480 LCD
+
+- Before change: the LCD at `192.168.1.132` reported v0.58.1, `can_ready=true`, `ecm_seen=true`, and an active receive counter. This read-only check did not expose an individual `FEE5` frame.
+- Bus evidence: `DOSER_RESEARCH/live_capture/waveshare_COM4_2000000_20260929T121724Z.j1939.csv` lines 5475–5478 and `...T121825Z.j1939.csv` lines 4792–4796 show a J1939 `E5 FE 00` request from SA 0B followed within about 5 ms by ECM SA 00 `18FEE500` payload `F3 41 02 00 69 F9 02 00`. SPN 247 decodes to 7,397.75 h. Those captures used the earlier public backbone, not the current engine-side LCD tap.
+- Source review: parameter ID 23 was appended, preserving all existing NVS window IDs and picker geometry. The ECM source filter remains in `receiveCan()`. Only an 8-byte non-RTR `FEE5` response with a valid four-byte SPN 247 value updates the gauge. Its selected-only request interval is ten seconds; after twenty seconds without a valid reply the gauge shows `--`. DIM, touch-to-wake, CAN cumulative totals, and SD logging paths were not changed.
+- Build: Arduino CLI passed for the recorded FQBN and isolated core. Sketch uses 1,935,602 of 3,342,336 app-slot bytes and 100,052 global RAM bytes. The app-only image is 1,935,744 bytes with SHA-256 `14F7DF8EB1DE026CF64DE31D27F18370359880DC297737893E87B5426E4357F7`.
+- On-device installation, Engine Hours touch selection, live `FEE5` response, gauge value, CAN and SD coexistence: pending.

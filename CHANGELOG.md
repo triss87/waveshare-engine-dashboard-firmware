@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.59.0 — 2026-12-06
+
+- Add ENGINE HOURS to the Engine parameter picker without changing existing saved window assignments. Decode ECM source 00 PGN `FEE5` SPN 247 as a four-byte little-endian count at 0.05 hours per bit.
+- Request the on-demand PGN only while Engine Hours is selected and the Engine page is open, at most once every 10 seconds. Invalid or stale replies show `--`.
+- Two archived truck CAN captures show ECM replies of 7,397.75 hours to J1939 requests. The current engine-side LCD tap and new gauge still require an on-device check.
+
 ## 0.58.1 — 2026-12-06
 
 - Pause the log uploader in the OTA worker before TLS, stop new uploader requests and release its 16 KiB task stack. Resume automatically after an update check or failure, preserving NVS credentials, cursors and SD logs. The CAN/display loop does not wait for the pause.
