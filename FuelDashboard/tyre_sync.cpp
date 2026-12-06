@@ -229,7 +229,7 @@ esp_err_t onSyncHeader(esp_http_client_event_t *event) {
 
 bool request(const ConfigBlob &config, const char *deviceId,
              const char *path, uint8_t *record, ResponseHeaders &headers,
-             int32_t &httpCode) {
+             int32_t &httpCode, size_t bodyBytes = storage_log::kTyreRecordBytes) {
   if (!validOrigin(config.url)) return false;
   const String endpoint = String(config.url) + path;
   esp_http_client_config_t options = {};
@@ -251,7 +251,7 @@ bool request(const ConfigBlob &config, const char *deviceId,
     esp_http_client_set_method(client, HTTP_METHOD_POST);
     esp_http_client_set_header(client, "Content-Type", "application/octet-stream");
     esp_http_client_set_post_field(client, reinterpret_cast<const char *>(record),
-                                   storage_log::kTyreRecordBytes);
+                                   bodyBytes);
   }
   const esp_err_t result = esp_http_client_perform(client);
   httpCode = result == ESP_OK ? esp_http_client_get_status_code(client) :
@@ -352,6 +352,80 @@ bool generationCurrent(uint32_t generation) {
   return current;
 }
 
+// ODO1 records have no embedded sequence/CRC. Wrap the original 16 bytes
+// with their stable 1-based file position and a CRC, without rewriting SD.
+void odometerEnvelope(const uint8_t *raw, uint32_t sequence, uint8_t *out) {
+  for (unsigned i = 0; i < 4; ++i) out[i] = sequence >> (8 * i);
+  memcpy(out + 4, raw, storage_log::kBinaryRecordBytes);
+  const uint32_t checksum = crc32(out, 20);
+  for (unsigned i = 0; i < 4; ++i) out[20 + i] = checksum >> (8 * i);
+}
+
+void stepOdometer(const ConfigBlob &config, const char *deviceId,
+                  uint32_t generation) {
+  static uint32_t activeGeneration = 0, sequence = 0, checksum = 0;
+  static uint32_t lastCheckMs = 0, retryAt = 0;
+  static bool checked = false;
+  static uint8_t chunk[storage_log::kDownloadChunkBytes];
+  static uint8_t batch[24 * 16];
+  if (activeGeneration != generation) {
+    activeGeneration = generation; sequence = checksum = lastCheckMs = retryAt = 0;
+    checked = false;
+  }
+  if (retryAt && static_cast<int32_t>(millis() - retryAt) < 0) return;
+  retryAt = millis() + kRetryMs;
+  const storage_log::Stats log = storage_log::stats();
+  if (!log.running || !log.startupComplete || !log.fileReady ||
+      log.fileBytes < storage_log::kBinaryHeaderBytes) return;
+  if (!checked || millis() - lastCheckMs >= kCheckpointMs) {
+    ResponseHeaders headers;
+    int32_t code = 0;
+    uint32_t remoteSequence = 0, remoteCrc = 0;
+    if (!request(config, deviceId, "/api/odometer/checkpoint", nullptr, headers, code) ||
+        code != 200 || !parseDecimalHeader(String(headers.sequence), remoteSequence) ||
+        !parseDecimalHeader(String(headers.crc), remoteCrc)) return;
+    if (!generationCurrent(generation)) return;
+    if (!remoteSequence && remoteCrc) return;
+    sequence = remoteSequence; checksum = remoteCrc;
+    checked = true; lastCheckMs = millis();
+  }
+  const uint32_t count = (log.fileBytes - storage_log::kBinaryHeaderBytes) /
+                         storage_log::kBinaryRecordBytes;
+  // Never append a replaced card over different server history.
+  if (sequence > count) return;
+  if (sequence) {
+    const auto prior = storage_log::readOdometerChunk(
+        storage_log::kBinaryHeaderBytes + (sequence - 1) * 16, chunk);
+    if (prior.status != storage_log::ReadStatus::Ok || prior.bytesRead < 16) return;
+    odometerEnvelope(chunk, sequence, batch);
+    if (readLe32(batch + 20) != checksum) return;
+  }
+  if (sequence == count) { retryAt = 0; return; }
+  const auto read = storage_log::readOdometerChunk(
+      storage_log::kBinaryHeaderBytes + sequence * 16, chunk);
+  if (read.status != storage_log::ReadStatus::Ok || read.bytesRead < 16) return;
+  const uint32_t available = read.bytesRead / 16;
+  const uint32_t records = available < 16 ? available : 16;
+  for (uint32_t i = 0; i < records; ++i)
+    odometerEnvelope(chunk + i * 16, sequence + i + 1, batch + i * 24);
+  const uint32_t lastSequence = sequence + records;
+  const uint32_t lastCrc = readLe32(batch + (records - 1) * 24 + 20);
+  ResponseHeaders headers;
+  int32_t code = 0;
+  uint32_t ackSequence = 0, ackCrc = 0;
+  const bool accepted = request(config, deviceId, "/api/odometer/events", batch,
+                                headers, code, records * 24) &&
+      (code == 200 || code == 201) &&
+      parseDecimalHeader(String(headers.sequence), ackSequence) &&
+      parseDecimalHeader(String(headers.crc), ackCrc) &&
+      ackSequence == lastSequence && ackCrc == lastCrc;
+  if (accepted && generationCurrent(generation)) {
+    sequence = lastSequence; checksum = lastCrc; retryAt = 0;
+  } else if (code == 409) checked = false;
+  // The server checkpoint is the durable cursor. Reboot queries it and
+  // verifies its exact SD record before resuming, avoiding NVS writes/km.
+}
+
 void worker(void *) {
   static uint8_t record[storage_log::kTyreRecordBytes];
   static uint8_t prior[storage_log::kTyreRecordBytes];
@@ -388,14 +462,15 @@ void worker(void *) {
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
+    char deviceId[17];
+    deviceIdText(deviceId);
+    stepOdometer(config, deviceId, generation);
     const storage_log::Stats log = storage_log::stats();
     if (!log.running || !log.startupComplete || !log.tyreFileReady) {
       setState("WAITING FOR SD LOG");
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
-    char deviceId[17];
-    deviceIdText(deviceId);
     if (checkpointGeneration != generation ||
         millis() - lastCheckpointMs >= kCheckpointMs) {
       uint32_t remoteSequence = 0;
