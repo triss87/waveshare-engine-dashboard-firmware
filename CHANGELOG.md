@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.62.0 — 2026-12-06
+
+- Request/decode ECM engine hours in the background at the existing 10-second request rate, independent of the visible Engine gauge. Capture the exact SPN 247 raw count with each kilometre event; readings older than 20 seconds are unavailable, not zero.
+- Add a device-bound TEL1 journal with fixed 32-byte CRC records combining odometer, fuel, UTC, uptime, engine hours and original ODO1 index. Keep the existing ODO1/trip/tyre/DEF formats intact. Recover a crash-orphaned odometer event with engine hours explicitly unavailable.
+- Upload combined records using the saved HTTPS credential and exact durable acknowledgements. The legacy odometer stream finishes its older history; new kilometre readings use the combined stream. No idle upload polling or new pairing is required.
+
 ## 0.61.0 — 2026-12-06
 
 - In individual tyre folders, calculate an estimated fitting odometer for older active tyre records that lack an exact NEW snapshot: current live ECM odometer minus that tyre's unrounded travelled distance. Label it CALC FIT ODO so it cannot be mistaken for a captured reading.

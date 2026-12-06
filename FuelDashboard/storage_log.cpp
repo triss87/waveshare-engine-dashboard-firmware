@@ -1215,7 +1215,7 @@ TripAppendStatus writeTrip(const TripRecord &record) {
   if (!card.held) return TripAppendStatus::IoError;
   uint32_t size = 0;
   if (!validateOrCreateTripFile(size)) {
-    setTripFileState(false, 0);
+  setTripFileState(false, 0);
     return TripAppendStatus::IoError;
   }
   uint8_t encoded[kTripRecordBytes];
@@ -1354,6 +1354,85 @@ TyreAppendStatus writeTyre(const TyreRecord &record) {
   return TyreAppendStatus::Written;
 }
 
+constexpr char kTelemetryPath[] = "/logs/telemetry-v1.bin";
+constexpr char kVfsTelemetryPath[] = "/sdcard/logs/telemetry-v1.bin";
+uint32_t capturedHoursIndex = 0;
+uint32_t capturedHoursRaw = UINT32_MAX;
+
+void publishTelemetry(bool ready, uint32_t bytes, uint32_t firstIndex) {
+  portENTER_CRITICAL(&statsLock);
+  counters.telemetryFileReady = ready;
+  counters.telemetryFileBytes = bytes;
+  counters.telemetryFirstOdometerSequence = firstIndex;
+  portEXIT_CRITICAL(&statsLock);
+}
+
+// Runs only in the SD worker. Finish each combined record before taking the
+// next kilometre event. A crash orphan is recovered with hours unavailable,
+// never with an engine-hours value sampled later in time.
+bool serviceTelemetry() {
+  static uint32_t completedOdoCount = UINT32_MAX;
+  uint32_t observedBytes; bool ready;
+  portENTER_CRITICAL(&statsLock);observedBytes=counters.fileBytes;ready=counters.telemetryFileReady;portEXIT_CRITICAL(&statsLock);
+  if(ready && observedBytes>=16 && completedOdoCount==(observedBytes-16)/16)return true;
+  CardGuard card;
+  if (!card.held || !odometerFile) return false;
+  uint32_t odoBytes;
+  portENTER_CRITICAL(&statsLock); odoBytes = counters.fileBytes; portEXIT_CRITICAL(&statsLock);
+  const uint32_t odoCount = (odoBytes - kBinaryHeaderBytes) / kBinaryRecordBytes;
+  uint8_t header[24] = {};
+  putLe32(header, 0x314C4554U); putLe32(header + 4, 1); putLe32(header + 8, 32);
+  putLe32(header + 12, odoCount); putLe64(header + 16, ESP.getEfuseMac());
+  if (!SD.exists(kTelemetryPath)) {
+    File created = SD.open(kTelemetryPath, FILE_WRITE);
+    if (!created) return false;
+    const bool written = created.write(header, 24) == 24;
+    created.flush(); created.close(); if (!written) return false;
+  }
+  File reader = SD.open(kTelemetryPath, FILE_READ);
+  if (!reader || reader.size() < 24 || reader.size() > UINT32_MAX || reader.read(header,24) != 24) { if(reader)reader.close(); return false; }
+  if (getLe32(header) != 0x314C4554U || getLe32(header+4) != 1 ||
+      getLe32(header+8) != 32 || getLe64(header+16) != ESP.getEfuseMac()) {reader.close();return false;}
+  const uint32_t baseline = getLe32(header+12);
+  uint32_t bytes = reader.size();
+  const uint32_t aligned = 24 + ((bytes - 24) / 32) * 32;
+  if (aligned != bytes) {
+    reader.close(); if (::truncate(kVfsTelemetryPath, aligned) != 0) return false;
+    reader = SD.open(kTelemetryPath, FILE_READ); if(!reader)return false; bytes=aligned;
+  }
+  const uint32_t records = (bytes - 24) / 32;
+  uint32_t lastOdo = baseline, firstOdo = 0;
+  uint8_t record[32] = {};
+  if (records) {
+    if (!reader.seek(24) || reader.read(record,32)!=32) {reader.close();return false;}
+    firstOdo = getLe32(record+24);
+    if(getLe32(record)!=1 || firstOdo!=baseline+1 || getLe32(record+28)!=recordCrc32(record,28)){reader.close();return false;}
+    if (!reader.seek(bytes-32) || reader.read(record,32)!=32 ||
+        getLe32(record)!=records || getLe32(record+28)!=recordCrc32(record,28)) {reader.close();return false;}
+    lastOdo = getLe32(record+24);
+    if(lastOdo!=baseline+records){reader.close();return false;}
+  }
+  reader.close();
+  if (lastOdo > odoCount) return false;
+  publishTelemetry(true,bytes,firstOdo);
+  if (lastOdo == odoCount) {completedOdoCount=odoCount;return true;}
+  const uint32_t nextOdo=lastOdo+1;
+  odometerFile.flush();
+  File original=SD.open(kBinaryPath,FILE_READ);
+  if(!original || !original.seek(16+(nextOdo-1)*16) || original.read(record+4,16)!=16){if(original)original.close();return false;}
+  original.close(); putLe32(record,records+1);
+  putLe32(record+20,nextOdo==capturedHoursIndex?capturedHoursRaw:UINT32_MAX);
+  putLe32(record+24,nextOdo); putLe32(record+28,recordCrc32(record,28));
+  File out=SD.open(kTelemetryPath,FILE_APPEND);if(!out)return false;
+  const bool wrote=out.write(record,32)==32;out.flush();out.close();if(!wrote)return false;
+  File verify=SD.open(kTelemetryPath,FILE_READ);uint8_t check[32];
+  const bool valid=verify && verify.size()==bytes+32 && verify.seek(bytes) && verify.read(check,32)==32 && memcmp(check,record,32)==0;
+  if(verify)verify.close();if(!valid)return false;
+  publishTelemetry(true,bytes+32,firstOdo?firstOdo:nextOdo);
+  if(nextOdo==odoCount)completedOdoCount=odoCount;
+  return nextOdo==odoCount;
+}
+
 void writeOdometer(const OdometerEvent &event) {
   CardGuard card;
   if (!card.held) { countDropped(true); return; }
@@ -1380,6 +1459,8 @@ void writeOdometer(const OdometerEvent &event) {
   counters.fileBytes += sizeof(record);
   portEXIT_CRITICAL(&statsLock);
   countWritten(true);
+  capturedHoursIndex = (counters.fileBytes - kBinaryHeaderBytes) / kBinaryRecordBytes;
+  capturedHoursRaw = event.engineHoursValid ? event.engineHoursRaw : UINT32_MAX;
   if (now - lastFlushMs >= kOdometerFlushIntervalMs) {
     odometerFile.flush();
     lastFlushMs = now;
@@ -1765,6 +1846,7 @@ void writerTask(void *) {
   if (cleanupComplete) {
     while (!stopRequested.load() || uxQueueMessagesWaiting(sampleQueue) > 0 ||
            hasActiveTrip() || hasActiveDef() || hasActiveTyre()) {
+      if (!serviceTelemetry()) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
       TripRecord tripRecord;
       if (takePendingTrip(tripRecord))
         finishTrip(tripRecord.id, writeTrip(tripRecord));
@@ -1782,8 +1864,10 @@ void writerTask(void *) {
           defHistoryRequested() ? pdMS_TO_TICKS(1) :
           (hasPendingTrip() || hasPendingDef() || hasPendingTyre()) ?
               pdMS_TO_TICKS(1) : pdMS_TO_TICKS(100);
-      if (xQueueReceive(sampleQueue, &event, wait) == pdTRUE)
+      if (xQueueReceive(sampleQueue, &event, wait) == pdTRUE) {
         writeOdometer(event);
+        serviceTelemetry();
+      }
       if (!stopRequested.load()) processLookupStep();
       if (!stopRequested.load() && !pendingLookup(lookupKm, lookupId))
         processTripHistoryStep();
@@ -1818,6 +1902,7 @@ void writerTask(void *) {
     }
   }
   setStartupComplete(false);
+  publishTelemetry(false,0,0);
   setTripFileState(false, 0);
   setDefFileState(false, 0);
   setTyreFileState(false, 0, 0);
@@ -2085,6 +2170,21 @@ ReadResult readOdometerChunk(uint32_t offset, uint8_t *output) {
   }
   reader.close();
   return result;
+}
+
+ReadResult readTelemetryChunk(uint32_t offset, uint8_t *output) {
+  ReadResult result={ReadStatus::NotReady,0,0};
+  if(!output || !isRunning.load() || stopRequested.load() || offset<24 || (offset-24)%32)return result;
+  CardGuard card(pdMS_TO_TICKS(20)); if(!card.held){result.status=ReadStatus::Busy;return result;}
+  uint32_t bytes; bool ready;
+  portENTER_CRITICAL(&statsLock);bytes=counters.telemetryFileBytes;ready=counters.telemetryFileReady;portEXIT_CRITICAL(&statsLock);
+  if(!ready)return result; result.fileBytes=bytes;
+  if(offset>=bytes){result.status=ReadStatus::OutOfRange;return result;}
+  File file=SD.open(kTelemetryPath,FILE_READ); if(!file)return result;
+  const uint32_t remaining=bytes-offset;
+  result.bytesRead=remaining<512?remaining:512;
+  const bool ok=file.seek(offset)&&file.read(output,result.bytesRead)==result.bytesRead;file.close();
+  result.status=ok?ReadStatus::Ok:ReadStatus::IoError;return result;
 }
 
 ReadResult readLatestTripRecord(uint8_t *output) {

@@ -1,5 +1,14 @@
 # Waveshare 7-inch engine dashboard
 
+## Engine-hours upload (v0.62.0)
+
+The ECM FEE5/SPN247 raw engine-hours count is requested every 10 seconds independently of the Engine page and is captured with each new kilometre event when no more than 20 seconds old. The raw count converts at 0.05 h/bit. Unavailable/stale data is recorded as unavailable, never fabricated as zero.
+
+The original ODO1 log stays unchanged for lookup/history. A device-bound `/logs/telemetry-v1.bin` records new combined samples: 24-byte TEL1 header (magic, version, 32-byte record size, legacy ODO1 baseline index, eFuse ID), then 32-byte CRC records containing stream sequence, UTC, raw odometer, raw fuel, uptime, raw engine hours, original ODO1 index, and CRC32. The SD worker finishes a combined append before taking another odometer event. A crash-orphaned original event is recovered with hours unavailable.
+
+The existing uploader finishes older ODO1 history through the legacy endpoint and uses `/api/telemetry/events` for new combined records. It retains ordered durable acknowledgement/retry and the existing saved credential. The website merges the new stream with its existing odometer history and updates Engine Hours with the sample's recorded time. There is no new idle Internet polling; engine hours on the website updates with kilometre records, including no kilometre record while stationary. Hardware delivery requires installation and a new odometer event.
+
+
 Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
 Current firmware version: **v0.59.0**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. Engine Hours is selectable in the Engine parameter picker. Tyre and odometer logs upload through the configured website connection. See `releases/v0.59.0/TEST_RECORD.md` for build and on-device verification.

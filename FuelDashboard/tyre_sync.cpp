@@ -386,8 +386,10 @@ void stepOdometer(const ConfigBlob &config, const char *deviceId,
   const storage_log::Stats log = storage_log::stats();
   if (!log.running || !log.startupComplete || !log.fileReady ||
       log.fileBytes < storage_log::kBinaryHeaderBytes) return;
-  const uint32_t count = (log.fileBytes - storage_log::kBinaryHeaderBytes) /
-                         storage_log::kBinaryRecordBytes;
+  uint32_t count = (log.fileBytes - storage_log::kBinaryHeaderBytes) /
+                   storage_log::kBinaryRecordBytes;
+  if(log.telemetryFirstOdometerSequence && count>=log.telemetryFirstOdometerSequence)
+    count=log.telemetryFirstOdometerSequence-1;
   if (checked && sequence == count) { retryAt = 0; return; }
   if (!count && !sequence) { retryAt = 0; return; }
   if (!checked || millis() - lastCheckMs >= kCheckpointMs) {
@@ -416,7 +418,8 @@ void stepOdometer(const ConfigBlob &config, const char *deviceId,
       storage_log::kBinaryHeaderBytes + sequence * 16, chunk);
   if (read.status != storage_log::ReadStatus::Ok || read.bytesRead < 16) return;
   const uint32_t available = read.bytesRead / 16;
-  const uint32_t records = available < 16 ? available : 16;
+  uint32_t records = available < 16 ? available : 16;
+  if(records>count-sequence)records=count-sequence;
   for (uint32_t i = 0; i < records; ++i)
     odometerEnvelope(chunk + i * 16, sequence + i + 1, batch + i * 24);
   const uint32_t lastSequence = sequence + records;
@@ -435,6 +438,40 @@ void stepOdometer(const ConfigBlob &config, const char *deviceId,
   } else if (code == 409) checked = false;
   // The server checkpoint is the durable cursor. Reboot queries it and
   // verifies its exact SD record before resuming, avoiding NVS writes/km.
+}
+
+void stepTelemetry(const ConfigBlob &config,const char *deviceId,uint32_t generation) {
+  static uint32_t activeGeneration=0,sequence=0,checksum=0,retryAt=0,lastCheck=0;
+  static bool checked=false;
+  static uint8_t records[512];
+  if(activeGeneration!=generation){activeGeneration=generation;sequence=checksum=retryAt=lastCheck=0;checked=false;}
+  if(retryAt && static_cast<int32_t>(millis()-retryAt)<0)return;
+  retryAt=millis()+kRetryMs;
+  const auto log=storage_log::stats();
+  if(!log.running || !log.startupComplete || !log.telemetryFileReady || log.telemetryFileBytes<=24){retryAt=0;return;}
+  const uint32_t count=(log.telemetryFileBytes-24)/32;
+  if(checked && sequence==count){retryAt=0;return;}
+  if(!checked || millis()-lastCheck>=kCheckpointMs){
+    ResponseHeaders headers;int32_t code=0;uint32_t remote=0,crc=0;
+    if(!request(config,deviceId,"/api/telemetry/checkpoint",nullptr,headers,code)||code!=200||
+       !parseDecimalHeader(String(headers.sequence),remote)||!parseDecimalHeader(String(headers.crc),crc))return;
+    if(!generationCurrent(generation)||(!remote&&crc))return;
+    sequence=remote;checksum=crc;checked=true;lastCheck=millis();
+  }
+  if(sequence>count)return;
+  if(sequence){const auto prior=storage_log::readTelemetryChunk(24+(sequence-1)*32,records);
+    if(prior.status!=storage_log::ReadStatus::Ok||prior.bytesRead<32||readLe32(records+28)!=checksum)return;}
+  if(sequence==count){retryAt=0;return;}
+  const auto read=storage_log::readTelemetryChunk(24+sequence*32,records);
+  if(read.status!=storage_log::ReadStatus::Ok||!read.bytesRead||read.bytesRead%32)return;
+  const uint32_t final=sequence+read.bytesRead/32;
+  const uint32_t finalCrc=readLe32(records+read.bytesRead-4);
+  ResponseHeaders headers;int32_t code=0;uint32_t ack=0,ackCrc=0;
+  if(request(config,deviceId,"/api/telemetry/events",records,headers,code,read.bytesRead)&&
+     (code==200||code==201)&&parseDecimalHeader(String(headers.sequence),ack)&&
+     parseDecimalHeader(String(headers.crc),ackCrc)&&ack==final&&ackCrc==finalCrc&&generationCurrent(generation)){
+    sequence=final;checksum=finalCrc;retryAt=0;
+  }else if(code==409)checked=false;
 }
 
 void worker(void *) {
@@ -484,6 +521,7 @@ void worker(void *) {
     char deviceId[17];
     deviceIdText(deviceId);
     stepOdometer(config, deviceId, generation);
+    stepTelemetry(config, deviceId, generation);
     const storage_log::Stats log = storage_log::stats();
     if (!log.running || !log.startupComplete || !log.tyreFileReady) {
       setState("WAITING FOR SD LOG");

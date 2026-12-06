@@ -49,7 +49,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.61.0";
+static constexpr char APP_VERSION[] = "0.62.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -605,6 +605,8 @@ static uint32_t lastOilPressureRequestMs = 0;
 static uint32_t lastRailActualRequestMs = 0;
 static uint32_t lastRailCommandedRequestMs = 0;
 static uint32_t lastEngineHoursRequestMs = 0;
+static uint32_t capturedEngineHoursRaw = UINT32_MAX;
+static uint32_t capturedEngineHoursMs = 0;
 static uint32_t lastAmbientRequestMs = 0;
 static uint32_t lastIntakeConditionsRequestMs = 0;
 static uint32_t lastElectricalRequestMs = 0;
@@ -4276,6 +4278,17 @@ static bool tyreSyncSetupScreenOpen() {
          (currentPage == Page::Connections || currentPage == Page::TyreSyncPair);
 }
 
+static void sendTelemetryDiagnostics() {
+  const auto log=storage_log::stats();
+  const uint32_t now=millis();
+  const bool valid=capturedEngineHoursMs && now-capturedEngineHoursMs<=ENGINE_HOURS_FRESH_MS && capturedEngineHoursRaw<0xFB000000UL;
+  char body[256];
+  snprintf(body,sizeof(body),"{\"engine_hours_valid\":%s,\"engine_hours_raw\":%lu,\"engine_hours_age_ms\":%lu,\"telemetry_ready\":%s,\"telemetry_bytes\":%lu,\"first_odometer_sequence\":%lu}",
+    valid?"true":"false",static_cast<unsigned long>(capturedEngineHoursRaw),static_cast<unsigned long>(capturedEngineHoursMs?now-capturedEngineHoursMs:UINT32_MAX),
+    log.telemetryFileReady?"true":"false",static_cast<unsigned long>(log.telemetryFileBytes),static_cast<unsigned long>(log.telemetryFirstOdometerSequence));
+  diagnosticServer.sendHeader("Cache-Control","no-store");diagnosticServer.send(200,"application/json",body);
+}
+
 static void sendTyreSyncDiagnostics() {
   diagnosticServer.sendHeader("Cache-Control", "no-store");
   if (!tyreSyncSetupScreenOpen()) {
@@ -4710,6 +4723,8 @@ static void recordOdometerEvent(uint32_t now, uint32_t raw) {
   if (wallTime >= 1700000000LL && wallTime <= UINT32_MAX)
     event.utcSeconds = static_cast<uint32_t>(wallTime);
   event.odometerRaw = raw;
+  event.engineHoursValid = capturedEngineHoursMs && now-capturedEngineHoursMs<=ENGINE_HOURS_FRESH_MS && capturedEngineHoursRaw<0xFB000000UL;
+  event.engineHoursRaw = capturedEngineHoursRaw;
   event.fuelValid = lifespanFuelFresh(now);
   if (event.fuelValid) event.fuelRaw = cumulativeAnchors.fuelRaw;
   storage_log::submitOdometer(event);
@@ -4924,6 +4939,13 @@ static void invalidateEngineReading(EngineParam param) {
 }
 
 static void decodeSelectedEngineFrame(uint32_t pgn, const twai_message_t &msg) {
+  if (pgn == FEE5) {
+    if (!msg.rtr && msg.data_length_code == 8) {
+      const uint32_t raw=readLe32(msg.data);
+      if(raw<0xFB000000UL){capturedEngineHoursRaw=raw;capturedEngineHoursMs=millis();}
+      else {capturedEngineHoursRaw=UINT32_MAX;capturedEngineHoursMs=0;}
+    } else {capturedEngineHoursRaw=UINT32_MAX;capturedEngineHoursMs=0;}
+  }
   if (currentPage != Page::Engine) return;
   const uint8_t *data = msg.data;
   uint8_t length = msg.data_length_code;
@@ -5873,6 +5895,7 @@ static bool engineReadingOld(EngineParam param, uint32_t now, uint32_t ageMs) {
 }
 
 static bool engineNeedsRequests(uint32_t now) {
+  if (!capturedEngineHoursMs || now-capturedEngineHoursMs>=ENGINE_HOURS_REQUEST_MS) return true;
   if (currentPage != Page::Engine) return false;
   return (engineParamSelected(EngineParam::CoolantTemp) && engineReadingOld(EngineParam::CoolantTemp, now, 1500)) ||
          (engineParamSelected(EngineParam::OilTemp) && engineReadingOld(EngineParam::OilTemp, now, 1500)) ||
@@ -5890,7 +5913,12 @@ static bool engineNeedsRequests(uint32_t now) {
 }
 
 static void pollEngineRequests(uint32_t now) {
-  if (currentPage != Page::Engine || !activeRequests || !ecmSeen || now - lastEcmMs > 3000) return;
+  if (!activeRequests || !ecmSeen || now - lastEcmMs > 3000) return;
+  if (!lastEngineHoursRequestMs || now-lastEngineHoursRequestMs>=ENGINE_HOURS_REQUEST_MS) {
+    lastEngineHoursRequestMs=now;
+    if(requestPgn(FEE5))++engineRequestCount;
+  }
+  if (currentPage != Page::Engine) return;
   bool needTemp = (engineParamSelected(EngineParam::CoolantTemp) && engineReadingOld(EngineParam::CoolantTemp, now, 1500)) ||
                   (engineParamSelected(EngineParam::OilTemp) && engineReadingOld(EngineParam::OilTemp, now, 1500));
   if (needTemp && now - lastEngineTempRequestMs >= ENGINE_SLOW_REQUEST_MS) {
@@ -5942,12 +5970,7 @@ static void pollEngineRequests(uint32_t now) {
     lastElectricalRequestMs = now;
     if (requestPgn(FEF7)) ++engineRequestCount;
   }
-  if (engineParamSelected(EngineParam::EngineHours) &&
-      (!lastEngineHoursRequestMs ||
-       now - lastEngineHoursRequestMs >= ENGINE_HOURS_REQUEST_MS)) {
-    lastEngineHoursRequestMs = now;
-    if (requestPgn(FEE5)) ++engineRequestCount;
-  }
+
 }
 
 static bool validTripCounter(const TripCounter &counter) {
@@ -9739,6 +9762,7 @@ void setup() {
   diagnosticServer.on("/diag/log/odometer", HTTP_GET, sendOdometerLogChunk);
   diagnosticServer.on("/diag/log/trip-last", HTTP_GET, sendLatestTripRecord);
   diagnosticServer.on("/diag/log/tyre-last", HTTP_GET, sendLatestTyreRecord);
+  diagnosticServer.on("/diag/telemetry", HTTP_GET, sendTelemetryDiagnostics);
   diagnosticServer.on("/diag/tyre-sync", HTTP_GET, sendTyreSyncDiagnostics);
   diagnosticServer.on("/diag/tyre-sync/config", HTTP_POST, configureTyreSync);
   diagnosticServer.on("/diag/select-can", HTTP_POST, reassertCanSelector);
