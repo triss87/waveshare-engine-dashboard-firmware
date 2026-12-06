@@ -2,6 +2,11 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.61.0 — 2026-12-06
+
+- In individual tyre folders, calculate an estimated fitting odometer for older active tyre records that lack an exact NEW snapshot: current live ECM odometer minus that tyre's unrounded travelled distance. Label it CALC FIT ODO so it cannot be mistaken for a captured reading.
+- Show the estimate only with a fresh validated ECM odometer and trustworthy tyre distance continuity. Refresh the folder when odometer freshness changes. Exact stored FITTED ODO readings for newer tyres retain priority and no tyre records are rewritten.
+
 ## 0.60.0 — 2026-12-06
 
 - Give the shared touch buttons a raised rim and replace the small Back glyph with a clear left arrow and BACK label without changing touch targets.

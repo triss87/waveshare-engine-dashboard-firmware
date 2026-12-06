@@ -49,7 +49,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.60.0";
+static constexpr char APP_VERSION[] = "0.61.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -2736,6 +2736,23 @@ static bool tyreDistanceTrusted() {
   return tyre_state::distanceContinuity(tripExtras.longTerm.km);
 }
 
+static bool tyreOdometerReady(uint32_t now);
+
+// Older tyre records have a virtual-distance fit baseline but no captured
+// ECM odometer. Derive a clearly marked estimate from the same unrounded
+// travelled distance shown in this folder, only while the ECM odo is fresh.
+static bool calculatedTyreFittedOdometer(uint8_t slot, double &km) {
+  if (!tyre_state::active(slot) || !tyreDistanceTrusted() ||
+      !tyreOdometerReady(millis())) return false;
+  const double currentKm = double(cumulativeAnchors.distanceRaw) * 0.005;
+  const double travelled = tyre_state::travelledKm(slot, tripExtras.longTerm.km);
+  const double estimated = currentKm - travelled;
+  if (!isfinite(estimated) || estimated < 0.0 || estimated > currentKm)
+    return false;
+  km = estimated;
+  return true;
+}
+
 static bool tyreLifeExpired(uint8_t slot) {
   if (!tyre_state::active(slot) || !tyreDistanceTrusted()) return false;
   const uint32_t limit = tyre_state::lifeKm(tyreLifeGroup(tyreAxle(slot)));
@@ -3158,8 +3175,7 @@ static void drawTyreDetailStatic() {
   drawText(210, 169, label, 2, WHITE);
   drawText(210, 207, tyrePosition(selectedTyre), 3, WHITE);
   drawText(210, 239, !tyreDistanceTrusted() ? "DISTANCE DATA UNAVAILABLE" :
-           lastDistanceValidMs && millis() - lastDistanceValidMs <= CUMULATIVE_FRESH_MS &&
-           !distanceBootCandidate ? "DISTANCE LIVE" : "DISTANCE LAST KNOWN",
+           tyreOdometerReady(millis()) ? "DISTANCE LIVE" : "DISTANCE LAST KNOWN",
            1, tyreDistanceTrusted() ? MUTED : AMBER);
   fillRoundRect(42, 274, 350, 78, 7, inset);
   fillRoundRect(406, 274, 352, 78, 7, inset);
@@ -3189,12 +3205,27 @@ static void drawTyreDetailStatic() {
     drawText(62, 328, "SELECT THIS POSITION, THEN TAP NEW", 1, MUTED);
   }
   if (tyre_state::ready() && tyre_state::active(selectedTyre)) {
-    drawText(426, 284, "FITTED ODO", 2, MUTED);
     uint32_t fittedRaw = 0;
     if (tyre_state::fittedOdometerRaw(selectedTyre, fittedRaw)) {
+      drawText(426, 284, "FITTED ODO", 2, MUTED);
       snprintf(label, sizeof(label), "%.3f KM", double(fittedRaw) * 0.005);
       drawText(426, 316, label, 3, WHITE);
-    } else drawText(426, 316, "-- KM", 3, MUTED);
+    } else {
+      drawText(426, 284, "CALC FIT ODO", 2, MUTED);
+      double estimatedKm = 0;
+      if (calculatedTyreFittedOdometer(selectedTyre, estimatedKm)) {
+        snprintf(label, sizeof(label), "%.3f KM", estimatedKm);
+        drawText(426, 316, label, 3, WHITE);
+        drawText(426, 340, "ESTIMATE FROM LIVE ECM ODO", 1, MUTED);
+      } else {
+        drawText(426, 316, "-- KM", 3, MUTED);
+        drawText(426, 340, !tyreDistanceTrusted() ?
+                 "DISTANCE DATA UNAVAILABLE" :
+                 !tyreOdometerReady(millis()) ?
+                 "WAIT FOR LIVE ECM ODO" : "ODO HISTORY MISMATCH",
+                 1, AMBER);
+      }
+    }
   }
 }
 
@@ -3844,6 +3875,15 @@ static void drawLive() {
   if (tyreDistancePage && lastTyreDrawKm >= 0.0 &&
       fabs(tripExtras.longTerm.km - lastTyreDrawKm) >= tyreRedrawStepKm)
     pageNeedsRedraw = true;
+  static int8_t lastCalculatedFitOdoFresh = -1;
+  uint32_t storedFitRaw = 0;
+  if (currentPage == Page::TyreDetail && tyre_state::ready() &&
+      tyre_state::active(selectedTyre) &&
+      !tyre_state::fittedOdometerRaw(selectedTyre, storedFitRaw)) {
+    const int8_t fresh = tyreOdometerReady(millis()) ? 1 : 0;
+    if (lastCalculatedFitOdoFresh != fresh) pageNeedsRedraw = true;
+    lastCalculatedFitOdoFresh = fresh;
+  } else lastCalculatedFitOdoFresh = -1;
   static int8_t lastDefEntryOdoFresh = -1;
   if (currentPage == Page::DefRefill && !defRefillCompleted &&
       defIntent.version != 1) {
