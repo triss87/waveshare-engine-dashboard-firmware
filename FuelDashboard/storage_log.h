@@ -227,6 +227,13 @@ struct OdometerEvent {
   bool engineHoursValid;
 };
 
+constexpr uint32_t kServiceHeaderBytes=24;
+constexpr uint32_t kServiceRecordBytes=96;
+struct ServiceRecord {
+  uint32_t sequence,utcSeconds,uptimeMs,kind;
+  uint32_t lastDateYmd[5],lastOdoKm[5],dueOdoKm[5];
+};
+
 struct Stats {
   uint32_t written;
   uint32_t dropped;
@@ -246,6 +253,8 @@ struct Stats {
   uint32_t defFileBytes; // Cached size, including the 16-byte header.
   bool tyreFileReady; // Valid /logs/tyredata.bin header and tail.
   uint32_t tyreFileBytes; // Cached size, including the 16-byte header.
+  bool serviceFileReady;
+  uint32_t serviceFileBytes,serviceLastSequence;
   bool telemetryFileReady;
   uint32_t telemetryFileBytes;
   uint32_t telemetryFirstOdometerSequence;
@@ -278,6 +287,7 @@ ReadResult readOdometerChunk(uint32_t offset, uint8_t *output);
 // TEL1: 24-byte device-bound header, 32-byte CRC records carrying
 // sequence, UTC, odometer, fuel, uptime, raw engine hours, ODO1 index, CRC.
 ReadResult readTelemetryChunk(uint32_t offset, uint8_t *output);
+ReadResult readServiceRecordAt(uint32_t offset,uint8_t *output);
 // Reads only the final fixed-size trip entry. No directory or file scan;
 // caller sends bytes after the SD mutex has been released.
 ReadResult readLatestTripRecord(uint8_t *output);

@@ -1,6 +1,9 @@
 #include "maintenance_state.h"
 
 #include <Preferences.h>
+#include "storage_log.h"
+#include <time.h>
+#include <atomic>
 
 #include <stddef.h>
 #include <string.h>
@@ -21,8 +24,9 @@ static_assert(sizeof(Record) == 72, "Maintenance record layout changed");
 
 static Preferences preferences;
 static Record state = {};
+static portMUX_TYPE stateLock=portMUX_INITIALIZER_UNLOCKED;
 static bool initAttempted = false;
-static Result storageStatus = Result::StorageUnavailable;
+static std::atomic<Result> storageStatus{Result::StorageUnavailable};
 
 static bool validDate(uint32_t ymd) {
   if (ymd == 0) return true;
@@ -62,10 +66,37 @@ static bool validRecord(const Record &record) {
   return true;
 }
 
+// Alternate metadata slots are written before the service state commit.
+// A failed future edit cannot destroy the current state's log identity.
+struct LogMetadata {uint32_t sequence,stateCrc,utcSeconds,uptimeMs,kind,crc;};
+static_assert(sizeof(LogMetadata)==24,"Service log metadata layout changed");
+static LogMetadata activeMetadata={};
+static uint32_t metadataChecksum(const LogMetadata &m){
+ uint32_t crc=UINT32_MAX;const uint8_t *bytes=reinterpret_cast<const uint8_t*>(&m);
+ for(unsigned i=0;i<20;++i){crc^=bytes[i];for(unsigned b=0;b<8;++b)crc=(crc>>1)^((crc&1)?0xEDB88320UL:0);}
+ return ~crc;
+}
+static const char *metadataKey(uint32_t sequence){return sequence&1?"logmeta1":"logmeta0";}
+static bool saveMetadata(const LogMetadata &m){
+ const char *key=metadataKey(m.sequence);if(preferences.putBytes(key,&m,sizeof(m))!=sizeof(m))return false;
+ LogMetadata check={};return preferences.getBytesLength(key)==sizeof(check)&&preferences.getBytes(key,&check,sizeof(check))==sizeof(check)&&memcmp(&check,&m,sizeof(m))==0;
+}
+static LogMetadata metadataFor(const Record &record,bool edit){
+ LogMetadata m={};m.sequence=record.sequence;m.stateCrc=record.crc32;m.kind=edit?1:2;
+ if(edit){const time_t now=time(nullptr);if(now>=1700000000LL&&now<=UINT32_MAX)m.utcSeconds=now;m.uptimeMs=millis();}
+ m.crc=metadataChecksum(m);return m;
+}
+static bool loadMetadata(const Record &record,LogMetadata &m){
+ const char *key=metadataKey(record.sequence);
+ if(preferences.getBytesLength(key)==sizeof(m)&&preferences.getBytes(key,&m,sizeof(m))==sizeof(m)&&m.sequence==record.sequence&&m.stateCrc==record.crc32&&m.crc==metadataChecksum(m)&&(m.kind==1||m.kind==2))return true;
+ m=metadataFor(record,false);return saveMetadata(m);
+}
+
 // The NVS write and readback must both succeed before this record becomes
 // active in RAM. A failed write blocks further edits until the next boot.
-static Result writeVerified(const Record &candidate) {
+static Result writeVerified(const Record &candidate,const LogMetadata &metadata) {
   if (!validRecord(candidate)) return Result::Corrupt;
+  if(!saveMetadata(metadata)){storageStatus=Result::SaveFailed;return storageStatus;}
   if (preferences.putBytes("record", &candidate, sizeof(candidate)) !=
       sizeof(candidate)) {
     storageStatus = Result::SaveFailed;
@@ -80,7 +111,10 @@ static Result writeVerified(const Record &candidate) {
     storageStatus = Result::SaveFailed;
     return storageStatus;
   }
+  portENTER_CRITICAL(&stateLock);
   state = candidate;
+  activeMetadata=metadata;
+  portEXIT_CRITICAL(&stateLock);
   return Result::Ok;
 }
 
@@ -88,16 +122,27 @@ static Result setValue(uint8_t item, uint32_t value,
                        uint32_t Entry::*field) {
   if (storageStatus != Result::Ok) return storageStatus;
   if (state.items[item].*field == value) return Result::Ok;
+  const auto log=storage_log::stats();
+  if(!log.running||!log.startupComplete||!log.serviceFileReady)return Result::LogUnavailable;
+  if(log.serviceLastSequence!=state.sequence)return Result::LogPending;
+  if(state.sequence==UINT32_MAX)return Result::SaveFailed;
   Record candidate = state;
   candidate.items[item].*field = value;
   candidate.version = kVersion;
   candidate.sequence = state.sequence + 1;
   if (candidate.sequence == 0) candidate.sequence = 1;
   candidate.crc32 = checksum(candidate);
-  return writeVerified(candidate);
+  return writeVerified(candidate,metadataFor(candidate,true));
 }
 
 }  // namespace
+
+bool validEntry(const Entry &entry){return validDate(entry.lastDateYmd)&&validOdometer(entry.lastOdoKm)&&validOdometer(entry.dueOdoKm);}
+bool snapshot(Snapshot &out){
+ if(!ready())return false;
+ portENTER_CRITICAL(&stateLock);out.sequence=state.sequence;out.utcSeconds=activeMetadata.utcSeconds;out.uptimeMs=activeMetadata.uptimeMs;out.kind=activeMetadata.kind;memcpy(out.items,state.items,sizeof(out.items));portEXIT_CRITICAL(&stateLock);
+ return out.sequence!=0;
+}
 
 bool begin() {
   if (initAttempted) return ready();
@@ -109,7 +154,7 @@ bool begin() {
     blank.sequence = 1;
     blank.crc32 = checksum(blank);
     storageStatus = Result::Ok;
-    return writeVerified(blank) == Result::Ok;
+    return writeVerified(blank,metadataFor(blank,false)) == Result::Ok;
   }
   if (preferences.getBytesLength("record") != sizeof(Record)) {
     storageStatus = Result::Corrupt;
@@ -121,7 +166,11 @@ bool begin() {
     storageStatus = Result::Corrupt;
     return false;
   }
+  LogMetadata metadata={};if(!loadMetadata(loaded,metadata)){storageStatus=Result::SaveFailed;return false;}
+  portENTER_CRITICAL(&stateLock);
   state = loaded;
+  activeMetadata=metadata;
+  portEXIT_CRITICAL(&stateLock);
   storageStatus = Result::Ok;
   return true;
 }

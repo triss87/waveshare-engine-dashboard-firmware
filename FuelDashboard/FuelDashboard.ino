@@ -50,7 +50,7 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.63.0";
+static constexpr char APP_VERSION[] = "0.64.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -4408,6 +4408,14 @@ static bool tyreSyncSetupScreenOpen() {
          (currentPage == Page::Connections || currentPage == Page::TyreSyncPair);
 }
 
+static void sendMaintenanceDiagnostics(){
+ maintenance_state::Snapshot state={};const auto log=storage_log::stats();
+ if(!maintenance_state::snapshot(state)){diagnosticServer.send(503,"application/json","{\"error\":\"Service storage unavailable\"}");return;}
+ char body[1024];size_t used=snprintf(body,sizeof(body),"{\"sequence\":%lu,\"log_ready\":%s,\"log_sequence\":%lu,\"log_bytes\":%lu,\"items\":[",static_cast<unsigned long>(state.sequence),log.serviceFileReady?"true":"false",static_cast<unsigned long>(log.serviceLastSequence),static_cast<unsigned long>(log.serviceFileBytes));
+ for(unsigned i=0;i<5;++i)used+=snprintf(body+used,sizeof(body)-used,"%s{\"id\":%u,\"lastDateYmd\":%lu,\"lastOdoKm\":%lu,\"dueOdoKm\":%lu}",i?",":"",i,static_cast<unsigned long>(state.items[i].lastDateYmd),static_cast<unsigned long>(state.items[i].lastOdoKm),static_cast<unsigned long>(state.items[i].dueOdoKm));
+ snprintf(body+used,sizeof(body)-used,"]}");diagnosticServer.sendHeader("Cache-Control","no-store");diagnosticServer.send(200,"application/json",body);
+}
+
 static void sendTelemetryDiagnostics() {
   const auto log=storage_log::stats();
   const uint32_t now=millis();
@@ -7508,7 +7516,10 @@ static void finishMaintenanceSave(maintenance_state::Result result) {
     openPage(Page::MaintenanceDetail);
     return;
   }
-  const char *message = result == maintenance_state::Result::InvalidValue ?
+  const char *message = result == maintenance_state::Result::LogPending ?
+      "SAVING PREVIOUS CHANGE - TRY AGAIN" :
+      result == maintenance_state::Result::LogUnavailable ? "SERVICE LOG UNAVAILABLE" :
+      result == maintenance_state::Result::InvalidValue ?
       "INVALID DATE OR ODOMETER" :
       result == maintenance_state::Result::SaveFailed ?
       "SAVE FAILED - TRY AGAIN" : "SERVICE STORAGE UNAVAILABLE";
@@ -10001,6 +10012,7 @@ void setup() {
   diagnosticServer.on("/diag/log/odometer", HTTP_GET, sendOdometerLogChunk);
   diagnosticServer.on("/diag/log/trip-last", HTTP_GET, sendLatestTripRecord);
   diagnosticServer.on("/diag/log/tyre-last", HTTP_GET, sendLatestTyreRecord);
+  diagnosticServer.on("/diag/maintenance", HTTP_GET, sendMaintenanceDiagnostics);
   diagnosticServer.on("/diag/telemetry", HTTP_GET, sendTelemetryDiagnostics);
   diagnosticServer.on("/diag/tyre-sync", HTTP_GET, sendTyreSyncDiagnostics);
   diagnosticServer.on("/diag/tyre-sync/config", HTTP_POST, configureTyreSync);

@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.64.0 — 2026-12-07
+
+- Add a device-bound servicedata.bin activity journal with fixed 96-byte CRC snapshots covering A, B, C, transmission and differential records. Save alternating verified log metadata before each NVS state commit so a snapshot retains the same identity across power loss or SD recovery; retain the existing maintenance NVS record layout.
+- Capture the existing records once at startup/recovery and append only for changed service details. Hold subsequent edits until the previous state has reached the SD journal. SD and HTTPS work run in background tasks; the main display/CAN loop does not wait for them.
+- Send service snapshots through the existing HTTPS connection and credential with exact durable acknowledgements and ordered retry. No new pairing or idle Internet polling is required. The website uses the earliest entered due odometer and the latest received odometer, with all five records under More details.
+
 ## 0.63.0 — 2026-12-07
 
 - Add a third four-slot Home page with a Maintenance folder. Its A, B, C, transmission and differential records each allow a last service date, last service odometer and next due odometer to be entered on the LCD.

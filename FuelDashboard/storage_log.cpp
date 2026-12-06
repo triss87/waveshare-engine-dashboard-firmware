@@ -1,4 +1,6 @@
 #include "storage_log.h"
+#include "maintenance_state.h"
+#include <time.h>
 
 #include <Arduino.h>
 #include <Preferences.h>
@@ -1433,6 +1435,140 @@ bool serviceTelemetry() {
   return nextOdo==odoCount;
 }
 
+constexpr char kServicePath[]="/logs/servicedata.bin";
+constexpr char kVfsServicePath[]="/sdcard/logs/servicedata.bin";
+void setServiceFileState(bool ready,uint32_t bytes,uint32_t sequence){
+ portENTER_CRITICAL(&statsLock);counters.serviceFileReady=ready;counters.serviceFileBytes=bytes;counters.serviceLastSequence=sequence;portEXIT_CRITICAL(&statsLock);
+}
+void encodeServiceRecord(const ServiceRecord &record,uint8_t *out){
+ memset(out,0,kServiceRecordBytes);putLe32(out,record.sequence);putLe32(out+4,record.utcSeconds);putLe32(out+8,record.uptimeMs);putLe32(out+12,record.kind);
+ for(unsigned i=0;i<5;++i){putLe32(out+16+i*12,record.lastDateYmd[i]);putLe32(out+20+i*12,record.lastOdoKm[i]);putLe32(out+24+i*12,record.dueOdoKm[i]);}
+ putLe32(out+92,recordCrc32(out,92));
+}
+bool validServiceRecord(const uint8_t *record){
+ if(!getLe32(record)||getLe32(record+92)!=recordCrc32(record,92)||(getLe32(record+12)!=1&&getLe32(record+12)!=2))return false;
+ for(unsigned i=76;i<92;++i)if(record[i])return false;
+ for(unsigned i=0;i<5;++i){maintenance_state::Entry entry={getLe32(record+16+i*12),getLe32(record+20+i*12),getLe32(record+24+i*12)};if(!maintenance_state::validEntry(entry))return false;}
+ return true;
+}
+bool validateOrCreateServiceFile(uint32_t &bytes, uint32_t &lastSequence) {
+  bytes = 0;
+  lastSequence = 0;
+  const uint64_t deviceId = ESP.getEfuseMac();
+  if (!deviceId) { countFailure(); return false; }
+  if (!SD.exists(kServicePath)) {
+    File created = SD.open(kServicePath, FILE_WRITE);
+    if (!created) { countFailure(); return false; }
+    uint8_t header[kServiceHeaderBytes] = {};
+    putLe32(header, 0x31565253U);
+    putLe32(header + 4, 1U);
+    putLe32(header + 8, kServiceRecordBytes);
+    putLe64(header + 16, deviceId);
+    const bool wrote = created.write(header, sizeof(header)) == sizeof(header);
+    created.flush();
+    created.close();
+    if (!wrote) { countFailure(); return false; }
+  }
+  File reader = SD.open(kServicePath, FILE_READ);
+  if (!reader) { countFailure(); return false; }
+  const size_t size = reader.size();
+  uint8_t header[kServiceHeaderBytes];
+  const bool valid = size >= kServiceHeaderBytes && size <= UINT32_MAX &&
+      reader.read(header, sizeof(header)) == sizeof(header) &&
+      getLe32(header) == 0x31565253U &&
+      getLe32(header + 4) == 1U &&
+      getLe32(header + 8) == kServiceRecordBytes &&
+      getLe32(header + 12) == 0 &&
+      getLe64(header + 16) == deviceId;
+  reader.close();
+  if (!valid) { countFailure(); return false; }
+
+  uint32_t aligned = static_cast<uint32_t>(size);
+  aligned -= (aligned - kServiceHeaderBytes) % kServiceRecordBytes;
+  if (aligned != size && ::truncate(kVfsServicePath, aligned) != 0) {
+    countFailure();
+    return false;
+  }
+  reader = SD.open(kServicePath, FILE_READ);
+  const bool sizeOk = reader && reader.size() == aligned;
+  uint8_t tail[kServiceRecordBytes];
+  const bool tailOk = sizeOk &&
+      (aligned == kServiceHeaderBytes ||
+       (reader.seek(aligned - kServiceRecordBytes) &&
+        reader.read(tail, sizeof(tail)) == sizeof(tail) &&
+        validServiceRecord(tail)));
+  if (reader) reader.close();
+  if (!tailOk) { countFailure(); return false; }
+  bytes = aligned;
+  if (aligned > kServiceHeaderBytes)
+    lastSequence = getLe32(tail + kTyreSequenceOffset);
+  return true;
+}
+bool writeService(const ServiceRecord &record) {
+  CardGuard card;
+  if (!card.held) return false;
+  uint32_t size = 0;
+  uint32_t lastSequence = 0;
+  if (!validateOrCreateServiceFile(size, lastSequence)) {
+    setServiceFileState(false, 0, 0);
+    return false;
+  }
+  setServiceFileState(true, size, lastSequence);
+  uint8_t encoded[kServiceRecordBytes];
+  encodeServiceRecord(record, encoded);
+  if (size > kServiceHeaderBytes) {
+    if (record.sequence < lastSequence) return false;
+    if (record.sequence == lastSequence) {
+      File reader = SD.open(kServicePath, FILE_READ);
+      uint8_t tail[kServiceRecordBytes];
+      const bool read = reader && reader.seek(size - kServiceRecordBytes) &&
+          reader.read(tail, sizeof(tail)) == sizeof(tail);
+      if (reader) reader.close();
+      if (!read) { countFailure(); return false; }
+      return memcmp(tail, encoded, sizeof(tail)) == 0 ?
+          true : false;
+    }
+  }
+  if (size > UINT32_MAX - kServiceRecordBytes) {
+    countFailure();
+    return false;
+  }
+  File writer = SD.open(kServicePath, FILE_APPEND);
+  if (!writer) { countFailure(); return false; }
+  const bool wrote = writer.size() == size &&
+      writer.write(encoded, sizeof(encoded)) == sizeof(encoded);
+  writer.flush();
+  writer.close();
+  if (!wrote) { countFailure(); return false; }
+  // A flushed append is acknowledged only after a bounded tail readback.
+  File verify = SD.open(kServicePath, FILE_READ);
+  uint8_t tail[kServiceRecordBytes];
+  const bool verified = verify && verify.size() == size + kServiceRecordBytes &&
+      verify.seek(size) && verify.read(tail, sizeof(tail)) == sizeof(tail) &&
+      memcmp(tail, encoded, sizeof(tail)) == 0;
+  if (verify) verify.close();
+  if (!verified) { countFailure(); return false; }
+  setServiceFileState(true, size + kServiceRecordBytes, record.sequence);
+  countWritten();
+  return true;
+}
+void processServiceLog(){
+ static bool pending=false;static ServiceRecord record={};static uint32_t retryAt=0;
+ if(retryAt && static_cast<int32_t>(millis()-retryAt)<0)return;
+ retryAt=millis()+1000;
+ if(!pending){
+  maintenance_state::Snapshot state={};if(!maintenance_state::snapshot(state))return;
+  uint32_t last;bool ready;portENTER_CRITICAL(&statsLock);last=counters.serviceLastSequence;ready=counters.serviceFileReady;portEXIT_CRITICAL(&statsLock);
+  if(!ready){CardGuard card;uint32_t bytes=0,sequence=0;if(!card.held||!validateOrCreateServiceFile(bytes,sequence))return;setServiceFileState(true,bytes,sequence);last=sequence;}
+  if(last==state.sequence){retryAt=0;return;}
+  if(last>state.sequence)return;
+  record={};record.sequence=state.sequence;record.kind=state.kind;record.uptimeMs=state.uptimeMs;record.utcSeconds=state.utcSeconds;
+  for(unsigned i=0;i<5;++i){record.lastDateYmd[i]=state.items[i].lastDateYmd;record.lastOdoKm[i]=state.items[i].lastOdoKm;record.dueOdoKm[i]=state.items[i].dueOdoKm;}
+  pending=true;
+ }
+ if(writeService(record)){pending=false;retryAt=0;}
+}
+
 void writeOdometer(const OdometerEvent &event) {
   CardGuard card;
   if (!card.held) { countDropped(true); return; }
@@ -1846,6 +1982,7 @@ void writerTask(void *) {
   if (cleanupComplete) {
     while (!stopRequested.load() || uxQueueMessagesWaiting(sampleQueue) > 0 ||
            hasActiveTrip() || hasActiveDef() || hasActiveTyre()) {
+      processServiceLog();
       if (!serviceTelemetry()) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
       TripRecord tripRecord;
       if (takePendingTrip(tripRecord))
@@ -1902,6 +2039,7 @@ void writerTask(void *) {
     }
   }
   setStartupComplete(false);
+  setServiceFileState(false,0,0);
   publishTelemetry(false,0,0);
   setTripFileState(false, 0);
   setDefFileState(false, 0);
@@ -2185,6 +2323,15 @@ ReadResult readTelemetryChunk(uint32_t offset, uint8_t *output) {
   result.bytesRead=remaining<512?remaining:512;
   const bool ok=file.seek(offset)&&file.read(output,result.bytesRead)==result.bytesRead;file.close();
   result.status=ok?ReadStatus::Ok:ReadStatus::IoError;return result;
+}
+
+ReadResult readServiceRecordAt(uint32_t offset,uint8_t *output){
+ ReadResult result={ReadStatus::NotReady,0,0};if(!output||!isRunning.load()||stopRequested.load()||offset<24||(offset-24)%96)return result;
+ CardGuard card(pdMS_TO_TICKS(20));if(!card.held){result.status=ReadStatus::Busy;return result;}
+ bool ready;uint32_t bytes;portENTER_CRITICAL(&statsLock);ready=counters.serviceFileReady;bytes=counters.serviceFileBytes;portEXIT_CRITICAL(&statsLock);
+ if(!ready)return result;result.fileBytes=bytes;if(offset>=bytes){result.status=ReadStatus::OutOfRange;return result;}
+ File file=SD.open(kServicePath,FILE_READ);if(!file)return result;const bool ok=file.seek(offset)&&file.read(output,96)==96&&validServiceRecord(output);file.close();
+ result.bytesRead=ok?96:0;result.status=ok?ReadStatus::Ok:ReadStatus::IoError;return result;
 }
 
 ReadResult readLatestTripRecord(uint8_t *output) {

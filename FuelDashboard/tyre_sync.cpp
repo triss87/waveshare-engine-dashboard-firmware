@@ -474,6 +474,32 @@ void stepTelemetry(const ConfigBlob &config,const char *deviceId,uint32_t genera
   }else if(code==409)checked=false;
 }
 
+void stepService(const ConfigBlob &config,const char *deviceId,uint32_t generation){
+ static uint32_t activeGeneration=0,syncedBytes=24,retryAt=0;
+ static uint8_t record[storage_log::kServiceRecordBytes];
+ if(activeGeneration!=generation){activeGeneration=generation;syncedBytes=24;retryAt=0;}
+ if(retryAt&&static_cast<int32_t>(millis()-retryAt)<0)return;
+ const auto log=storage_log::stats();
+ if(!log.running||!log.startupComplete||!log.serviceFileReady||log.serviceFileBytes<=24||log.serviceFileBytes==syncedBytes)return;
+ retryAt=millis()+kRetryMs;
+ ResponseHeaders checkpoint;int32_t code=0;uint32_t sequence=0,checksum=0;
+ if(!request(config,deviceId,"/api/service/checkpoint",nullptr,checkpoint,code)||code!=200||!parseDecimalHeader(String(checkpoint.sequence),sequence)||!parseDecimalHeader(String(checkpoint.crc),checksum))return;
+ if(!generationCurrent(generation)||(!sequence&&checksum))return;
+ uint32_t offset=24;
+ if(sequence){
+  uint32_t low=0,high=(log.serviceFileBytes-24)/96;bool found=false;
+  while(low<high){const uint32_t mid=low+(high-low)/2;const auto read=storage_log::readServiceRecordAt(24+mid*96,record);if(read.status!=storage_log::ReadStatus::Ok)return;
+   const uint32_t current=readLe32(record);if(current==sequence){if(readLe32(record+92)!=checksum)return;offset=24+(mid+1)*96;found=true;break;}if(current<sequence)low=mid+1;else high=mid;
+  }
+  if(!found)return;
+ }
+ if(offset>=log.serviceFileBytes){syncedBytes=offset;retryAt=0;return;}
+ const auto read=storage_log::readServiceRecordAt(offset,record);if(read.status!=storage_log::ReadStatus::Ok)return;
+ const uint32_t expected=readLe32(record),crc=readLe32(record+92);
+ ResponseHeaders ack;uint32_t ackSequence=0,ackCrc=0;
+ if(request(config,deviceId,"/api/service/events",record,ack,code,96)&&(code==200||code==201)&&parseDecimalHeader(String(ack.sequence),ackSequence)&&parseDecimalHeader(String(ack.crc),ackCrc)&&ackSequence==expected&&ackCrc==crc&&generationCurrent(generation)){syncedBytes=offset+96;retryAt=0;}
+}
+
 void worker(void *) {
   static uint8_t record[storage_log::kTyreRecordBytes];
   static uint8_t prior[storage_log::kTyreRecordBytes];
@@ -520,6 +546,7 @@ void worker(void *) {
     }
     char deviceId[17];
     deviceIdText(deviceId);
+    stepService(config, deviceId, generation);
     stepOdometer(config, deviceId, generation);
     stepTelemetry(config, deviceId, generation);
     const storage_log::Stats log = storage_log::stats();

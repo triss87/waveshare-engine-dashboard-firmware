@@ -1,5 +1,9 @@
 # Waveshare 7-inch engine dashboard
 
+## Service log upload (v0.64.0)
+
+Each saved maintenance edit creates a fixed 96-byte SRV1 snapshot of all five entries on the SD worker. A one-time recovery snapshot includes the existing NVS values. Stable alternating NVS metadata preserves record identity across power loss; subsequent edits wait for SD catch-up. Existing NVS layout and saved website credential are retained. The background uploader sends pending records with exact device/sequence/CRC acknowledgements, retrying failures without idle service polling. Website service due and remaining distance use the entered due readings and latest uploaded odometer; More details displays all five entries. No service intervals are assumed. Hardware upload and touch/persistence verification await installation; see releases/v0.64.0/TEST_RECORD.md.
+
 ## Engine-hours upload (v0.62.0)
 
 The ECM FEE5/SPN247 raw engine-hours count is requested every 10 seconds independently of the Engine page and is captured with each new kilometre event when no more than 20 seconds old. The raw count converts at 0.05 h/bit. Unavailable/stale data is recorded as unavailable, never fabricated as zero.
@@ -11,7 +15,7 @@ The existing uploader finishes older ODO1 history through the legacy endpoint an
 
 Target: Waveshare ESP32-S3-Touch-LCD-7 (800×480, 8 MB flash), CAN connected to the 250 kbps engine backbone.
 
-Current firmware version: **v0.59.0**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. Engine Hours is selectable in the Engine parameter picker. Tyre and odometer logs upload through the configured website connection. See `releases/v0.59.0/TEST_RECORD.md` for build and on-device verification.
+Current firmware version: **v0.64.0**. The 800×480 LCD retains its SD odometer and trip logs, CAN trip counters, and OTA updater. Engine Hours is selectable in the Engine parameter picker. Tyre and odometer logs upload through the configured website connection. See `releases/v0.59.0/TEST_RECORD.md` for build and on-device verification.
 
 The detailed sections below document earlier 800×480 releases and may describe screens that have since changed. The current source and v0.56.0 release record take precedence for the present interface.
 

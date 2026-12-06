@@ -21,8 +21,13 @@ enum class Result : uint8_t {
   InvalidItem,
   InvalidValue,
   SaveFailed,
+  LogPending,
+  LogUnavailable,
 };
 
+struct Snapshot { uint32_t sequence,utcSeconds,uptimeMs,kind; Entry items[kItems]; };
+bool snapshot(Snapshot &out);
+bool validEntry(const Entry &entry);
 bool begin();
 bool ready();
 bool get(uint8_t item, Entry &entry);
