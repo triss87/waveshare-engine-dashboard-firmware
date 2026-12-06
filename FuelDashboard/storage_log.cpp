@@ -22,6 +22,8 @@ constexpr uint32_t kOdometerFlushIntervalMs = 1000;
 constexpr uint32_t kMaxLookupScanBytes = 5U * 1024U * 1024U;
 constexpr uint16_t kLookupChunkBytes = 1024U; // Whole 16-byte records only.
 constexpr uint32_t kMaxTripHistoryScanBytes = 5U * 1024U * 1024U;
+constexpr uint32_t kMaxDefHistoryScanBytes = 5U * 1024U * 1024U;
+constexpr uint16_t kDefHistoryChunkBytes = 8U * kDefRecordBytes;
 constexpr uint16_t kTripHistoryChunkRecords = 6U;
 constexpr uint16_t kTripHistoryChunkBytes =
     kTripHistoryChunkRecords * kTripRecordBytes; // 960 bytes per SD read.
@@ -36,9 +38,17 @@ constexpr char kBinaryPath[] = "/logs/odometer-v1.bin";
 constexpr char kVfsBinaryPath[] = "/sdcard/logs/odometer-v1.bin";
 constexpr char kTripPath[] = "/logs/tripdata.bin";
 constexpr char kVfsTripPath[] = "/sdcard/logs/tripdata.bin";
+constexpr char kDefPath[] = "/logs/defdata.bin";
+constexpr char kVfsDefPath[] = "/sdcard/logs/defdata.bin";
 constexpr char kTyrePath[] = "/logs/tyredata.bin";
 constexpr char kVfsTyrePath[] = "/sdcard/logs/tyredata.bin";
 constexpr uint32_t kTripRecordMagic = 0x31525054U; // Bytes "TPR1".
+constexpr uint32_t kDefRecordMagic = 0x31524544U; // Bytes "DER1".
+constexpr uint32_t kDefCrcOffset = kDefRecordBytes - 4U;
+constexpr uint32_t kMaxDefPumpMl = 10000000U; // 10,000 L per entry.
+constexpr uint64_t kMaxDefIntervalMl = 20000000ULL;
+constexpr uint32_t kMinDefFactorPpm = 500000U;
+constexpr uint32_t kMaxDefFactorPpm = 2000000U;
 constexpr uint32_t kTyreSequenceOffset = 0U;
 constexpr uint32_t kTyreActionOffset = 4U;
 constexpr uint32_t kTyreAffectedMaskOffset = 8U;
@@ -140,6 +150,65 @@ bool validTripRecord(const uint8_t *record) {
   return getLe32(record) == kTripRecordMagic &&
          getLe32(record + 4) != 0 &&
          getLe32(record + 156) == recordCrc32(record, 156);
+}
+
+bool validDefInput(const DefRecord &source) {
+  constexpr uint16_t kFlags = DefOdometerValid | DefPumpLitersValid |
+      DefUtcValid;
+  const bool pumpValid = source.flags & DefPumpLitersValid;
+  return source.id != 0 &&
+      (source.action == DefAction::FullRefill ||
+       source.action == DefAction::TopUp) &&
+      (source.flags & ~kFlags) == 0 &&
+      (!(source.flags & DefUtcValid) || source.utcSeconds != 0) &&
+      (!(source.flags & DefOdometerValid) ||
+       source.odometerRaw != UINT32_MAX) &&
+      source.rawUsedMl <= kMaxDefIntervalMl &&
+      source.factorPpm >= kMinDefFactorPpm &&
+      source.factorPpm <= kMaxDefFactorPpm &&
+      (pumpValid ? (source.pumpMl > 0 &&
+                    source.pumpMl <= kMaxDefPumpMl) :
+                   source.pumpMl == 0) &&
+      (source.action != DefAction::TopUp || pumpValid);
+}
+
+// 0 DER1, 4 ID, 8 action, 10 flags, 12 UTC, 16 raw odometer,
+// 20 uptime, 24 raw DEF interval mL (u64), 32 pump mL, 36 factor ppm,
+// 40..59 reserved zero, 60 CRC32 of bytes 0..59.
+void encodeDefRecord(const DefRecord &source, uint8_t *out) {
+  memset(out, 0, kDefRecordBytes);
+  putLe32(out, kDefRecordMagic);
+  putLe32(out + 4, source.id);
+  out[8] = static_cast<uint8_t>(source.action);
+  putLe16(out + 10, source.flags);
+  putLe32(out + 12, source.utcSeconds);
+  putLe32(out + 16, source.odometerRaw);
+  putLe32(out + 20, source.uptimeMs);
+  putLe64(out + 24, source.rawUsedMl);
+  putLe32(out + 32, source.pumpMl);
+  putLe32(out + 36, source.factorPpm);
+  putLe32(out + kDefCrcOffset, recordCrc32(out, kDefCrcOffset));
+}
+
+bool validDefRecord(const uint8_t *record) {
+  if (getLe32(record) != kDefRecordMagic ||
+      getLe32(record + kDefCrcOffset) !=
+          recordCrc32(record, kDefCrcOffset)) return false;
+  for (uint32_t i = 40; i < kDefCrcOffset; ++i)
+    if (record[i] != 0) return false;
+  if (record[9] != 0) return false;
+  DefRecord decoded = {};
+  decoded.id = getLe32(record + 4);
+  decoded.action = static_cast<DefAction>(record[8]);
+  decoded.flags = static_cast<uint16_t>(record[10]) |
+                  static_cast<uint16_t>(record[11]) << 8;
+  decoded.utcSeconds = getLe32(record + 12);
+  decoded.odometerRaw = getLe32(record + 16);
+  decoded.uptimeMs = getLe32(record + 20);
+  decoded.rawUsedMl = getLe64(record + 24);
+  decoded.pumpMl = getLe32(record + 32);
+  decoded.factorPpm = getLe32(record + 36);
+  return validDefInput(decoded);
 }
 
 bool validTyreAction(TyreAction action) {
@@ -257,6 +326,19 @@ struct LookupScan {
 LookupScan lookupScan = {};
 portMUX_TYPE tripHistoryLock = portMUX_INITIALIZER_UNLOCKED;
 TripFuelHistoryResult currentTripHistory = {TripFuelHistoryStatus::Idle};
+portMUX_TYPE defHistoryLock = portMUX_INITIALIZER_UNLOCKED;
+DefHistoryResult currentDefHistory = {DefHistoryStatus::Idle};
+
+struct DefHistoryScan {
+  bool active;
+  bool hasBaseline;
+  uint32_t cursor;
+  uint32_t lastId;
+  uint32_t pendingTopUps;
+  uint64_t pendingTopUpMl;
+  DefHistoryResult result;
+};
+DefHistoryScan defHistoryScan = {};
 
 struct PendingTopUp {
   uint32_t fuelRaw;
@@ -282,6 +364,9 @@ TripHistoryScan tripHistoryScan = {};
 portMUX_TYPE tripLock = portMUX_INITIALIZER_UNLOCKED;
 TripRecord requestedTrip = {};
 TripAppendResult currentTrip = {TripAppendStatus::Idle, 0};
+portMUX_TYPE defLock = portMUX_INITIALIZER_UNLOCKED;
+DefRecord requestedDef = {};
+DefAppendResult currentDef = {DefAppendStatus::Idle, 0};
 portMUX_TYPE tyreLock = portMUX_INITIALIZER_UNLOCKED;
 TyreRecord requestedTyre = {};
 TyreAppendResult currentTyre = {TyreAppendStatus::Idle, 0};
@@ -367,6 +452,13 @@ void setTripFileState(bool ready, uint32_t bytes) {
   portEXIT_CRITICAL(&statsLock);
 }
 
+void setDefFileState(bool ready, uint32_t bytes) {
+  portENTER_CRITICAL(&statsLock);
+  counters.defFileReady = ready;
+  counters.defFileBytes = bytes;
+  portEXIT_CRITICAL(&statsLock);
+}
+
 void setTyreFileState(bool ready, uint32_t bytes, uint32_t lastSequence) {
   portENTER_CRITICAL(&statsLock);
   counters.tyreFileReady = ready;
@@ -412,6 +504,39 @@ void finishTrip(uint32_t id, TripAppendStatus status) {
   if (currentTrip.id == id && currentTrip.status == TripAppendStatus::Writing)
     currentTrip.status = status;
   portEXIT_CRITICAL(&tripLock);
+}
+
+bool hasPendingDef() {
+  portENTER_CRITICAL(&defLock);
+  const bool pending = currentDef.status == DefAppendStatus::Pending;
+  portEXIT_CRITICAL(&defLock);
+  return pending;
+}
+
+bool hasActiveDef() {
+  portENTER_CRITICAL(&defLock);
+  const bool active = currentDef.status == DefAppendStatus::Pending ||
+                      currentDef.status == DefAppendStatus::Writing;
+  portEXIT_CRITICAL(&defLock);
+  return active;
+}
+
+bool takePendingDef(DefRecord &record) {
+  portENTER_CRITICAL(&defLock);
+  const bool pending = currentDef.status == DefAppendStatus::Pending;
+  if (pending) {
+    record = requestedDef;
+    currentDef.status = DefAppendStatus::Writing;
+  }
+  portEXIT_CRITICAL(&defLock);
+  return pending;
+}
+
+void finishDef(uint32_t id, DefAppendStatus status) {
+  portENTER_CRITICAL(&defLock);
+  if (currentDef.id == id && currentDef.status == DefAppendStatus::Writing)
+    currentDef.status = status;
+  portEXIT_CRITICAL(&defLock);
 }
 
 bool hasPendingTyre() {
@@ -641,6 +766,55 @@ bool validateOrCreateTripFile(uint32_t &bytes) {
   return true;
 }
 
+// Inspect only DEF1's header and final record. Trim a torn short append, but
+// preserve a complete bad-CRC record and block further writes for diagnosis.
+bool validateOrCreateDefFile(uint32_t &bytes) {
+  bytes = 0;
+  if (!SD.exists(kDefPath)) {
+    File created = SD.open(kDefPath, FILE_WRITE);
+    if (!created) { countFailure(); return false; }
+    uint8_t header[kDefHeaderBytes] = {};
+    putLe32(header, kDefMagic);
+    putLe32(header + 4, kDefVersion);
+    putLe32(header + 8, kDefRecordBytes);
+    const bool wrote = created.write(header, sizeof(header)) == sizeof(header);
+    created.flush();
+    created.close();
+    if (!wrote) { countFailure(); return false; }
+  }
+  File reader = SD.open(kDefPath, FILE_READ);
+  if (!reader) { countFailure(); return false; }
+  const size_t size = reader.size();
+  uint8_t header[kDefHeaderBytes];
+  const bool valid = size >= kDefHeaderBytes && size <= UINT32_MAX &&
+      reader.read(header, sizeof(header)) == sizeof(header) &&
+      getLe32(header) == kDefMagic &&
+      getLe32(header + 4) == kDefVersion &&
+      getLe32(header + 8) == kDefRecordBytes &&
+      getLe32(header + 12) == 0;
+  reader.close();
+  if (!valid) { countFailure(); return false; }
+
+  uint32_t aligned = static_cast<uint32_t>(size);
+  aligned -= (aligned - kDefHeaderBytes) % kDefRecordBytes;
+  if (aligned != size && ::truncate(kVfsDefPath, aligned) != 0) {
+    countFailure();
+    return false;
+  }
+  reader = SD.open(kDefPath, FILE_READ);
+  const bool sizeOk = reader && reader.size() == aligned;
+  uint8_t tail[kDefRecordBytes];
+  const bool tailOk = sizeOk &&
+      (aligned == kDefHeaderBytes ||
+       (reader.seek(aligned - kDefRecordBytes) &&
+        reader.read(tail, sizeof(tail)) == sizeof(tail) &&
+        validDefRecord(tail)));
+  if (reader) reader.close();
+  if (!tailOk) { countFailure(); return false; }
+  bytes = aligned;
+  return true;
+}
+
 // Check only the TYR1 header and final complete record. A torn partial tail
 // is trimmed; a complete record with a bad CRC remains intact for recovery.
 // This never scans the log or the card directory.
@@ -737,6 +911,91 @@ void finishTripHistory(TripFuelHistoryStatus status) {
   if (currentTripHistory.status == TripFuelHistoryStatus::Scanning)
     currentTripHistory = tripHistoryScan.result;
   portEXIT_CRITICAL(&tripHistoryLock);
+}
+
+bool defHistoryRequested() {
+  portENTER_CRITICAL(&defHistoryLock);
+  const bool requested =
+      currentDefHistory.status == DefHistoryStatus::Scanning;
+  portEXIT_CRITICAL(&defHistoryLock);
+  return requested;
+}
+
+void publishDefHistory() {
+  portENTER_CRITICAL(&defHistoryLock);
+  if (currentDefHistory.status == DefHistoryStatus::Scanning)
+    currentDefHistory = defHistoryScan.result;
+  portEXIT_CRITICAL(&defHistoryLock);
+}
+
+void finishDefHistory(DefHistoryStatus status) {
+  defHistoryScan.active = false;
+  defHistoryScan.result.status = status;
+  defHistoryScan.result.pendingTopUps = defHistoryScan.pendingTopUps;
+  portENTER_CRITICAL(&defHistoryLock);
+  if (currentDefHistory.status == DefHistoryStatus::Scanning)
+    currentDefHistory = defHistoryScan.result;
+  portEXIT_CRITICAL(&defHistoryLock);
+}
+
+bool consumeDefHistoryRecord(const uint8_t *record) {
+  DefHistoryScan &scan = defHistoryScan;
+  DefHistoryResult &result = scan.result;
+  const uint32_t id = getLe32(record + 4);
+  if (id <= scan.lastId) return false;
+  scan.lastId = id;
+  ++result.records;
+  result.tailCrc32 = getLe32(record + kDefCrcOffset);
+  const DefAction action = static_cast<DefAction>(record[8]);
+  const uint16_t flags = static_cast<uint16_t>(record[10]) |
+                         static_cast<uint16_t>(record[11]) << 8;
+  const uint32_t pumpMl = getLe32(record + 32);
+  if (action == DefAction::TopUp) {
+    ++result.topUps;
+    if (!scan.hasBaseline) {
+      ++result.ignoredTopUps;
+    } else {
+      ++scan.pendingTopUps;
+      scan.pendingTopUpMl += pumpMl;
+    }
+    result.pendingTopUps = scan.pendingTopUps;
+    return true;
+  }
+
+  ++result.fullRefills;
+  result.latestFullId = id;
+  if (!scan.hasBaseline) {
+    // The first full refill establishes equal tank levels; its raw tally may
+    // cover a partially observed interval, so it cannot calibrate DEF.
+    scan.hasBaseline = true;
+  } else {
+    const uint64_t rawMl = getLe64(record + 24);
+    const uint64_t actualMl = scan.pendingTopUpMl + pumpMl;
+    const bool pumpValid = flags & DefPumpLitersValid;
+    const bool plausible = pumpValid && rawMl != 0 &&
+        actualMl >= (rawMl + 1) / 2 && actualMl <= rawMl * 2 &&
+        result.totalRawMl <= UINT64_MAX - rawMl &&
+        result.totalPumpMl <= UINT64_MAX - actualMl &&
+        result.totalTopUpMl <= UINT64_MAX - scan.pendingTopUpMl;
+    if (plausible) {
+      result.totalRawMl += rawMl;
+      result.totalPumpMl += actualMl;
+      result.totalTopUpMl += scan.pendingTopUpMl;
+      result.usedTopUps += scan.pendingTopUps;
+      ++result.usableIntervals;
+      result.latestSampleFullId = id;
+      result.suggestedPpm = static_cast<uint32_t>(
+          (result.totalPumpMl * 1000000ULL + result.totalRawMl / 2) /
+          result.totalRawMl);
+    } else {
+      ++result.rejectedIntervals;
+      result.ignoredTopUps += scan.pendingTopUps;
+    }
+  }
+  scan.pendingTopUps = 0;
+  scan.pendingTopUpMl = 0;
+  result.pendingTopUps = 0;
+  return true;
 }
 
 bool validHistoryRecord(const uint8_t *record) {
@@ -997,6 +1256,53 @@ TripAppendStatus writeTrip(const TripRecord &record) {
   setTripFileState(true, size + kTripRecordBytes);
   countWritten();
   return TripAppendStatus::Written;
+}
+
+DefAppendStatus writeDef(const DefRecord &record) {
+  CardGuard card;
+  if (!card.held) return DefAppendStatus::IoError;
+  uint32_t size = 0;
+  if (!validateOrCreateDefFile(size)) {
+    setDefFileState(false, 0);
+    return DefAppendStatus::IoError;
+  }
+  setDefFileState(true, size);
+  uint8_t encoded[kDefRecordBytes];
+  encodeDefRecord(record, encoded);
+  if (size > kDefHeaderBytes) {
+    File reader = SD.open(kDefPath, FILE_READ);
+    uint8_t tail[kDefRecordBytes];
+    const bool read = reader && reader.seek(size - kDefRecordBytes) &&
+        reader.read(tail, sizeof(tail)) == sizeof(tail);
+    if (reader) reader.close();
+    if (!read) { countFailure(); return DefAppendStatus::IoError; }
+    const uint32_t lastId = getLe32(tail + 4);
+    if (record.id < lastId) return DefAppendStatus::Conflict;
+    if (record.id == lastId)
+      return memcmp(tail, encoded, sizeof(tail)) == 0 ?
+          DefAppendStatus::AlreadyPresent : DefAppendStatus::Conflict;
+  }
+  if (size > UINT32_MAX - kDefRecordBytes) {
+    countFailure();
+    return DefAppendStatus::IoError;
+  }
+  File writer = SD.open(kDefPath, FILE_APPEND);
+  if (!writer) { countFailure(); return DefAppendStatus::IoError; }
+  const bool wrote = writer.size() == size &&
+      writer.write(encoded, sizeof(encoded)) == sizeof(encoded);
+  writer.flush();
+  writer.close();
+  if (!wrote) { countFailure(); return DefAppendStatus::IoError; }
+  File verify = SD.open(kDefPath, FILE_READ);
+  uint8_t tail[kDefRecordBytes];
+  const bool verified = verify && verify.size() == size + kDefRecordBytes &&
+      verify.seek(size) && verify.read(tail, sizeof(tail)) == sizeof(tail) &&
+      memcmp(tail, encoded, sizeof(tail)) == 0;
+  if (verify) verify.close();
+  if (!verified) { countFailure(); return DefAppendStatus::IoError; }
+  setDefFileState(true, size + kDefRecordBytes);
+  countWritten();
+  return DefAppendStatus::Written;
 }
 
 TyreAppendStatus writeTyre(const TyreRecord &record) {
@@ -1321,6 +1627,100 @@ void processTripHistoryStep() {
   }
 }
 
+void processDefHistoryStep() {
+  if (!defHistoryRequested()) {
+    defHistoryScan.active = false;
+    return;
+  }
+  if (stopRequested.load()) {
+    finishDefHistory(DefHistoryStatus::NotReady);
+    return;
+  }
+  if (!defHistoryScan.active) {
+    defHistoryScan = {};
+    defHistoryScan.result.status = DefHistoryStatus::Scanning;
+    CardGuard card(pdMS_TO_TICKS(20));
+    if (!card.held) return;
+    File reader = SD.open(kDefPath, FILE_READ);
+    if (!reader) {
+      finishDefHistory(DefHistoryStatus::IoError);
+      return;
+    }
+    const size_t size = reader.size();
+    if (size <= UINT32_MAX)
+      defHistoryScan.result.fileBytes = static_cast<uint32_t>(size);
+    uint8_t header[kDefHeaderBytes] = {};
+    const bool valid = size >= kDefHeaderBytes && size <= UINT32_MAX &&
+        (size - kDefHeaderBytes) % kDefRecordBytes == 0 &&
+        reader.read(header, sizeof(header)) == sizeof(header) &&
+        getLe32(header) == kDefMagic &&
+        getLe32(header + 4) == kDefVersion &&
+        getLe32(header + 8) == kDefRecordBytes &&
+        getLe32(header + 12) == 0;
+    reader.close();
+    if (size > kMaxDefHistoryScanBytes) {
+      finishDefHistory(DefHistoryStatus::TooLarge);
+      return;
+    }
+    if (!valid) {
+      finishDefHistory(DefHistoryStatus::Invalid);
+      return;
+    }
+    defHistoryScan.active = true;
+    defHistoryScan.cursor = kDefHeaderBytes;
+    defHistoryScan.result.fileBytes = static_cast<uint32_t>(size);
+    defHistoryScan.result.scannedBytes = kDefHeaderBytes;
+    publishDefHistory();
+    if (size == kDefHeaderBytes) {
+      finishDefHistory(DefHistoryStatus::Insufficient);
+      return;
+    }
+  }
+
+  DefHistoryScan &scan = defHistoryScan;
+  const uint32_t remaining = scan.result.fileBytes - scan.cursor;
+  const uint32_t count = remaining < kDefHistoryChunkBytes ?
+      remaining : kDefHistoryChunkBytes;
+  uint8_t records[kDefHistoryChunkBytes];
+  {
+    CardGuard card(pdMS_TO_TICKS(20));
+    if (!card.held) return;
+    File reader = SD.open(kDefPath, FILE_READ);
+    if (!reader) {
+      finishDefHistory(DefHistoryStatus::IoError);
+      return;
+    }
+    if (reader.size() != scan.result.fileBytes) {
+      reader.close();
+      // New activity invalidates this snapshot; start a fresh bounded scan.
+      scan.active = false;
+      return;
+    }
+    const bool read = reader.seek(scan.cursor) &&
+        reader.read(records, count) == static_cast<int>(count);
+    reader.close();
+    if (!read) {
+      finishDefHistory(DefHistoryStatus::IoError);
+      return;
+    }
+  }
+  for (uint32_t pos = 0; pos < count; pos += kDefRecordBytes) {
+    const uint8_t *record = records + pos;
+    if (!validDefRecord(record) ||
+        !consumeDefHistoryRecord(record)) {
+      finishDefHistory(DefHistoryStatus::Invalid);
+      return;
+    }
+  }
+  scan.cursor += count;
+  scan.result.scannedBytes = scan.cursor;
+  scan.result.pendingTopUps = scan.pendingTopUps;
+  publishDefHistory();
+  if (scan.cursor == scan.result.fileBytes)
+    finishDefHistory(scan.result.usableIntervals ?
+        DefHistoryStatus::Ready : DefHistoryStatus::Insufficient);
+}
+
 void writerTask(void *) {
   // Startup file creation, validation and the one-time old-log deletion run
   // here, off the CAN/UI loop. A failed card/NVS operation is retried without
@@ -1342,6 +1742,12 @@ void writerTask(void *) {
   }
   if (!stopRequested.load()) {
     CardGuard card;
+    uint32_t defBytes = 0;
+    if (card.held && validateOrCreateDefFile(defBytes))
+      setDefFileState(true, defBytes);
+  }
+  if (!stopRequested.load()) {
+    CardGuard card;
     uint32_t tyreBytes = 0;
     uint32_t lastTyreSequence = 0;
     if (card.held &&
@@ -1358,10 +1764,13 @@ void writerTask(void *) {
   OdometerEvent event;
   if (cleanupComplete) {
     while (!stopRequested.load() || uxQueueMessagesWaiting(sampleQueue) > 0 ||
-           hasActiveTrip() || hasActiveTyre()) {
+           hasActiveTrip() || hasActiveDef() || hasActiveTyre()) {
       TripRecord tripRecord;
       if (takePendingTrip(tripRecord))
         finishTrip(tripRecord.id, writeTrip(tripRecord));
+      DefRecord defRecord;
+      if (takePendingDef(defRecord))
+        finishDef(defRecord.id, writeDef(defRecord));
       static TyreRecord tyreRecord;
       if (takePendingTyre(tyreRecord))
         finishTyre(tyreRecord.sequence, writeTyre(tyreRecord));
@@ -1370,13 +1779,16 @@ void writerTask(void *) {
       const TickType_t wait = pendingLookup(lookupKm, lookupId) ?
           pdMS_TO_TICKS(1) :
           historyRequested() ? pdMS_TO_TICKS(1) :
-          (hasPendingTrip() || hasPendingTyre()) ?
+          defHistoryRequested() ? pdMS_TO_TICKS(1) :
+          (hasPendingTrip() || hasPendingDef() || hasPendingTyre()) ?
               pdMS_TO_TICKS(1) : pdMS_TO_TICKS(100);
       if (xQueueReceive(sampleQueue, &event, wait) == pdTRUE)
         writeOdometer(event);
       if (!stopRequested.load()) processLookupStep();
       if (!stopRequested.load() && !pendingLookup(lookupKm, lookupId))
         processTripHistoryStep();
+      if (!stopRequested.load() && !pendingLookup(lookupKm, lookupId))
+        processDefHistoryStep();
       const uint32_t now = millis();
       if (odometerFile && now - lastFlushMs >= kOdometerFlushIntervalMs) {
         CardGuard card;
@@ -1385,7 +1797,8 @@ void writerTask(void *) {
           lastFlushMs = now;
         }
       }
-      if (pendingLookup(lookupKm, lookupId) || historyRequested())
+      if (pendingLookup(lookupKm, lookupId) || historyRequested() ||
+          defHistoryRequested())
         vTaskDelay(1);
     }
   } else {
@@ -1396,6 +1809,7 @@ void writerTask(void *) {
   if (pendingLookup(lookupKm, lookupId))
     finishLookup(lookupId, LookupStatus::NotReady);
   if (historyRequested()) finishTripHistory(TripFuelHistoryStatus::NotReady);
+  if (defHistoryRequested()) finishDefHistory(DefHistoryStatus::NotReady);
   {
     CardGuard card;
     if (card.held && odometerFile) {
@@ -1405,6 +1819,7 @@ void writerTask(void *) {
   }
   setStartupComplete(false);
   setTripFileState(false, 0);
+  setDefFileState(false, 0);
   setTyreFileState(false, 0, 0);
   xSemaphoreGive(workerStopped);
   isRunning.store(false);
@@ -1425,6 +1840,7 @@ bool begin() {
   stopRequested.store(false);
   setFileState(false, 0);
   setTripFileState(false, 0);
+  setDefFileState(false, 0);
   setTyreFileState(false, 0, 0);
   setStartupComplete(false);
   lookupScan.active = false;
@@ -1437,10 +1853,18 @@ bool begin() {
   portENTER_CRITICAL(&tripHistoryLock);
   currentTripHistory = {TripFuelHistoryStatus::Idle};
   portEXIT_CRITICAL(&tripHistoryLock);
+  defHistoryScan = {};
+  portENTER_CRITICAL(&defHistoryLock);
+  currentDefHistory = {DefHistoryStatus::Idle};
+  portEXIT_CRITICAL(&defHistoryLock);
   portENTER_CRITICAL(&tripLock);
   currentTrip = {TripAppendStatus::Idle, 0};
   requestedTrip = {};
   portEXIT_CRITICAL(&tripLock);
+  portENTER_CRITICAL(&defLock);
+  currentDef = {DefAppendStatus::Idle, 0};
+  requestedDef = {};
+  portEXIT_CRITICAL(&defLock);
   portENTER_CRITICAL(&tyreLock);
   currentTyre = {TyreAppendStatus::Idle, 0};
   requestedTyre = {};
@@ -1515,6 +1939,37 @@ TripAppendResult tripResult() {
   return result;
 }
 
+bool submitDef(const DefRecord &record) {
+  const bool valid = validDefInput(record);
+  bool ready = false;
+  portENTER_CRITICAL(&statsLock);
+  ready = counters.startupComplete && counters.defFileReady;
+  portEXIT_CRITICAL(&statsLock);
+  portENTER_CRITICAL(&defLock);
+  if (currentDef.status == DefAppendStatus::Pending ||
+      currentDef.status == DefAppendStatus::Writing) {
+    portEXIT_CRITICAL(&defLock);
+    return false;
+  }
+  if (!valid || !ready || !isRunning.load() || stopRequested.load()) {
+    currentDef = {valid ? DefAppendStatus::NotReady :
+                  DefAppendStatus::Invalid, record.id};
+    portEXIT_CRITICAL(&defLock);
+    return false;
+  }
+  requestedDef = record;
+  currentDef = {DefAppendStatus::Pending, record.id};
+  portEXIT_CRITICAL(&defLock);
+  return true;
+}
+
+DefAppendResult defResult() {
+  portENTER_CRITICAL(&defLock);
+  const DefAppendResult result = currentDef;
+  portEXIT_CRITICAL(&defLock);
+  return result;
+}
+
 bool submitTyre(const TyreRecord &record) {
   const bool valid = validTyreRecordInput(record);
   bool ready = false;
@@ -1562,6 +2017,10 @@ bool stop(uint32_t timeoutMs) {
   if (currentTripHistory.status == TripFuelHistoryStatus::Scanning)
     currentTripHistory.status = TripFuelHistoryStatus::NotReady;
   portEXIT_CRITICAL(&tripHistoryLock);
+  portENTER_CRITICAL(&defHistoryLock);
+  if (currentDefHistory.status == DefHistoryStatus::Scanning)
+    currentDefHistory.status = DefHistoryStatus::NotReady;
+  portEXIT_CRITICAL(&defHistoryLock);
   setStartupComplete(false);
   if (!workerStopped || xSemaphoreTake(workerStopped, pdMS_TO_TICKS(timeoutMs)) != pdTRUE)
     return false;
@@ -1811,6 +2270,40 @@ TripFuelHistoryResult tripFuelHistoryResult() {
   portENTER_CRITICAL(&tripHistoryLock);
   const TripFuelHistoryResult result = currentTripHistory;
   portEXIT_CRITICAL(&tripHistoryLock);
+  return result;
+}
+
+bool requestDefHistoryScan() {
+  bool ready = false;
+  portENTER_CRITICAL(&statsLock);
+  ready = counters.defFileReady && counters.startupComplete;
+  portEXIT_CRITICAL(&statsLock);
+  if (!isRunning.load() || stopRequested.load() || !ready) {
+    portENTER_CRITICAL(&defHistoryLock);
+    if (currentDefHistory.status != DefHistoryStatus::Scanning)
+      currentDefHistory = {DefHistoryStatus::NotReady};
+    portEXIT_CRITICAL(&defHistoryLock);
+    return false;
+  }
+  portENTER_CRITICAL(&defHistoryLock);
+  if (currentDefHistory.status == DefHistoryStatus::Scanning) {
+    portEXIT_CRITICAL(&defHistoryLock);
+    return false;
+  }
+  if (!isRunning.load() || stopRequested.load()) {
+    currentDefHistory = {DefHistoryStatus::NotReady};
+    portEXIT_CRITICAL(&defHistoryLock);
+    return false;
+  }
+  currentDefHistory = {DefHistoryStatus::Scanning};
+  portEXIT_CRITICAL(&defHistoryLock);
+  return true;
+}
+
+DefHistoryResult defHistoryResult() {
+  portENTER_CRITICAL(&defHistoryLock);
+  const DefHistoryResult result = currentDefHistory;
+  portEXIT_CRITICAL(&defHistoryLock);
   return result;
 }
 

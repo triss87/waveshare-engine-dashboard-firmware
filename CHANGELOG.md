@@ -2,6 +2,13 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.60.0 — 2026-12-06
+
+- Give the shared touch buttons a raised rim and replace the small Back glyph with a clear left arrow and BACK label without changing touch targets.
+- Stop the website upload worker before opening CONNECTIONS → UPDATE, keep it paused for the entire folder visit, then resume on exit. OTA traffic remains available.
+- Record the exact raw ECM odometer when NEW fits a tyre. Preserve that reading through MOVE and SWAP, clear it on DELETE, and show FITTED ODO beside life remaining. Existing tyre records migrate without inventing an earlier fit reading.
+- Add separate DEF FULL REFILL and TOP UP actions, actual-litres keypad entry, a fixed 64-byte CRC journal `/logs/defdata.bin`, and optional reviewed DEF auto correction in Settings. A full refill commits its SD event before resetting the raw UDA-derived interval; a top-up keeps the interval running. Auto calibration uses same-level full refill intervals and includes intervening top-ups, with a 5 MiB scan limit.
+
 ## 0.59.0 — 2026-12-06
 
 - Add ENGINE HOURS to the Engine parameter picker without changing existing saved window assignments. Decode ECM source 00 PGN `FEE5` SPN 247 as a four-byte little-endian count at 0.05 hours per bit.

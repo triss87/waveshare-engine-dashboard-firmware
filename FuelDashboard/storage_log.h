@@ -28,6 +28,65 @@ constexpr uint32_t kTripVersion = 1U;
 constexpr uint32_t kTripHeaderBytes = 16U;
 constexpr uint32_t kTripRecordBytes = 160U;
 
+// DEF1 event journal. A 16-byte header precedes fixed 64-byte, CRC-protected
+// events. A full refill closes one DEF interval; a top-up leaves it running.
+// The first logged full refill is a calibration baseline. IDs must increase
+// between events and stay unchanged when retrying an interrupted append.
+constexpr uint32_t kDefMagic = 0x31464544U; // Bytes "DEF1".
+constexpr uint32_t kDefVersion = 1U;
+constexpr uint32_t kDefHeaderBytes = 16U;
+constexpr uint32_t kDefRecordBytes = 64U;
+
+enum class DefAction : uint8_t { FullRefill = 1, TopUp = 2 };
+enum DefRecordFlags : uint16_t {
+  DefOdometerValid = 1U << 0,
+  DefPumpLitersValid = 1U << 1,
+  DefUtcValid = 1U << 2,
+};
+struct DefRecord {
+  uint32_t id; // Stable nonzero transaction ID.
+  DefAction action;
+  uint16_t flags;
+  uint32_t utcSeconds; // Zero if unavailable.
+  uint32_t odometerRaw; // Raw SPN 917; valid only with DefOdometerValid.
+  uint32_t uptimeMs;
+  uint64_t rawUsedMl; // Uncorrected UDA-derived interval tally.
+  uint32_t pumpMl; // Actual added; zero when skipped at a full refill.
+  uint32_t factorPpm; // Factor in force when this event was recorded.
+};
+enum class DefAppendStatus : uint8_t {
+  Idle, Pending, Writing, Written, AlreadyPresent, NotReady, IoError,
+  Conflict, Invalid
+};
+struct DefAppendResult {
+  DefAppendStatus status;
+  uint32_t id;
+};
+
+enum class DefHistoryStatus : uint8_t {
+  Idle, Scanning, Ready, Insufficient, Invalid, TooLarge, NotReady, IoError
+};
+struct DefHistoryResult {
+  DefHistoryStatus status;
+  uint32_t fileBytes; // Snapshot size including DEF1 header.
+  uint32_t scannedBytes;
+  uint32_t records;
+  uint32_t fullRefills;
+  uint32_t topUps;
+  uint32_t usableIntervals;
+  uint32_t rejectedIntervals;
+  uint32_t usedTopUps;
+  uint32_t ignoredTopUps;
+  uint32_t pendingTopUps; // Open interval not yet closed by a full refill.
+  uint32_t latestFullId;
+  uint32_t latestSampleFullId;
+  uint32_t tailCrc32;
+  uint64_t totalRawMl;
+  uint64_t totalPumpMl; // Includes totalTopUpMl.
+  uint64_t totalTopUpMl;
+  uint32_t suggestedPpm; // Weighted actual/raw ratio, rounded to 1 ppm.
+};
+
 // TYR1 activity journal. The file has a 24-byte header: 16 bytes of format
 // metadata plus this LCD's 64-bit eFuse MAC at offset 16. Fixed 400-byte
 // post-change snapshots follow, each with a CRC32. Positions never change ID;
@@ -181,6 +240,8 @@ struct Stats {
   uint32_t fileBytes; // Cached byte length; no SD read is needed for the UI.
   bool tripFileReady; // Valid /logs/tripdata.bin exists on the mounted card.
   uint32_t tripFileBytes; // Cached size, including the 16-byte header.
+  bool defFileReady; // Valid /logs/defdata.bin header and tail.
+  uint32_t defFileBytes; // Cached size, including the 16-byte header.
   bool tyreFileReady; // Valid /logs/tyredata.bin header and tail.
   uint32_t tyreFileBytes; // Cached size, including the 16-byte header.
   uint32_t tyreLastSequence; // Last verified TYR1 record, zero if empty.
@@ -195,6 +256,10 @@ bool submitOdometer(const OdometerEvent &event);
 // AlreadyPresent for the same ID. Reuse an identical snapshot on retry.
 bool submitTrip(const TripRecord &record);
 TripAppendResult tripResult();
+// One pending DEF event at a time. A full refill's interval must be cleared
+// only after defResult reports Written/AlreadyPresent for the same ID.
+bool submitDef(const DefRecord &record);
+DefAppendResult defResult();
 // One pending tyre snapshot at a time. Never write directly from touch/CAN.
 // A retry with an identical sequence and bytes is acknowledged once.
 bool submitTyre(const TyreRecord &record);
@@ -225,5 +290,9 @@ void cancelLookup();
 // repeatedly. Ready requires at least one usable full-to-full interval.
 bool requestTripFuelHistoryScan();
 TripFuelHistoryResult tripFuelHistoryResult();
+// Bounded 5 MiB worker-task scan. Ready needs at least one complete interval
+// between full refills with a valid pump amount and plausible 0.5–2.0 ratio.
+bool requestDefHistoryScan();
+DefHistoryResult defHistoryResult();
 
 } // namespace storage_log

@@ -49,18 +49,20 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.59.0";
+static constexpr char APP_VERSION[] = "0.60.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
   TyreManagement, TyreUnit, TyreDetail, TyreConfirm,
   Connections, Update, TyreSyncPair, Storage, LogFiles,
-  Settings, FuelCorrection, RefuelPrompt, TripResetChoice, TyreSettings, ScreenLock, NumberEntry,
+  Settings, FuelCorrection, DefCorrection, DefRefill, DefReview, RefuelPrompt,
+  TripResetChoice, TyreSettings, ScreenLock, NumberEntry,
   WifiScan, WifiKeyboard,
   Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm,
   UdaTools, UdaDoserSampling
 };
 static Page currentPage = Page::Home;
+static bool updatePagePending = false;
 static Page udaDetailReturnPage = Page::Aftertreatment;
 // The external tool protocol has not been implemented. Only a verified tool
 // acknowledgement may change this state to connected in a future revision.
@@ -114,6 +116,9 @@ static constexpr uint32_t FD09 = 0xFD09; // High-resolution engine total fuel, S
 static constexpr uint32_t DEFAULT_TRIP_FUEL_FACTOR_PPM = 1051520;
 static constexpr uint32_t MIN_TRIP_FUEL_FACTOR_PPM = 900000;
 static constexpr uint32_t MAX_TRIP_FUEL_FACTOR_PPM = 1200000;
+static constexpr uint32_t DEFAULT_DEF_FACTOR_PPM = 1000000;
+static constexpr uint32_t MIN_DEF_FACTOR_PPM = 500000;
+static constexpr uint32_t MAX_DEF_FACTOR_PPM = 2000000;
 static constexpr uint32_t F004 = 0xF004;
 static constexpr uint32_t FEF5 = 0xFEF5;
 static constexpr uint32_t FEF6 = 0xFEF6;
@@ -358,10 +363,37 @@ static bool fuelAutoReviewReady = false;
 static bool fuelAutoApplyPending = false;
 static storage_log::TripFuelHistoryResult fuelHistory = {};
 static Page fuelAutoReviewReturnPage = Page::FuelCorrection;
+static uint32_t defFactorPpm = DEFAULT_DEF_FACTOR_PPM;
+static uint32_t defFactorDraftPpm = DEFAULT_DEF_FACTOR_PPM;
+static bool autoDefCorrectionEnabled = false;
+static uint32_t defAutoActivationId = 0;
+static uint32_t defAutoHandledId = 0;
+static bool defHistoryScanWanted = false;
+static bool defHistoryScanRunning = false;
+static bool defAutoReviewReady = false;
+static storage_log::DefHistoryResult defHistory = {};
+static storage_log::DefAction defRefillAction = storage_log::DefAction::FullRefill;
+static bool defPumpReady = false;
+static double defPumpLitres = 0;
+static bool defRefillCompleted = false;
+static bool defReviewOnRefill = false;
+static char defNotice[72] = {};
+static bool defIntentInvalid = false;
+struct DefIntent {
+  uint32_t version;
+  uint32_t phase; // 1: append; 2: SD confirmed, interval reset pending.
+  uint32_t preResetSequence; // Composite trip sequence immediately before reset.
+  storage_log::DefRecord record;
+  uint32_t check;
+};
+static DefIntent defIntent = {};
+static uint32_t defIntentRetryAtMs = 0;
+static bool defResetSaveInProgress = false;
 enum class SettingsNotice : uint8_t { None, Saved, StorageError, TripSaveError };
 static SettingsNotice settingsNotice = SettingsNotice::None;
 enum class NumberTarget : uint8_t {
-  None, TyreLife, FuelFactor, PumpLitres, TopUpLitres, StartOdometer
+  None, TyreLife, FuelFactor, DefFactor, PumpLitres, TopUpLitres,
+  DefPumpLitres, StartOdometer
 };
 static NumberTarget numberTarget = NumberTarget::None;
 static Page numberReturnPage = Page::Settings;
@@ -595,10 +627,6 @@ static uint8_t tripLocationKeyboardMode = 0;
 static bool tripLocationCaps = false;
 static bool tripLocationKeyHeld = false;
 static bool tripLocationTooLong = false;
-static uint32_t defResetHoldMs = 0;
-static uint32_t lastDefResetTouchMs = 0;
-static uint32_t defResetFeedbackMs = 0;
-static bool defResetLatched = false;
 static bool backlightOff = false;
 static bool wakeArmed = false;
 static bool ignoreTouchUntilRelease = false;
@@ -746,6 +774,15 @@ static void fillRoundRect(int x, int y, int w, int h, int radius, uint16_t color
 static void drawOutlineButton(int x, int y, int w, int h, uint16_t edge) {
   fillRoundRect(x, y, w, h, 9, edge);
   fillRoundRect(x + 3, y + 3, w - 6, h - 6, 7, BG);
+  // A restrained raised rim matches the cards without changing touch bounds.
+  if (w > 22 && h > 18) {
+    fillRect(x + 10, y + 1, w - 20, 2, CARD_GLOSS);
+    fillRect(x + 2, y + 10, 2, h - 20, CARD_GLOSS);
+    fillRect(x + 10, y + h - 3, w - 20, 2, CARD_SHADOW);
+    fillRect(x + w - 4, y + 10, 2, h - 20, CARD_SHADOW);
+    fillRect(x + 10, y + 4, w - 20, 1, CARD_HIGHLIGHT);
+    fillRect(x + 10, y + h - 5, w - 20, 1, CARD_INNER_SHADOW);
+  }
 }
 
 // Bevel only the perimeter. Live gauges still clear their centres with CARD.
@@ -983,10 +1020,13 @@ static void drawHomeIcon() {
 }
 
 static void drawBackIcon() {
-  fillRect(532, 45, 8, 8, WHITE);
-  fillRect(540, 37, 8, 8, WHITE);
-  fillRect(540, 53, 8, 8, WHITE);
-  fillRect(548, 45, 26, 8, WHITE);
+  // Full left-pointing arrow and word remain within the original hitbox.
+  fillRect(511, 47, 35, 6, WHITE);
+  fillRect(515, 43, 8, 6, WHITE);
+  fillRect(519, 39, 7, 6, WHITE);
+  fillRect(515, 51, 8, 6, WHITE);
+  fillRect(519, 55, 7, 6, WHITE);
+  drawText(552, 43, "BACK", 2, WHITE);
 }
 
 static void drawDimIcon() {
@@ -1146,6 +1186,10 @@ static const char *pageTitle(Page page) {
     case Page::LogFiles: return "LOGS";
     case Page::Settings: return "SETTINGS";
     case Page::FuelCorrection: return "FUEL CORRECTION";
+    case Page::DefCorrection: return "DEF CORRECTION";
+    case Page::DefRefill: return defRefillAction == storage_log::DefAction::TopUp ?
+        "DEF TOP UP" : "DEF FULL REFILL";
+    case Page::DefReview: return "AUTO DEF CORRECTION";
     case Page::RefuelPrompt: return
         refuelProgress == RefuelProgress::FactorReview ||
         refuelProgress == RefuelProgress::FactorSave ?
@@ -1155,7 +1199,9 @@ static const char *pageTitle(Page page) {
     case Page::ScreenLock: return "SCREEN LOCK";
     case Page::NumberEntry: return numberTarget == NumberTarget::TyreLife ?
         "ENTER TYRE LIFE KM" : numberTarget == NumberTarget::FuelFactor ?
-        "ENTER FUEL FACTOR" : numberTarget == NumberTarget::StartOdometer ?
+        "ENTER FUEL FACTOR" : numberTarget == NumberTarget::DefFactor ?
+        "ENTER DEF FACTOR" : numberTarget == NumberTarget::DefPumpLitres ?
+        "ENTER DEF LITRES" : numberTarget == NumberTarget::StartOdometer ?
         "ENTER START ODOMETER" : numberTarget == NumberTarget::TopUpLitres ?
         "ENTER TOP UP LITRES" : "ENTER PUMP LITRES";
     case Page::WifiScan: return "SELECT WI-FI";
@@ -1248,9 +1294,16 @@ static void drawHeader() {
                           currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
                           currentPage == Page::TyreSyncPair ? "PAIR FROM A PC ON THE SAME WI-FI" :
                           currentPage == Page::Storage ? "SD CARD SPACE / FILE CATEGORIES" :
-                          currentPage == Page::LogFiles ? "ODOMETER AND FUEL LOG" :
+                          currentPage == Page::LogFiles ? "ODOMETER / TRIP / TYRE / DEF LOGS" :
                           currentPage == Page::Settings ? "CHOOSE A SETTINGS FOLDER" :
                           currentPage == Page::FuelCorrection ? "ADJUST TRIP FUEL CORRECTION" :
+                          currentPage == Page::DefCorrection ? "ADJUST DEF ESTIMATE CORRECTION" :
+                          currentPage == Page::DefRefill ?
+                          (defRefillAction == storage_log::DefAction::TopUp ?
+                           "TOP UP LEAVES THE DEF INTERVAL RUNNING" :
+                           "SAME-LEVEL FULL REFILLS FOR CALIBRATION") :
+                          currentPage == Page::DefReview ?
+                          "REVIEW THE PROPOSED DEF FACTOR" :
                           currentPage == Page::RefuelPrompt ?
                           (refuelProgress == RefuelProgress::FactorReview ?
                            "REVIEW AUTO FUEL FACTOR" :
@@ -1263,6 +1316,8 @@ static void drawHeader() {
                            "TYPE FINAL FILL LITRES" :
                            numberTarget == NumberTarget::TopUpLitres ?
                            "TOP UP DOES NOT RESET THE TRIP" :
+                           numberTarget == NumberTarget::DefPumpLitres ?
+                           "ENTER ACTUAL DEF ADDED" :
                            numberTarget == NumberTarget::StartOdometer ?
                            "ENTER A WHOLE KM FROM THE SD LOG" :
                            "TYPE A VALUE AND TAP SAVE") :
@@ -1287,6 +1342,9 @@ static void drawHeader() {
                 currentPage == Page::UdaTools ||
                 currentPage == Page::UdaDoserSampling ||
                 currentPage == Page::FuelCorrection ||
+                currentPage == Page::DefCorrection ||
+                currentPage == Page::DefRefill ||
+                currentPage == Page::DefReview ||
                 currentPage == Page::RefuelPrompt ||
                 currentPage == Page::TripResetChoice ||
                 currentPage == Page::TyreSettings ||
@@ -1380,6 +1438,8 @@ static void drawSettingsHubStatic() {
                  "TYRE MANAGEMENT", "LIFE LIMITS", GREEN);
   drawFolderCard(HOME_TILE_X[0], HOME_TILE_Y[1],
                  "SCREEN LOCK", "ON / OFF + PIN", AMBER);
+  drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[1],
+                 "DEF CORRECTION", "REFILL CALIBRATION", CYAN);
 }
 
 static void drawConnectionsStatic() {
@@ -1422,7 +1482,8 @@ static void drawConnectionsStatusLive() {
            state.wifi[0] ? state.wifi : "NO NETWORK SET",
            state.connected ? "CONNECTED" : "OFFLINE");
   drawText(42, 289, buf, 2, state.connected ? GREEN : WHITE);
-  drawText(42, 321, state.status, 1,
+  drawText(42, 321, updatePagePending ?
+           "PAUSING WEBSITE TRAFFIC FOR UPDATE" : state.status, 1,
            state.phase == ota::Phase::Failed ? AMBER : MUTED);
 }
 
@@ -1517,6 +1578,96 @@ static void drawFuelCorrectionStatic() {
            static_cast<unsigned long>(fuelHistory.usableIntervals),
            static_cast<unsigned long>(fuelHistory.logicalTopUps));
   drawText(42, 342, summary, 1, MUTED);
+}
+
+static void drawDefCorrectionStatic() {
+  drawCard3D(20, 108, 760, 270);
+  char factor[16];
+  formatTripFuelFactor(defFactorPpm, factor, sizeof(factor));
+  drawText(42, 128, "ACTIVE DEF ESTIMATE FACTOR", 2, MUTED);
+  drawText(42, 159, factor, 4, WHITE);
+  drawText(449, 177, "RANGE 0.50000-2.00000", 1, MUTED);
+  drawSettingsButton(42, 223, 340, 65, "ENTER FACTOR", CYAN);
+  drawSettingsButton(410, 223, 348, 65,
+                     autoDefCorrectionEnabled ? "AUTO CORRECTION ON" :
+                     "AUTO CORRECTION OFF",
+                     autoDefCorrectionEnabled ? GREEN : MUTED);
+  if (defAutoReviewReady) {
+    formatTripFuelFactor(defHistory.suggestedPpm, factor, sizeof(factor));
+    char line[64];
+    snprintf(line, sizeof(line), "PROPOSED %s / TAP TO REVIEW", factor);
+    drawText(42, 315, line, 2, GREEN);
+  } else if (autoDefCorrectionEnabled &&
+             defHistory.status == storage_log::DefHistoryStatus::Insufficient)
+    drawText(42, 315, "AUTO NEEDS TWO FULL DEF REFILLS", 2, AMBER);
+  else if (autoDefCorrectionEnabled && defHistoryScanRunning)
+    drawText(42, 315, "SCANNING DEF LOG", 2, CYAN);
+  else drawText(42, 315, "UDA RATE IS ESTIMATED / REVIEW EACH FACTOR", 2, MUTED);
+  char summary[80];
+  snprintf(summary, sizeof(summary),
+           "AUTO HISTORY: %lu FULL FILLS / %lu SAMPLES / %lu TOP UPS",
+           static_cast<unsigned long>(defHistory.fullRefills),
+           static_cast<unsigned long>(defHistory.usableIntervals),
+           static_cast<unsigned long>(defHistory.topUps));
+  drawText(42, 343, summary, 1, MUTED);
+  if (defNotice[0]) drawText(42, 387, defNotice, 1, AMBER);
+}
+
+static bool lifespanDistanceFresh(uint32_t now);
+
+static void drawDefRefillStatic() {
+  drawCard3D(20, 108, 760, 270);
+  char line[80];
+  if (defAutoReviewReady &&
+      ((defRefillCompleted && defReviewOnRefill) ||
+       currentPage == Page::DefReview)) {
+    drawText(42, 128, "DEF REFILL SAVED / REVIEW CALIBRATION", 2, GREEN);
+    snprintf(line, sizeof(line), "UDA %.3f L / PUMP %.3f L",
+             defHistory.totalRawMl / 1000.0, defHistory.totalPumpMl / 1000.0);
+    drawText(42, 169, line, 2, WHITE);
+    char factor[16];
+    formatTripFuelFactor(defHistory.suggestedPpm, factor, sizeof(factor));
+    snprintf(line, sizeof(line), "PROPOSED FACTOR %s", factor);
+    drawText(42, 205, line, 2, CYAN);
+    drawSettingsButton(42, 264, 340, 55, "APPLY FACTOR", GREEN);
+    drawSettingsButton(410, 264, 348, 55, "KEEP CURRENT", CYAN);
+  } else if (defRefillCompleted) {
+    drawText(42, 142, defRefillAction == storage_log::DefAction::TopUp ?
+             "DEF TOP UP SAVED" : "DEF FULL REFILL SAVED", 3, GREEN);
+    drawText(42, 194, autoDefCorrectionEnabled ?
+             "AUTO CALIBRATION WILL BE REVIEWED IF READY" :
+             "CURRENT DEF FACTOR KEPT", 1, MUTED);
+    drawSettingsButton(42, 264, 716, 55, "BACK TO AFTERTREATMENT", CYAN);
+  } else if (defIntent.version == 1) {
+    drawText(42, 145, "SAVING DEF EVENT TO SD", 3, AMBER);
+    drawText(42, 195, "DEF COUNTER IS KEPT UNTIL LOG IS CONFIRMED", 1, MUTED);
+    drawText(42, 238, defNotice[0] ? defNotice : "RETRYING SD WRITER", 1, AMBER);
+  } else {
+    drawText(42, 128, defRefillAction == storage_log::DefAction::TopUp ?
+             "TOP UP / TRIP CONTINUES" : "FULL REFILL / RESET DEF INTERVAL",
+             2, CYAN);
+    snprintf(line, sizeof(line), "RAW UDA ESTIMATE %.3f L",
+             trip.defEstimatedLiters);
+    drawText(42, 169, line, 2, WHITE);
+    if (lifespanDistanceFresh(millis()))
+      snprintf(line, sizeof(line), "ECM ODO %.3f KM / LIVE",
+               cumulativeAnchors.distanceRaw * 0.005);
+    else snprintf(line, sizeof(line), "ECM ODO STALE / TURN KEY ON");
+    drawText(42, 203, line, 2, MUTED);
+    drawSettingsButton(42, 264, 340, 55,
+                       defPumpReady ? "EDIT DEF LITRES" : "ENTER DEF LITRES", CYAN);
+    if (defRefillAction == storage_log::DefAction::FullRefill)
+      drawSettingsButton(410, 264, 348, 55,
+                         defPumpReady ? "SAVE & RESET" : "SKIP & RESET",
+                         defPumpReady ? GREEN : AMBER);
+    else if (defPumpReady)
+      drawSettingsButton(410, 264, 348, 55, "SAVE TOP UP", GREEN);
+    if (defPumpReady) {
+      snprintf(line, sizeof(line), "ACTUAL PUMPED %.3f L", defPumpLitres);
+      drawText(42, 337, line, 2, WHITE);
+    }
+    if (defNotice[0]) drawText(42, 384, defNotice, 1, AMBER);
+  }
 }
 
 static void drawRefuelPromptStatic() {
@@ -1677,10 +1828,14 @@ static void drawNumberEntryStatic() {
   const char *range = numberTarget == NumberTarget::TyreLife ?
       "10-1,000,000 KM" : numberTarget == NumberTarget::FuelFactor ?
       "0.90000-1.20000 / FIVE DECIMALS" :
+      numberTarget == NumberTarget::DefFactor ?
+      "0.50000-2.00000 / FIVE DECIMALS" :
       numberTarget == NumberTarget::StartOdometer ?
       "WHOLE KM OR LOGGED ODO / 3 DECIMALS" :
       numberTarget == NumberTarget::TopUpLitres ?
       "0.001-10,000.000 L / TOP UP ONLY" :
+      numberTarget == NumberTarget::DefPumpLitres ?
+      "0.001-10,000.000 L / ACTUAL DEF ADDED" :
       "0.001-10,000.000 L / FINAL FULL FILL";
   drawText(42, 122, range, 2, CYAN);
   fillRoundRect(42, 150, 716, 43, 5, rgb565(39, 57, 82));
@@ -1706,7 +1861,8 @@ static void drawNumberEntryStatic() {
   drawNumberKey(516, 211, 242, 45, "CLEAR", AMBER);
   drawNumberKey(516, 266, 242, 45, "CANCEL", MUTED);
   drawNumberKey(516, 321, 242, 48,
-                numberTarget == NumberTarget::PumpLitres ? "REVIEW" :
+                numberTarget == NumberTarget::PumpLitres ||
+                numberTarget == NumberTarget::DefPumpLitres ? "REVIEW" :
                 numberTarget == NumberTarget::TopUpLitres ? "LOG TOP UP" :
                 numberTarget == NumberTarget::StartOdometer ? "FIND LOG" : "SAVE", GREEN);
 }
@@ -1763,17 +1919,17 @@ static void drawLogFilesStatic() {
     drawText(44, 210, "SD CARD UNAVAILABLE", 2, AMBER);
     return;
   }
-  fillRoundRect(36, 128, 728, 84, 10, BG);
-  drawText(50, 141, "odometer-v1.bin", 2, WHITE);
-  drawText(50, 171, stats.fileReady ? "READY" : "PREPARING LOG", 1,
-           stats.fileReady ? GREEN : AMBER);
   char details[96];
+  fillRoundRect(36, 122, 728, 67, 9, BG);
+  drawText(50, 130, "odometer-v1.bin", 2, WHITE);
+  drawText(50, 153, stats.fileReady ? "READY" : "PREPARING LOG", 1,
+           stats.fileReady ? GREEN : AMBER);
   snprintf(details, sizeof(details), "%lu BYTES / ONE RECORD PER WHOLE KM",
            static_cast<unsigned long>(stats.fileBytes));
-  drawText(50, 192, details, 1, MUTED);
-  fillRoundRect(36, 222, 728, 84, 10, BG);
-  drawText(50, 235, "tripdata.bin", 2, WHITE);
-  drawText(50, 265, stats.tripFileReady ? "READY" : "PREPARING LOG", 1,
+  drawText(50, 168, details, 1, MUTED);
+  fillRoundRect(36, 195, 728, 67, 9, BG);
+  drawText(50, 203, "tripdata.bin", 2, WHITE);
+  drawText(50, 226, stats.tripFileReady ? "READY" : "PREPARING LOG", 1,
            stats.tripFileReady ? GREEN : AMBER);
   const uint32_t recordEntries = stats.tripFileBytes >= storage_log::kTripHeaderBytes ?
       (stats.tripFileBytes - storage_log::kTripHeaderBytes) /
@@ -1781,10 +1937,10 @@ static void drawLogFilesStatic() {
   snprintf(details, sizeof(details), "%lu BYTES / %lu RECORD ENTRIES",
            static_cast<unsigned long>(stats.tripFileBytes),
            static_cast<unsigned long>(recordEntries));
-  drawText(50, 286, details, 1, MUTED);
-  fillRoundRect(36, 316, 728, 84, 10, BG);
-  drawText(50, 329, "tyredata.bin", 2, WHITE);
-  drawText(50, 359, tyreLogFault ? "LOG ERROR - SERVICE" :
+  drawText(50, 241, details, 1, MUTED);
+  fillRoundRect(36, 268, 728, 67, 9, BG);
+  drawText(50, 276, "tyredata.bin", 2, WHITE);
+  drawText(50, 299, tyreLogFault ? "LOG ERROR - SERVICE" :
            stats.tyreFileReady ? "READY" :
            stats.startupComplete ? "LOG UNAVAILABLE" : "PREPARING LOG", 1,
            stats.tyreFileReady && !tyreLogFault ? GREEN : AMBER);
@@ -1794,7 +1950,18 @@ static void drawLogFilesStatic() {
   snprintf(details, sizeof(details), "%lu BYTES / %lu RECORD ENTRIES",
            static_cast<unsigned long>(stats.tyreFileBytes),
            static_cast<unsigned long>(tyreEntries));
-  drawText(50, 380, details, 1, MUTED);
+  drawText(50, 314, details, 1, MUTED);
+  fillRoundRect(36, 341, 728, 67, 9, BG);
+  drawText(50, 349, "defdata.bin", 2, WHITE);
+  drawText(50, 372, stats.defFileReady ? "READY" : "PREPARING LOG", 1,
+           stats.defFileReady ? GREEN : AMBER);
+  const uint32_t defEntries = stats.defFileBytes >= storage_log::kDefHeaderBytes ?
+      (stats.defFileBytes - storage_log::kDefHeaderBytes) /
+          storage_log::kDefRecordBytes : 0;
+  snprintf(details, sizeof(details), "%lu BYTES / %lu REFILL OR TOP UP EVENTS",
+           static_cast<unsigned long>(stats.defFileBytes),
+           static_cast<unsigned long>(defEntries));
+  drawText(50, 387, details, 1, MUTED);
 }
 
 static void drawTyreSyncStatusLive() {
@@ -2125,7 +2292,8 @@ static void drawUdaPlaceholderStatic() {
 static void drawDefAccumulatedLive() {
   char buf[40];
   fillRect(38, 434, 430, 32, CARD);
-  snprintf(buf, sizeof(buf), "%.3f L", trip.defEstimatedLiters);
+  snprintf(buf, sizeof(buf), "%.3f L",
+           trip.defEstimatedLiters * (double(defFactorPpm) / 1000000.0));
   drawText(38, 435, buf, 4, WHITE);
 }
 
@@ -2993,7 +3161,8 @@ static void drawTyreDetailStatic() {
            lastDistanceValidMs && millis() - lastDistanceValidMs <= CUMULATIVE_FRESH_MS &&
            !distanceBootCandidate ? "DISTANCE LIVE" : "DISTANCE LAST KNOWN",
            1, tyreDistanceTrusted() ? MUTED : AMBER);
-  fillRoundRect(42, 274, 716, 78, 7, inset);
+  fillRoundRect(42, 274, 350, 78, 7, inset);
+  fillRoundRect(406, 274, 352, 78, 7, inset);
   if (!tyre_state::ready()) {
     drawText(62, 289, "TYRE STORAGE UNAVAILABLE", 2, AMBER);
     drawText(62, 328, "NO DATA CAN BE CHANGED", 1, MUTED);
@@ -3018,6 +3187,14 @@ static void drawTyreDetailStatic() {
   } else {
     drawText(62, 289, "NO TYRE DATA", 3, MUTED);
     drawText(62, 328, "SELECT THIS POSITION, THEN TAP NEW", 1, MUTED);
+  }
+  if (tyre_state::ready() && tyre_state::active(selectedTyre)) {
+    drawText(426, 284, "FITTED ODO", 2, MUTED);
+    uint32_t fittedRaw = 0;
+    if (tyre_state::fittedOdometerRaw(selectedTyre, fittedRaw)) {
+      snprintf(label, sizeof(label), "%.3f KM", double(fittedRaw) * 0.005);
+      drawText(426, 316, label, 3, WHITE);
+    } else drawText(426, 316, "-- KM", 3, MUTED);
   }
 }
 
@@ -3273,6 +3450,9 @@ static void drawPageStatic() {
   else if (currentPage == Page::LogFiles) drawLogFilesStatic();
   else if (currentPage == Page::Settings) drawSettingsHubStatic();
   else if (currentPage == Page::FuelCorrection) drawFuelCorrectionStatic();
+  else if (currentPage == Page::DefCorrection) drawDefCorrectionStatic();
+  else if (currentPage == Page::DefRefill) drawDefRefillStatic();
+  else if (currentPage == Page::DefReview) drawDefRefillStatic();
   else if (currentPage == Page::ScreenLock) drawScreenLockStatic();
   else if (currentPage == Page::RefuelPrompt) drawRefuelPromptStatic();
   else if (currentPage == Page::TripResetChoice) drawTripResetChoiceStatic();
@@ -3420,29 +3600,30 @@ static void drawAftertreatmentLive(uint32_t now) {
   const AftertreatmentReading *readings[3] = {&outletNox, &defRequested, &defEstimated};
   const int xs[3] = {38, 428, 38};
   const int valueYs[3] = {155, 155, 282};
-  const int statusYs[3] = {214, 214, 343};
+  const int statusYs[3] = {214, 214, 315};
   char buf[48];
   for (uint8_t i = 0; i < 3; ++i) {
     const AftertreatmentReading &reading = *readings[i];
     bool fresh = reading.lastMs && now - reading.lastMs <= (i == 0 ? NOX_FRESH_MS : DOSE_FRESH_MS);
     fillRect(xs[i], valueYs[i], 300, 32, CARD);
-    fillRect(xs[i], statusYs[i], 145, 18, CARD);
+    fillRect(i == 2 ? 296 : xs[i], statusYs[i], i == 2 ? 84 : 145, 18, CARD);
     if (fresh && reading.valid) {
       if (i == 0) snprintf(buf, sizeof(buf), "%.1f", reading.value);
       else snprintf(buf, sizeof(buf), "%.2f", reading.value);
       drawText(xs[i], valueYs[i], buf, 4, WHITE);
-      drawText(xs[i], statusYs[i], "LIVE", 2, GREEN);
+      drawText(i == 2 ? 296 : xs[i], statusYs[i], "LIVE", 2, GREEN);
     } else {
       drawText(xs[i], valueYs[i], "--", 4, MUTED);
-      drawText(xs[i], statusYs[i], !reading.lastMs ? "WAITING" : fresh ? "UNAVAILABLE" : "STALE",
+      drawText(i == 2 ? 296 : xs[i], statusYs[i],
+               i == 2 ? (!reading.lastMs ? "WAIT" : fresh ? "N/A" : "STALE") :
+               (!reading.lastMs ? "WAITING" : fresh ? "UNAVAILABLE" : "STALE"),
                2, AMBER);
     }
   }
-  const uint16_t resetColor = defResetHoldMs ? AMBER : CYAN;
-  drawOutlineButton(190, 337, 180, 34, resetColor);
-  drawText(defResetFeedbackMs && now - defResetFeedbackMs < 2500 ? 226 : 196,
-           347, defResetFeedbackMs && now - defResetFeedbackMs < 2500 ?
-           "DEF RESET" : "HOLD DEF RESET", 2, resetColor);
+  drawOutlineButton(38, 337, 160, 34, GREEN);
+  drawText(44, 347, "DEF REFILL", 2, GREEN);
+  drawOutlineButton(210, 337, 160, 34, CYAN);
+  drawText(233, 347, "TOP UP", 2, CYAN);
   drawUdaStatusCardLive(now);
 }
 
@@ -3663,6 +3844,13 @@ static void drawLive() {
   if (tyreDistancePage && lastTyreDrawKm >= 0.0 &&
       fabs(tripExtras.longTerm.km - lastTyreDrawKm) >= tyreRedrawStepKm)
     pageNeedsRedraw = true;
+  static int8_t lastDefEntryOdoFresh = -1;
+  if (currentPage == Page::DefRefill && !defRefillCompleted &&
+      defIntent.version != 1) {
+    const int8_t fresh = lifespanDistanceFresh(millis()) ? 1 : 0;
+    if (lastDefEntryOdoFresh != fresh) pageNeedsRedraw = true;
+    lastDefEntryOdoFresh = fresh;
+  } else lastDefEntryOdoFresh = -1;
   bool fullRedraw = pageNeedsRedraw;
   const bool keyFlashOnly = keyFlashDirty && !fullRedraw &&
       (currentPage == Page::TripLocationKeyboard ||
@@ -5765,6 +5953,9 @@ static bool validCumulativeSnapshot(const CumulativeTripSnapshot &saved) {
 }
 
 static bool saveTrip() {
+  // The DEF journal's sequence check must identify the *next* composite save
+  // as its reset. Keep unrelated trip saves from advancing that sequence.
+  if (defIntent.phase == 2 && !defResetSaveInProgress) return false;
   if (!tripDirty && !tripExtrasDirty && !anchorsDirty) return true;
   if (!tripPrefsReady) return false;
   const uint32_t started = millis();
@@ -5845,6 +6036,260 @@ static uint64_t mixAutoHistoryWord(uint64_t hash, uint64_t value) {
     value >>= 8;
   }
   return hash;
+}
+
+static uint32_t defIntentCheck(const DefIntent &intent) {
+  uint64_t hash = 14695981039346656037ULL;
+  hash = mixAutoHistoryWord(hash, intent.version);
+  hash = mixAutoHistoryWord(hash, intent.phase);
+  hash = mixAutoHistoryWord(hash, intent.preResetSequence);
+  hash = mixAutoHistoryWord(hash, intent.record.id);
+  hash = mixAutoHistoryWord(hash, static_cast<uint8_t>(intent.record.action));
+  hash = mixAutoHistoryWord(hash, intent.record.flags);
+  hash = mixAutoHistoryWord(hash, intent.record.utcSeconds);
+  hash = mixAutoHistoryWord(hash, intent.record.odometerRaw);
+  hash = mixAutoHistoryWord(hash, intent.record.uptimeMs);
+  hash = mixAutoHistoryWord(hash, intent.record.rawUsedMl);
+  hash = mixAutoHistoryWord(hash, intent.record.pumpMl);
+  hash = mixAutoHistoryWord(hash, intent.record.factorPpm);
+  return static_cast<uint32_t>(hash ^ (hash >> 32));
+}
+
+static bool validDefIntent(const DefIntent &intent) {
+  const uint16_t knownFlags = storage_log::DefOdometerValid |
+      storage_log::DefPumpLitersValid | storage_log::DefUtcValid;
+  const bool pumpValid = intent.record.flags & storage_log::DefPumpLitersValid;
+  return intent.version == 1 && (intent.phase == 1 || intent.phase == 2) &&
+         intent.record.id &&
+         (intent.record.action == storage_log::DefAction::FullRefill ||
+          intent.record.action == storage_log::DefAction::TopUp) &&
+         (intent.record.flags & ~knownFlags) == 0 &&
+         (!(intent.record.flags & storage_log::DefUtcValid) ||
+          intent.record.utcSeconds != 0) &&
+         (!(intent.record.flags & storage_log::DefOdometerValid) ||
+          intent.record.odometerRaw != UINT32_MAX) &&
+         intent.record.rawUsedMl <= 20000000ULL &&
+         (intent.phase != 2 || intent.preResetSequence != 0) &&
+         intent.record.pumpMl <= 10000000UL &&
+         (pumpValid ? intent.record.pumpMl > 0 : intent.record.pumpMl == 0) &&
+         (intent.record.action != storage_log::DefAction::TopUp || pumpValid) &&
+         intent.record.factorPpm >= MIN_DEF_FACTOR_PPM &&
+         intent.record.factorPpm <= MAX_DEF_FACTOR_PPM &&
+         intent.check == defIntentCheck(intent);
+}
+
+static bool persistDefIntent(const DefIntent &intent) {
+  if (!tripPrefsReady) return false;
+  DefIntent saved = intent;
+  saved.check = defIntentCheck(saved);
+  DefIntent readback = {};
+  if (prefs.putBytes("defIntent", &saved, sizeof(saved)) != sizeof(saved) ||
+      prefs.getBytes("defIntent", &readback, sizeof(readback)) != sizeof(readback) ||
+      !validDefIntent(readback) || readback.record.id != saved.record.id ||
+      readback.phase != saved.phase) {
+    // The write may have reached NVS even if verification failed. Until a
+    // reboot rereads that key, never allow a new ID to overwrite it.
+    defIntentInvalid = true;
+    return false;
+  }
+  defIntent = saved;
+  defIntentInvalid = false;
+  return true;
+}
+
+static bool saveDefFactor(uint32_t factorPpm) {
+  if (!tripPrefsReady || factorPpm < MIN_DEF_FACTOR_PPM ||
+      factorPpm > MAX_DEF_FACTOR_PPM || factorPpm % 10 != 0 ||
+      prefs.putUInt("defCorr", factorPpm) != sizeof(uint32_t)) {
+    snprintf(defNotice, sizeof(defNotice), "DEF FACTOR SAVE FAILED");
+    pageNeedsRedraw = true;
+    return false;
+  }
+  defFactorPpm = factorPpm;
+  defFactorDraftPpm = factorPpm;
+  snprintf(defNotice, sizeof(defNotice), "DEF FACTOR SAVED");
+  pageNeedsRedraw = true;
+  return true;
+}
+
+static bool stageDefEvent(storage_log::DefAction action, bool pumpReady,
+                          double pumpLitres) {
+  if (defIntent.version == 1 || defIntentInvalid || !tripPrefsReady) {
+    snprintf(defNotice, sizeof(defNotice), "PREVIOUS DEF LOG STILL PENDING");
+    return false;
+  }
+  const storage_log::Stats log = storage_log::stats();
+  if (!log.defFileReady || !log.startupComplete) {
+    snprintf(defNotice, sizeof(defNotice), "WAIT FOR SD DEF LOG");
+    return false;
+  }
+  if (!lifespanDistanceFresh(millis()) ||
+      cumulativeAnchors.distanceRaw >= 0xFB000000UL) {
+    snprintf(defNotice, sizeof(defNotice), "WAIT FOR LIVE ECM ODOMETER");
+    return false;
+  }
+  if (action == storage_log::DefAction::TopUp && !pumpReady) {
+    snprintf(defNotice, sizeof(defNotice), "ENTER DEF TOP UP LITRES");
+    return false;
+  }
+  if (!isfinite(trip.defEstimatedLiters) || trip.defEstimatedLiters < 0 ||
+      trip.defEstimatedLiters > 20000.0 ||
+      (pumpReady && (!isfinite(pumpLitres) || pumpLitres < 0.001 ||
+                     pumpLitres > 10000.0))) {
+    snprintf(defNotice, sizeof(defNotice), "DEF VALUES OUT OF RANGE");
+    return false;
+  }
+  // Commit the raw interval before creating its SD transaction. The UDA
+  // accumulator can continue increasing while the worker writes this event.
+  if (!saveTrip()) {
+    snprintf(defNotice, sizeof(defNotice), "TRIP SAVE FAILED / DEF KEPT");
+    return false;
+  }
+  const uint32_t lastId = prefs.getUInt("defNext", 0);
+  if (lastId == UINT32_MAX ||
+      prefs.putUInt("defNext", lastId + 1) != sizeof(uint32_t)) {
+    snprintf(defNotice, sizeof(defNotice), "DEF ID SAVE FAILED");
+    return false;
+  }
+  DefIntent staged = {};
+  staged.version = 1;
+  staged.phase = 1;
+  staged.record.id = lastId + 1;
+  staged.record.action = action;
+  staged.record.flags = storage_log::DefOdometerValid;
+  staged.record.odometerRaw = cumulativeAnchors.distanceRaw;
+  staged.record.uptimeMs = millis();
+  staged.record.rawUsedMl = static_cast<uint64_t>(llround(
+      trip.defEstimatedLiters * 1000.0));
+  staged.record.factorPpm = defFactorPpm;
+  if (pumpReady) {
+    staged.record.flags |= storage_log::DefPumpLitersValid;
+    staged.record.pumpMl = static_cast<uint32_t>(llround(pumpLitres * 1000.0));
+  }
+  const time_t wallTime = time(nullptr);
+  if (wallTime >= 1700000000LL && wallTime <= UINT32_MAX) {
+    staged.record.flags |= storage_log::DefUtcValid;
+    staged.record.utcSeconds = static_cast<uint32_t>(wallTime);
+  }
+  if (!persistDefIntent(staged)) {
+    snprintf(defNotice, sizeof(defNotice), "DEF PENDING SAVE FAILED");
+    return false;
+  }
+  defIntentRetryAtMs = 0;
+  snprintf(defNotice, sizeof(defNotice), "SAVING DEF EVENT TO SD");
+  pageNeedsRedraw = true;
+  return true;
+}
+
+static void pollDefLog(uint32_t now) {
+  if (defIntent.version != 1) return;
+  if (defIntent.phase == 1) {
+    const storage_log::DefAppendResult result = storage_log::defResult();
+    if (result.id == defIntent.record.id &&
+        (result.status == storage_log::DefAppendStatus::Written ||
+         result.status == storage_log::DefAppendStatus::AlreadyPresent)) {
+      DefIntent logged = defIntent;
+      logged.phase = 2;
+      logged.preResetSequence = cumulativeSaveSequence;
+      if (!persistDefIntent(logged)) {
+        snprintf(defNotice, sizeof(defNotice), "DEF ACK SAVE FAILED / RETRYING");
+        return;
+      }
+    } else {
+      if (result.id == defIntent.record.id &&
+          (result.status == storage_log::DefAppendStatus::Pending ||
+           result.status == storage_log::DefAppendStatus::Writing)) return;
+      if (static_cast<int32_t>(now - defIntentRetryAtMs) >= 0) {
+        storage_log::submitDef(defIntent.record);
+        defIntentRetryAtMs = now + 3000;
+      }
+      return;
+    }
+  }
+  if (defIntent.phase != 2) return;
+  if (defIntent.record.action == storage_log::DefAction::FullRefill) {
+    const double savedRaw = defIntent.record.rawUsedMl / 1000.0;
+    // The composite trip sequence proves whether the reset was committed,
+    // even if power failed before this intent could be removed from NVS.
+    if (cumulativeSaveSequence == defIntent.preResetSequence) {
+      const double before = trip.defEstimatedLiters;
+      trip.defEstimatedLiters = max(0.0, before - savedRaw);
+      tripDirty = true;
+      defResetSaveInProgress = true;
+      const bool saved = saveTrip();
+      defResetSaveInProgress = false;
+      if (!saved) {
+        trip.defEstimatedLiters = before;
+        tripDirty = true;
+        snprintf(defNotice, sizeof(defNotice), "DEF RESET SAVE FAILED / RETRYING");
+        return;
+      }
+    }
+  }
+  const uint32_t finishedId = defIntent.record.id;
+  const bool full = defIntent.record.action == storage_log::DefAction::FullRefill;
+  if (!prefs.remove("defIntent") && prefs.getBytesLength("defIntent")) {
+    snprintf(defNotice, sizeof(defNotice), "DEF LOG CLEANUP RETRYING");
+    return;
+  }
+  defIntent = {};
+  defRefillCompleted = true;
+  snprintf(defNotice, sizeof(defNotice), "%s SAVED",
+           full ? "DEF FULL REFILL" : "DEF TOP UP");
+  if (autoDefCorrectionEnabled && full) {
+    defHistoryScanWanted = true;
+    defReviewOnRefill = currentPage == Page::DefRefill;
+  }
+  pageNeedsRedraw = true;
+  Serial.printf("DEF event %lu saved; interval %s\n",
+                static_cast<unsigned long>(finishedId),
+                full ? "reset" : "continued");
+}
+
+static void pollDefHistory() {
+  if (!autoDefCorrectionEnabled) return;
+  if (defHistoryScanWanted && !defHistoryScanRunning) {
+    if (storage_log::requestDefHistoryScan()) {
+      defHistoryScanWanted = false;
+      defHistoryScanRunning = true;
+    }
+  }
+  if (!defHistoryScanRunning) return;
+  const storage_log::DefHistoryResult result = storage_log::defHistoryResult();
+  if (result.status == storage_log::DefHistoryStatus::Scanning) return;
+  defHistoryScanRunning = false;
+  defHistory = result;
+  if (result.status == storage_log::DefHistoryStatus::NotReady) {
+    defHistoryScanWanted = true;
+    return;
+  }
+  defAutoReviewReady = result.status == storage_log::DefHistoryStatus::Ready &&
+      result.latestSampleFullId > defAutoActivationId &&
+      result.latestSampleFullId > defAutoHandledId &&
+      result.latestSampleFullId == result.latestFullId &&
+      result.suggestedPpm >= MIN_DEF_FACTOR_PPM &&
+      result.suggestedPpm <= MAX_DEF_FACTOR_PPM;
+  pageNeedsRedraw = true;
+}
+
+static bool finishDefReview(bool apply) {
+  if (!defAutoReviewReady || !tripPrefsReady) return false;
+  if (apply) {
+    const uint32_t rounded = ((defHistory.suggestedPpm + 5) / 10) * 10;
+    if (!saveDefFactor(rounded)) return false;
+  }
+  if (prefs.putUInt("defHandled", defHistory.latestSampleFullId) !=
+      sizeof(uint32_t)) {
+    snprintf(defNotice, sizeof(defNotice), "DEF REVIEW SAVE FAILED");
+    return false;
+  }
+  defAutoHandledId = defHistory.latestSampleFullId;
+  defAutoReviewReady = false;
+  defReviewOnRefill = false;
+  snprintf(defNotice, sizeof(defNotice), apply ?
+           "NEW DEF FACTOR APPLIED" : "CURRENT DEF FACTOR KEPT");
+  pageNeedsRedraw = true;
+  return true;
 }
 
 static uint64_t autoHistoryFingerprint(
@@ -6612,7 +7057,19 @@ static void appendTripLocationCharacter(char key) {
 
 static void openPage(Page page) {
   if (page == currentPage) return;
+  if (page == Page::Update && !tyre_sync::updatePagePauseReady()) {
+    tyre_sync::pauseForUpdatePage();
+    updatePagePending = true;
+    pageNeedsRedraw = true;
+    return;
+  }
+  if (updatePagePending && page != Page::Update) {
+    updatePagePending = false;
+    tyre_sync::resumeAfterUpdatePage();
+  }
   Page previousPage = currentPage;
+  if (previousPage == Page::Update && page != Page::Update)
+    tyre_sync::resumeAfterUpdatePage();
   if (previousPage == Page::TyreSyncPair) tyrePairCode = 0;
   if (previousPage == Page::TripResetChoice)
     storage_log::cancelLookup();
@@ -6640,6 +7097,7 @@ static void openPage(Page page) {
     pinKeyHeld = false;
   }
   currentPage = page;
+  if (page == Page::Update) updatePagePending = false;
   tyreConfirmHoldMs = 0;
   if (page == Page::FuelCorrection) {
     tripFuelFactorDraftPpm = tripFuelFactorPpm;
@@ -6657,8 +7115,6 @@ static void openPage(Page page) {
   resetHoldMs = 0;
   resetLatched = false;
   resetFeedbackMs = 0;
-  defResetHoldMs = 0;
-  defResetLatched = false;
   clearHoldMs = 0;
   clearHoldLatched = false;
   otaInstallHoldMs = 0;
@@ -6799,12 +7255,15 @@ static void openNumberEntry(NumberTarget target, uint8_t group = 0) {
   numberInput[0] = '\0';
   numberReplaceOnDigit = target != NumberTarget::PumpLitres &&
                          target != NumberTarget::TopUpLitres &&
+                         target != NumberTarget::DefPumpLitres &&
                          target != NumberTarget::StartOdometer;
   if (target == NumberTarget::TyreLife)
     snprintf(numberInput, sizeof(numberInput), "%lu",
              static_cast<unsigned long>(tyre_state::lifeKm(group)));
   else if (target == NumberTarget::FuelFactor)
     formatTripFuelFactor(tripFuelFactorPpm, numberInput, sizeof(numberInput));
+  else if (target == NumberTarget::DefFactor)
+    formatTripFuelFactor(defFactorPpm, numberInput, sizeof(numberInput));
   openPage(Page::NumberEntry);
 }
 
@@ -6819,7 +7278,8 @@ static bool parseNumberInput(double &value) {
     } else return false;
   }
   const uint8_t maxFraction = numberTarget == NumberTarget::TyreLife ? 0 :
-                              numberTarget == NumberTarget::FuelFactor ? 5 : 3;
+                              numberTarget == NumberTarget::FuelFactor ||
+                              numberTarget == NumberTarget::DefFactor ? 5 : 3;
   if (fractionalDigits > maxFraction ||
       (numberTarget == NumberTarget::TyreLife && decimalCount)) return false;
   char *end = nullptr;
@@ -6912,6 +7372,18 @@ static void saveNumberEntry() {
     settingsNotice = result;
     return;
   }
+  if (numberTarget == NumberTarget::DefFactor) {
+    if (value < 0.5 || value > 2.0) {
+      snprintf(numberNotice, sizeof(numberNotice), "USE 0.50000 TO 2.00000");
+      pageNeedsRedraw = true;
+      return;
+    }
+    defFactorDraftPpm = static_cast<uint32_t>(llround(value * 100000.0)) * 10;
+    const bool saved = saveDefFactor(defFactorDraftPpm);
+    openPage(Page::DefCorrection);
+    if (!saved) snprintf(defNotice, sizeof(defNotice), "DEF FACTOR SAVE FAILED");
+    return;
+  }
   if (numberTarget == NumberTarget::StartOdometer) {
     if (value >= double(0xFB000000UL) * 0.005) {
       snprintf(numberNotice, sizeof(numberNotice), "ODOMETER OUT OF RANGE");
@@ -6950,6 +7422,18 @@ static void saveNumberEntry() {
       snprintf(refuelNotice, sizeof(refuelNotice),
                "AUTO FACTOR CALCULATES AFTER THE TRIP IS SAVED");
     openPage(Page::RefuelPrompt);
+    return;
+  }
+  if (numberTarget == NumberTarget::DefPumpLitres) {
+    if (value < 0.001 || value > 10000.0) {
+      snprintf(numberNotice, sizeof(numberNotice), "USE 0.001 TO 10,000.000 L");
+      pageNeedsRedraw = true;
+      return;
+    }
+    defPumpLitres = value;
+    defPumpReady = true;
+    defNotice[0] = '\0';
+    openPage(Page::DefRefill);
   }
 }
 
@@ -7741,7 +8225,8 @@ static void applyConfirmedTyreChange(uint32_t now) {
       showTyreNotice("TRIP SAVE FAILED; NEW NOT STARTED");
       return;
     }
-    result = tyre_state::newTyres(tyreConfirmMask, tripExtras.longTerm.km);
+    result = tyre_state::newTyres(tyreConfirmMask, tripExtras.longTerm.km,
+                                  cumulativeAnchors.distanceRaw);
   } else if (tyreConfirmChange == TyreChange::Move) {
     result = tyre_state::move(tyreConfirmSource, tyreConfirmDestination);
   } else if (tyreConfirmChange == TyreChange::Swap) {
@@ -7925,8 +8410,6 @@ static void pollTouch(uint32_t now) {
       resetHoldMs = 0;
       resetLatched = false;
       tripLocationKeyHeld = false;
-      defResetHoldMs = 0;
-      defResetLatched = false;
       Serial.println("Backlight on by touch");
     }
     return;
@@ -7973,8 +8456,6 @@ static void pollTouch(uint32_t now) {
     resetHoldMs = 0;
     resetLatched = false;
     tripLocationKeyHeld = false;
-    defResetHoldMs = 0;
-    defResetLatched = false;
     drawLive();
     Serial.println("Backlight off by DIM");
     return;
@@ -8002,8 +8483,11 @@ static void pollTouch(uint32_t now) {
     else if (currentPage == Page::TripDetail) openPage(Page::TripEconomy);
     else if (currentPage == Page::NumberEntry) openPage(numberReturnPage);
     else if (currentPage == Page::RefuelPrompt) openPage(Page::TripDetail);
+    else if (currentPage == Page::DefRefill) openPage(Page::Aftertreatment);
+    else if (currentPage == Page::DefReview) openPage(Page::DefCorrection);
     else if (currentPage == Page::TripResetChoice) openPage(Page::TripDetail);
     else if (currentPage == Page::FuelCorrection ||
+             currentPage == Page::DefCorrection ||
              currentPage == Page::TyreSettings ||
              currentPage == Page::ScreenLock) openPage(Page::Settings);
     else if (currentPage == Page::TyreConfirm) {
@@ -8083,6 +8567,7 @@ static void pollTouch(uint32_t now) {
     return;
   }
   if (currentPage == Page::Connections) {
+    if (updatePagePending) return;
     if (!touched) return;
     if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[0], HOME_TILE_W, HOME_TILE_H))
       openPage(Page::Update);
@@ -8120,6 +8605,8 @@ static void pollTouch(uint32_t now) {
       openPage(Page::TyreSettings);
     else if (inside(point, HOME_TILE_X[0], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
       openPage(Page::ScreenLock);
+    else if (inside(point, HOME_TILE_X[1], HOME_TILE_Y[1], HOME_TILE_W, HOME_TILE_H))
+      openPage(Page::DefCorrection);
     return;
   }
   if (currentPage == Page::ScreenLock) {
@@ -8148,6 +8635,69 @@ static void pollTouch(uint32_t now) {
       fuelAutoReviewReturnPage = Page::FuelCorrection;
       refuelProgress = RefuelProgress::FactorReview;
       openPage(Page::RefuelPrompt);
+    }
+    return;
+  }
+  if (currentPage == Page::DefCorrection) {
+    if (!touched) return;
+    if (inside(point, 42, 223, 340, 65))
+      openNumberEntry(NumberTarget::DefFactor);
+    else if (inside(point, 410, 223, 348, 65)) {
+      if (!tripPrefsReady) {
+        snprintf(defNotice, sizeof(defNotice), "DEF SETTINGS UNAVAILABLE");
+      } else {
+        const bool next = !autoDefCorrectionEnabled;
+        const uint32_t activation = prefs.getUInt("defNext", 0);
+        if (next && prefs.putUInt("defActivate", activation) != sizeof(uint32_t))
+          snprintf(defNotice, sizeof(defNotice), "DEF AUTO SAVE FAILED");
+        else if (prefs.putBool("defAuto", next) != sizeof(bool))
+          snprintf(defNotice, sizeof(defNotice), "DEF AUTO SAVE FAILED");
+        else {
+          autoDefCorrectionEnabled = next;
+          if (next) defAutoActivationId = activation;
+          defHistoryScanWanted = next;
+          defHistoryScanRunning = false;
+          defAutoReviewReady = false;
+          snprintf(defNotice, sizeof(defNotice),
+                   next ? "AUTO DEF CORRECTION ON" : "AUTO DEF CORRECTION OFF");
+        }
+      }
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
+    } else if (defAutoReviewReady && inside(point, 42, 302, 716, 70))
+      openPage(Page::DefReview);
+    return;
+  }
+  if (currentPage == Page::DefReview || currentPage == Page::DefRefill) {
+    if (!touched) return;
+    const bool reviewing = defAutoReviewReady &&
+        (currentPage == Page::DefReview ||
+         (defRefillCompleted && defReviewOnRefill));
+    if (reviewing) {
+      if (inside(point, 42, 264, 340, 55)) {
+        if (finishDefReview(true) && currentPage == Page::DefReview)
+          openPage(Page::DefCorrection);
+      } else if (inside(point, 410, 264, 348, 55)) {
+        if (finishDefReview(false) && currentPage == Page::DefReview)
+          openPage(Page::DefCorrection);
+      }
+      return;
+    }
+    if (currentPage == Page::DefReview) return;
+    if (defRefillCompleted) {
+      if (inside(point, 42, 264, 716, 55)) openPage(Page::Aftertreatment);
+      return;
+    }
+    if (defIntent.version == 1) return;
+    if (inside(point, 42, 264, 340, 55)) {
+      openNumberEntry(NumberTarget::DefPumpLitres);
+      return;
+    }
+    if (inside(point, 410, 264, 348, 55) &&
+        (defPumpReady || defRefillAction == storage_log::DefAction::FullRefill)) {
+      stageDefEvent(defRefillAction, defPumpReady, defPumpLitres);
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
     }
     return;
   }
@@ -8833,32 +9383,22 @@ static void pollTouch(uint32_t now) {
   }
   if (currentPage == Page::UdaDoserSampling) return;
   if (currentPage == Page::Aftertreatment) {
-    bool hit = touched && inside(point, 190, 337, 180, 34);
-    if (hit) {
-      lastDefResetTouchMs = now;
-      if (!defResetHoldMs) {
-        defResetHoldMs = now;
-        Serial.printf("DEF reset button touch x=%d y=%d\n", point.x, point.y);
-      }
-      if (!defResetLatched && now - defResetHoldMs >= 1500) {
-        trip.defEstimatedLiters = 0;
-        tripDirty = true;
-        saveTrip();
-        defResetLatched = true;
-        defResetFeedbackMs = now;
-        Serial.println("DEF estimate reset by touch");
-      }
-    } else {
-      if (now - lastDefResetTouchMs > 150) {
-        defResetHoldMs = 0;
-        defResetLatched = false;
-      }
-      if (touched && inside(point, 410, 243, 370, 132)) {
-        udaDetailReturnPage = Page::Aftertreatment;
-        openPage(Page::UdaDetail);
-      } else if (touched && inside(point, 545, 399, 235, 74))
-        openPage(Page::UdaTools);
-    }
+    if (!touched) return;
+    if (inside(point, 38, 337, 160, 34) ||
+        inside(point, 210, 337, 160, 34)) {
+      defRefillAction = inside(point, 210, 337, 160, 34) ?
+          storage_log::DefAction::TopUp : storage_log::DefAction::FullRefill;
+      defPumpReady = false;
+      defPumpLitres = 0;
+      defRefillCompleted = false;
+      defReviewOnRefill = false;
+      defNotice[0] = '\0';
+      openPage(Page::DefRefill);
+    } else if (inside(point, 410, 243, 370, 132)) {
+      udaDetailReturnPage = Page::Aftertreatment;
+      openPage(Page::UdaDetail);
+    } else if (inside(point, 545, 399, 235, 74))
+      openPage(Page::UdaTools);
     return;
   }
 }
@@ -8960,6 +9500,15 @@ void setup() {
       tripFuelFactorPpm = storedFactor;
     else Serial.println("Invalid stored trip fuel correction; using default");
     tripFuelFactorDraftPpm = tripFuelFactorPpm;
+    const uint32_t storedDefFactor = prefs.getUInt("defCorr", DEFAULT_DEF_FACTOR_PPM);
+    if (storedDefFactor >= MIN_DEF_FACTOR_PPM &&
+        storedDefFactor <= MAX_DEF_FACTOR_PPM && storedDefFactor % 10 == 0)
+      defFactorPpm = storedDefFactor;
+    defFactorDraftPpm = defFactorPpm;
+    autoDefCorrectionEnabled = prefs.getBool("defAuto", false);
+    defAutoActivationId = prefs.getUInt("defActivate", 0);
+    defAutoHandledId = prefs.getUInt("defHandled", 0);
+    defHistoryScanWanted = autoDefCorrectionEnabled;
     if (prefs.getBytesLength("names") == sizeof(tripNames)) {
       TripNames saved = {};
       if (prefs.getBytes("names", &saved, sizeof(saved)) == sizeof(saved)) {
@@ -9043,6 +9592,20 @@ void setup() {
             validTripStarts(saved)) {
           tripStarts = saved;
         }
+      }
+    }
+    const size_t defIntentBytes = prefs.getBytesLength("defIntent");
+    if (defIntentBytes) {
+      DefIntent saved = {};
+      if (defIntentBytes == sizeof(saved) &&
+          prefs.getBytes("defIntent", &saved, sizeof(saved)) == sizeof(saved) &&
+          validDefIntent(saved)) {
+        defIntent = saved;
+        Serial.printf("Pending DEF event %lu recovered\n",
+                      static_cast<unsigned long>(saved.record.id));
+      } else {
+        defIntentInvalid = true;
+        Serial.println("Invalid DEF intent; new DEF events disabled");
       }
     }
     if (prefs.getBytesLength("topUpReceipt") == sizeof(TopUpReceipt)) {
@@ -9167,6 +9730,9 @@ void setup() {
 
 void loop() {
   uint32_t now = millis();
+  if (defIntent.phase == 2) pollDefLog(now);
+  if (updatePagePending && tyre_sync::updatePagePauseReady())
+    openPage(Page::Update);
   ota::service();
   static uint32_t lastTyreSyncStartMs = 0;
   if (now - lastTyreSyncStartMs >= 5000) {
@@ -9243,6 +9809,8 @@ void loop() {
   pollTopUpLog(now);
   pollTripArchive(now);
   pollFuelAutoHistory();
+  pollDefLog(now);
+  pollDefHistory();
   if (currentPage == Page::TripResetChoice) pollTripResetLookup(now);
   advanceKeyFlash(now);
   serviceStorageClock(now);

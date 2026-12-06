@@ -24,6 +24,12 @@ struct Snapshot {
 
 // Start a low-priority network worker after Wi-Fi and NVS have initialized.
 bool begin();
+// Request a nonblocking stop before opening the Update page. Poll
+// updatePagePauseReady() from the normal display/CAN loop; only open the page
+// after it returns true, so no website request remains in flight there.
+void pauseForUpdatePage();
+bool updatePagePauseReady();
+void resumeAfterUpdatePage();
 // Called only by the OTA worker, never from the CAN/display loop.
 bool pauseForOta(uint32_t timeoutMs = 20000);
 void resumeAfterOta();

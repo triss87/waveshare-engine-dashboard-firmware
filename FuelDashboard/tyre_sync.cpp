@@ -57,13 +57,19 @@ static_assert(sizeof(CursorBlob) == 24, "Unexpected tyre sync cursor layout");
 SemaphoreHandle_t stateMutex = nullptr;
 TaskHandle_t workerHandle = nullptr;
 std::atomic<bool> pauseRequested{false};
+std::atomic<bool> updatePagePauseRequested{false};
 std::atomic<bool> workerStopped{true};
+std::atomic<uint32_t> workerStoppedAtMs{0};
 ConfigBlob currentConfig = {};
 CursorBlob currentCursor = {};
 uint32_t configGeneration = 0;
 char stateText[40] = "NOT CONFIGURED";
 int32_t lastHttpStatus = 0;
 uint32_t lastSuccessMs = 0;
+
+bool syncPauseRequested() {
+  return pauseRequested.load() || updatePagePauseRequested.load();
+}
 
 uint32_t crc32(const uint8_t *bytes, size_t length) {
   uint32_t crc = UINT32_MAX;
@@ -233,7 +239,7 @@ esp_err_t onSyncHeader(esp_http_client_event_t *event) {
 bool request(const ConfigBlob &config, const char *deviceId,
              const char *path, uint8_t *record, ResponseHeaders &headers,
              int32_t &httpCode, size_t bodyBytes = storage_log::kTyreRecordBytes) {
-  if (!validOrigin(config.url) || pauseRequested.load() || ota::busy()) return false;
+  if (!validOrigin(config.url) || syncPauseRequested() || ota::busy()) return false;
   const String endpoint = String(config.url) + path;
   esp_http_client_config_t options = {};
   options.url = endpoint.c_str();
@@ -437,9 +443,10 @@ void worker(void *) {
   uint32_t lastCheckpointMs = 0;
   uint32_t checkpointGeneration = 0;
   for (;;) {
-    if (pauseRequested.load()) {
+    if (syncPauseRequested()) {
       setState("PAUSED FOR UPDATE");
       workerHandle = nullptr;
+      workerStoppedAtMs.store(millis());
       workerStopped.store(true);
       vTaskDelete(nullptr);
       return;
@@ -603,7 +610,7 @@ void worker(void *) {
 } // namespace
 
 bool begin() {
-  if (pauseRequested.load() || ota::busy() || workerHandle) return true;
+  if (syncPauseRequested() || ota::busy() || workerHandle) return true;
   if (!stateMutex) {
     stateMutex = xSemaphoreCreateMutex();
     if (!stateMutex) return false;
@@ -657,6 +664,24 @@ bool begin() {
     return false;
   }
   return true;
+}
+
+void pauseForUpdatePage() {
+  updatePagePauseRequested.store(true);
+}
+
+bool updatePagePauseReady() {
+  if (!updatePagePauseRequested.load() || !workerStopped.load()) return false;
+  // The worker marks itself stopped just before self-deleting. Give the idle
+  // task time to reclaim its 16 KiB stack before the Update page becomes live.
+  const uint32_t stoppedAt = workerStoppedAtMs.load();
+  return !stoppedAt || millis() - stoppedAt >= 50;
+}
+
+void resumeAfterUpdatePage() {
+  updatePagePauseRequested.store(false);
+  // OTA has its own independent pause. If it remains active, begin() and all
+  // website requests continue to be gated until the OTA worker completes.
 }
 
 bool pauseForOta(uint32_t timeoutMs) {
