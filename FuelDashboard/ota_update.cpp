@@ -1,4 +1,5 @@
 #include "ota_update.h"
+#include "tyre_sync.h"
 
 #include <Arduino.h>
 #include <Preferences.h>
@@ -475,7 +476,9 @@ bool downloadAndInstall(const Manifest &release) {
 
 void worker(void *argument) {
   bool doInstall = reinterpret_cast<uintptr_t>(argument) == 2;
-  if (doInstall) {
+  if (!tyre_sync::pauseForOta()) {
+    setFailed("Upload worker busy; retry update");
+  } else if (doInstall) {
     Manifest selected;
     portENTER_CRITICAL(&g_mux);
     selected = g_available;
@@ -488,6 +491,7 @@ void worker(void *argument) {
   g_workerActive = false;
   g_installWorkerActive = false;
   portEXIT_CRITICAL(&g_mux);
+  tyre_sync::resumeAfterOta();
   vTaskDelete(nullptr);
 }
 

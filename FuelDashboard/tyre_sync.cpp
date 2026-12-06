@@ -17,6 +17,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <atomic>
 
 namespace tyre_sync {
 namespace {
@@ -55,6 +56,8 @@ static_assert(sizeof(CursorBlob) == 24, "Unexpected tyre sync cursor layout");
 
 SemaphoreHandle_t stateMutex = nullptr;
 TaskHandle_t workerHandle = nullptr;
+std::atomic<bool> pauseRequested{false};
+std::atomic<bool> workerStopped{true};
 ConfigBlob currentConfig = {};
 CursorBlob currentCursor = {};
 uint32_t configGeneration = 0;
@@ -230,7 +233,7 @@ esp_err_t onSyncHeader(esp_http_client_event_t *event) {
 bool request(const ConfigBlob &config, const char *deviceId,
              const char *path, uint8_t *record, ResponseHeaders &headers,
              int32_t &httpCode, size_t bodyBytes = storage_log::kTyreRecordBytes) {
-  if (!validOrigin(config.url)) return false;
+  if (!validOrigin(config.url) || pauseRequested.load() || ota::busy()) return false;
   const String endpoint = String(config.url) + path;
   esp_http_client_config_t options = {};
   options.url = endpoint.c_str();
@@ -377,6 +380,10 @@ void stepOdometer(const ConfigBlob &config, const char *deviceId,
   const storage_log::Stats log = storage_log::stats();
   if (!log.running || !log.startupComplete || !log.fileReady ||
       log.fileBytes < storage_log::kBinaryHeaderBytes) return;
+  const uint32_t count = (log.fileBytes - storage_log::kBinaryHeaderBytes) /
+                         storage_log::kBinaryRecordBytes;
+  if (checked && sequence == count) { retryAt = 0; return; }
+  if (!count && !sequence) { retryAt = 0; return; }
   if (!checked || millis() - lastCheckMs >= kCheckpointMs) {
     ResponseHeaders headers;
     int32_t code = 0;
@@ -389,8 +396,6 @@ void stepOdometer(const ConfigBlob &config, const char *deviceId,
     sequence = remoteSequence; checksum = remoteCrc;
     checked = true; lastCheckMs = millis();
   }
-  const uint32_t count = (log.fileBytes - storage_log::kBinaryHeaderBytes) /
-                         storage_log::kBinaryRecordBytes;
   // Never append a replaced card over different server history.
   if (sequence > count) return;
   if (sequence) {
@@ -432,6 +437,13 @@ void worker(void *) {
   uint32_t lastCheckpointMs = 0;
   uint32_t checkpointGeneration = 0;
   for (;;) {
+    if (pauseRequested.load()) {
+      setState("PAUSED FOR UPDATE");
+      workerHandle = nullptr;
+      workerStopped.store(true);
+      vTaskDelete(nullptr);
+      return;
+    }
     ConfigBlob config = {};
     CursorBlob cursor = {};
     uint32_t generation = 0;
@@ -471,8 +483,9 @@ void worker(void *) {
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
-    if (checkpointGeneration != generation ||
-        millis() - lastCheckpointMs >= kCheckpointMs) {
+    if (cursor.nextOffset < log.tyreFileBytes &&
+        (checkpointGeneration != generation ||
+         millis() - lastCheckpointMs >= kCheckpointMs)) {
       uint32_t remoteSequence = 0;
       uint32_t remoteCrc = 0;
       int32_t httpCode = 0;
@@ -590,7 +603,7 @@ void worker(void *) {
 } // namespace
 
 bool begin() {
-  if (workerHandle) return true;
+  if (pauseRequested.load() || ota::busy() || workerHandle) return true;
   if (!stateMutex) {
     stateMutex = xSemaphoreCreateMutex();
     if (!stateMutex) return false;
@@ -635,13 +648,32 @@ bool begin() {
   // Leave the network task unallocated until this LCD has been paired. This
   // preserves internal heap for the existing diagnostics and OTA service.
   if (!currentConfig.url[0]) return true;
+  workerStopped.store(false);
   if (xTaskCreatePinnedToCore(worker, "tyre_sync", 16384, nullptr, 0,
                               &workerHandle, 0) != pdPASS) {
     workerHandle = nullptr;
+    workerStopped.store(true);
     setState("WORKER START RETRY");
     return false;
   }
   return true;
+}
+
+bool pauseForOta(uint32_t timeoutMs) {
+  pauseRequested.store(true);
+  const uint32_t start = millis();
+  while (!workerStopped.load() && millis() - start < timeoutMs)
+    vTaskDelay(pdMS_TO_TICKS(20));
+  if (!workerStopped.load()) return false;
+  // FreeRTOS's idle task must reclaim the deleted worker's stack/TCB.
+  vTaskDelay(pdMS_TO_TICKS(50));
+  return true;
+}
+
+void resumeAfterOta() {
+  pauseRequested.store(false);
+  // The normal main-loop begin retry starts uploads after the OTA stack has
+  // been freed. No NVS credential, cursor or SD record is changed.
 }
 
 ConfigResult configure(const char *url, const char *token) {

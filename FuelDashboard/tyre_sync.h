@@ -24,6 +24,9 @@ struct Snapshot {
 
 // Start a low-priority network worker after Wi-Fi and NVS have initialized.
 bool begin();
+// Called only by the OTA worker, never from the CAN/display loop.
+bool pauseForOta(uint32_t timeoutMs = 20000);
+void resumeAfterOta();
 // The destination accepts https://gmt016.com with verified TLS, or a
 // private IPv4 HTTP origin for local tests. Empty URL and token disable sync.
 // The device credential is saved once in NVS, never compiled into firmware.

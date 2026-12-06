@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.58.1 — 2026-12-06
+
+- Pause the log uploader in the OTA worker before TLS, stop new uploader requests and release its 16 KiB task stack. Resume automatically after an update check or failure, preserving NVS credentials, cursors and SD logs. The CAN/display loop does not wait for the pause.
+- Stop idle checkpoint polling. Tyre uploads/checkpoints run only when SD has unacknowledged activity; odometer checks stop after catch-up until another record is saved.
+- Address the observed v0.57.0 HTTPS update failure where minimum internal heap reached 268 bytes. Retain all v0.58.0 odometer upload behavior; actual resource and update checks require hardware verification.
+
 ## 0.58.0 — 2026-12-06
 
 - Upload every saved ODO1 odometer record through the existing verified HTTPS worker and device credential. Wrap its original 16 bytes with a file-position sequence and CRC without rewriting the SD log.
