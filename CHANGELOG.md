@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.57.0 — 2026-12-06
+
+- Send the existing tyre activity journal directly to https://gmt016.com using certificate and hostname verification with the ESP trust bundle. Device credentials remain in NVS, never in public firmware or browser files.
+- Keep ordered background upload, exact durable acknowledgements, retry after outages, and checkpoint replay. Synchronize network time in the low-priority worker before TLS; never block the display or CAN loop. Refuse redirects so device credentials cannot be forwarded to another host.
+- Retain private-LAN HTTP origins for local tests. One-time configuration is required; subsequent tyre changes upload automatically while Wi-Fi and the server are reachable.
+
 ## 0.56.0 â€” 2026-12-06
 
 - Add ordered upload of the SD tyre journal to the selected local Truck Website receiver. A low-priority worker sends one validated TYR1 record at a time, accepts only an exact device/sequence/CRC acknowledgement, and retries the oldest unacknowledged record after Wi-Fi, server, or power interruptions. A server checkpoint can trigger replay after server data loss.

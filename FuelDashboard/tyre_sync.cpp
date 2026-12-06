@@ -4,7 +4,8 @@
 #include "storage_log.h"
 
 #include <Arduino.h>
-#include <HTTPClient.h>
+#include <esp_crt_bundle.h>
+#include <esp_http_client.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <freertos/FreeRTOS.h>
@@ -14,11 +15,14 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <time.h>
 
 namespace tyre_sync {
 namespace {
 
-constexpr uint32_t kConfigMagic = 0x31595354U; // TSY1
+constexpr uint32_t kLegacyConfigMagic = 0x31595354U; // TSY1, LAN-only
+constexpr uint32_t kConfigMagic = 0x32595354U; // TSY2, verified cloud HTTPS
 constexpr uint32_t kCursorMagic = 0x31524354U; // TCR1
 constexpr uint32_t kFirstRecordOffset = storage_log::kTyreHeaderBytes;
 constexpr uint32_t kRetryMs = 5000;
@@ -76,7 +80,8 @@ uint32_t readLe32(const uint8_t *bytes) {
 }
 
 bool validConfig(const ConfigBlob &config) {
-  return config.magic == kConfigMagic && config.revision != 0 &&
+  return (config.magic == kConfigMagic || config.magic == kLegacyConfigMagic) &&
+      config.revision != 0 &&
       memchr(config.url, '\0', sizeof(config.url)) &&
       memchr(config.token, '\0', sizeof(config.token)) &&
       config.crc32 == crc32(reinterpret_cast<const uint8_t *>(&config),
@@ -157,6 +162,11 @@ bool parsePrivateHttpOrigin(const char *url) {
   return true;
 }
 
+bool validOrigin(const char *url) {
+  return url && (strcmp(url, "https://gmt016.com") == 0 ||
+                 parsePrivateHttpOrigin(url));
+}
+
 bool validBearerToken(const char *token) {
   if (!token) return false;
   const size_t length = strlen(token);
@@ -189,61 +199,88 @@ void deviceIdText(char *out) {
            static_cast<unsigned long long>(ESP.getEfuseMac()));
 }
 
-bool collectExactAck(HTTPClient &http, const char *deviceId,
-                     uint32_t expectedSequence, uint32_t expectedCrc) {
-  uint32_t sequence = 0;
-  uint32_t recordCrc = 0;
-  return http.header("X-Tyre-Device-Id") == deviceId &&
-      parseDecimalHeader(http.header("X-Tyre-Sequence"), sequence) &&
-      parseDecimalHeader(http.header("X-Tyre-Crc32"), recordCrc) &&
-      sequence == expectedSequence && recordCrc == expectedCrc;
+struct ResponseHeaders {
+  char device[17] = {};
+  char sequence[11] = {};
+  char crc[11] = {};
+  bool invalid = false;
+};
+
+esp_err_t onSyncHeader(esp_http_client_event_t *event) {
+  if (event->event_id != HTTP_EVENT_ON_HEADER || !event->header_key ||
+      !event->header_value) return ESP_OK;
+  ResponseHeaders *headers = static_cast<ResponseHeaders *>(event->user_data);
+  char *target = nullptr;
+  size_t capacity = 0;
+  if (strcasecmp(event->header_key, "X-Tyre-Device-Id") == 0) {
+    target = headers->device; capacity = sizeof(headers->device);
+  } else if (strcasecmp(event->header_key, "X-Tyre-Sequence") == 0) {
+    target = headers->sequence; capacity = sizeof(headers->sequence);
+  } else if (strcasecmp(event->header_key, "X-Tyre-Crc32") == 0) {
+    target = headers->crc; capacity = sizeof(headers->crc);
+  }
+  if (target) {
+    if (target[0] || strlen(event->header_value) >= capacity)
+      headers->invalid = true;
+    else snprintf(target, capacity, "%s", event->header_value);
+  }
+  return ESP_OK;
+}
+
+bool request(const ConfigBlob &config, const char *deviceId,
+             const char *path, uint8_t *record, ResponseHeaders &headers,
+             int32_t &httpCode) {
+  if (!validOrigin(config.url)) return false;
+  const String endpoint = String(config.url) + path;
+  esp_http_client_config_t options = {};
+  options.url = endpoint.c_str();
+  options.crt_bundle_attach = esp_crt_bundle_attach;
+  options.event_handler = onSyncHeader;
+  options.user_data = &headers;
+  options.timeout_ms = 10000;
+  options.buffer_size = 4096;
+  options.buffer_size_tx = 1024;
+  options.disable_auto_redirect = true; // Never forward device credentials.
+  options.user_agent = "EngineDashboard-TyreSync/2";
+  esp_http_client_handle_t client = esp_http_client_init(&options);
+  if (!client) return false;
+  const String authorization = String("Bearer ") + config.token;
+  esp_http_client_set_header(client, "Authorization", authorization.c_str());
+  esp_http_client_set_header(client, "X-Tyre-Device-Id", deviceId);
+  if (record) {
+    esp_http_client_set_method(client, HTTP_METHOD_POST);
+    esp_http_client_set_header(client, "Content-Type", "application/octet-stream");
+    esp_http_client_set_post_field(client, reinterpret_cast<const char *>(record),
+                                   storage_log::kTyreRecordBytes);
+  }
+  const esp_err_t result = esp_http_client_perform(client);
+  httpCode = result == ESP_OK ? esp_http_client_get_status_code(client) :
+                                static_cast<int32_t>(result) * -1;
+  esp_http_client_cleanup(client);
+  return result == ESP_OK && !headers.invalid &&
+         strcmp(headers.device, deviceId) == 0;
 }
 
 bool requestCheckpoint(const ConfigBlob &config, const char *deviceId,
                        uint32_t &remoteSequence, uint32_t &remoteCrc,
                        int32_t &httpCode) {
-  WiFiClient client;
-  HTTPClient http;
-  const String endpoint = String(config.url) + kCheckpointPath;
-  if (!http.begin(client, endpoint)) return false;
-  http.setConnectTimeout(1200);
-  http.setTimeout(2500);
-  http.setReuse(false);
-  http.addHeader("Authorization", String("Bearer ") + config.token);
-  http.addHeader("X-Tyre-Device-Id", deviceId);
-  static const char *keys[] = {
-      "X-Tyre-Device-Id", "X-Tyre-Sequence", "X-Tyre-Crc32"};
-  http.collectHeaders(keys, 3);
-  httpCode = http.GET();
-  const bool accepted = httpCode == 200 &&
-      http.header("X-Tyre-Device-Id") == deviceId &&
-      parseDecimalHeader(http.header("X-Tyre-Sequence"), remoteSequence) &&
-      parseDecimalHeader(http.header("X-Tyre-Crc32"), remoteCrc);
-  http.end();
-  return accepted;
+  ResponseHeaders headers;
+  return request(config, deviceId, kCheckpointPath, nullptr, headers, httpCode) &&
+      httpCode == 200 &&
+      parseDecimalHeader(String(headers.sequence), remoteSequence) &&
+      parseDecimalHeader(String(headers.crc), remoteCrc);
 }
 
 bool uploadRecord(const ConfigBlob &config, const char *deviceId,
                   uint8_t *record, uint32_t sequence, uint32_t recordCrc,
                   int32_t &httpCode) {
-  WiFiClient client;
-  HTTPClient http;
-  const String endpoint = String(config.url) + kEventPath;
-  if (!http.begin(client, endpoint)) return false;
-  http.setConnectTimeout(1200);
-  http.setTimeout(2500);
-  http.setReuse(false);
-  http.addHeader("Authorization", String("Bearer ") + config.token);
-  http.addHeader("X-Tyre-Device-Id", deviceId);
-  http.addHeader("Content-Type", "application/octet-stream");
-  static const char *keys[] = {
-      "X-Tyre-Device-Id", "X-Tyre-Sequence", "X-Tyre-Crc32"};
-  http.collectHeaders(keys, 3);
-  httpCode = http.POST(record, storage_log::kTyreRecordBytes);
-  const bool accepted = (httpCode == 200 || httpCode == 201) &&
-      collectExactAck(http, deviceId, sequence, recordCrc);
-  http.end();
-  return accepted;
+  ResponseHeaders headers;
+  uint32_t acknowledgedSequence = 0, acknowledgedCrc = 0;
+  return request(config, deviceId, kEventPath, record, headers, httpCode) &&
+      (httpCode == 200 || httpCode == 201) &&
+      parseDecimalHeader(String(headers.sequence), acknowledgedSequence) &&
+      parseDecimalHeader(String(headers.crc), acknowledgedCrc) &&
+      acknowledgedSequence == sequence && acknowledgedCrc == recordCrc;
 }
 
 bool snapshotState(ConfigBlob &config, CursorBlob &cursor,
@@ -336,6 +373,18 @@ void worker(void *) {
     if (WiFi.status() != WL_CONNECTED || ota::busy()) {
       setState(WiFi.status() == WL_CONNECTED ? "WAITING FOR OTA" :
                "WAITING FOR WI-FI");
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+    // TLS certificate validity requires a clock. Wait only in this worker;
+    // CAN, display and SD logging continue while time or internet is absent.
+    if (strncmp(config.url, "https://", 8) == 0 && time(nullptr) < 1700000000) {
+      static uint32_t lastTimeRequestMs = 0;
+      if (!lastTimeRequestMs || millis() - lastTimeRequestMs > 60000) {
+        configTime(0, 0, "pool.ntp.org", "time.google.com");
+        lastTimeRequestMs = millis();
+      }
+      setState("WAITING FOR NETWORK TIME");
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
@@ -477,7 +526,7 @@ bool begin() {
           prefs.getBytes(kConfigKey, &savedConfig, sizeof(savedConfig)) ==
               sizeof(savedConfig) && validConfig(savedConfig) &&
           (!savedConfig.url[0] ||
-           (parsePrivateHttpOrigin(savedConfig.url) &&
+           (validOrigin(savedConfig.url) &&
             validBearerToken(savedConfig.token))))
         currentConfig = savedConfig;
       CursorBlob savedCursor = {};
@@ -488,6 +537,22 @@ bool begin() {
         currentCursor = savedCursor;
       prefs.end();
     }
+    // v0.56.0 could only save LAN addresses. Carry the owner's existing
+    // credential forward to the now-hosted website without pairing again.
+    if (currentConfig.magic == kLegacyConfigMagic && currentConfig.url[0] &&
+        parsePrivateHttpOrigin(currentConfig.url)) {
+      currentConfig.magic = kConfigMagic;
+      snprintf(currentConfig.url, sizeof(currentConfig.url), "%s",
+               "https://gmt016.com");
+      currentConfig.crc32 = crc32(
+          reinterpret_cast<const uint8_t *>(&currentConfig),
+          offsetof(ConfigBlob, crc32));
+      Preferences migration;
+      if (migration.begin(kPreferencesNamespace, false)) {
+        migration.putBytes(kConfigKey, &currentConfig, sizeof(currentConfig));
+        migration.end();
+      }
+    }
     if (!currentCursor.magic)
       currentCursor = initialCursor(currentConfig.revision);
     configGeneration = currentConfig.revision;
@@ -495,7 +560,7 @@ bool begin() {
   // Leave the network task unallocated until this LCD has been paired. This
   // preserves internal heap for the existing diagnostics and OTA service.
   if (!currentConfig.url[0]) return true;
-  if (xTaskCreatePinnedToCore(worker, "tyre_sync", 8192, nullptr, 0,
+  if (xTaskCreatePinnedToCore(worker, "tyre_sync", 16384, nullptr, 0,
                               &workerHandle, 0) != pdPASS) {
     workerHandle = nullptr;
     setState("WORKER START RETRY");
@@ -508,7 +573,7 @@ ConfigResult configure(const char *url, const char *token) {
   if (!stateMutex) return ConfigResult::NotStarted;
   if (!url || !token) return ConfigResult::InvalidUrl;
   const bool disable = !url[0] && !token[0];
-  if (!disable && !parsePrivateHttpOrigin(url)) return ConfigResult::InvalidUrl;
+  if (!disable && !validOrigin(url)) return ConfigResult::InvalidUrl;
   if (!disable && !validBearerToken(token)) return ConfigResult::InvalidToken;
   if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(500)) != pdTRUE)
     return ConfigResult::StorageError;
@@ -553,7 +618,7 @@ const char *configResultText(ConfigResult result) {
     case ConfigResult::Saved: return "saved";
     case ConfigResult::Unchanged: return "unchanged";
     case ConfigResult::Disabled: return "disabled";
-    case ConfigResult::InvalidUrl: return "use a private-LAN HTTP IPv4 origin";
+    case ConfigResult::InvalidUrl: return "use https://gmt016.com or a private-LAN HTTP origin";
     case ConfigResult::InvalidToken: return "token must be 32-95 URL-safe characters";
     case ConfigResult::StorageError: return "NVS save failed";
     case ConfigResult::NotStarted: return "sync worker unavailable";
