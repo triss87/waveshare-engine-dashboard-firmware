@@ -1669,7 +1669,8 @@ ReadResult readLatestTripRecord(uint8_t *output) {
   return result;
 }
 
-ReadResult readLatestTyreRecord(uint8_t *output) {
+static ReadResult readTyreRecordInternal(uint32_t requestedOffset,
+                                        bool latest, uint8_t *output) {
   ReadResult result = {ReadStatus::NotReady, 0, 0};
   if (!output || !isRunning.load() || stopRequested.load()) return result;
   {
@@ -1704,9 +1705,16 @@ ReadResult readLatestTyreRecord(uint8_t *output) {
     result.status = ReadStatus::IoError;
   } else {
     result.fileBytes = static_cast<uint32_t>(size);
-    if (result.fileBytes < kTyreHeaderBytes + kTyreRecordBytes) {
+    const uint32_t offset = latest ?
+        (result.fileBytes >= kTyreHeaderBytes + kTyreRecordBytes ?
+         result.fileBytes - kTyreRecordBytes : kTyreHeaderBytes) :
+        requestedOffset;
+    if (offset < kTyreHeaderBytes ||
+        (offset - kTyreHeaderBytes) % kTyreRecordBytes != 0 ||
+        offset > result.fileBytes ||
+        result.fileBytes - offset < kTyreRecordBytes) {
       result.status = ReadStatus::OutOfRange;
-    } else if (!reader.seek(result.fileBytes - kTyreRecordBytes) ||
+    } else if (!reader.seek(offset) ||
                reader.read(output, kTyreRecordBytes) != kTyreRecordBytes ||
                !validTyreRecord(output)) {
       result.status = ReadStatus::IoError;
@@ -1717,6 +1725,14 @@ ReadResult readLatestTyreRecord(uint8_t *output) {
   }
   reader.close();
   return result;
+}
+
+ReadResult readLatestTyreRecord(uint8_t *output) {
+  return readTyreRecordInternal(0, true, output);
+}
+
+ReadResult readTyreRecordAt(uint32_t fileOffset, uint8_t *output) {
+  return readTyreRecordInternal(fileOffset, false, output);
 }
 
 bool requestLookup(uint32_t wholeKm) {

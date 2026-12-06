@@ -211,6 +211,9 @@ ReadResult readLatestTripRecord(uint8_t *output);
 // Read the newest fixed-size TYR1 record under the card mutex. The result
 // reports the file size observed while holding that same mutex.
 ReadResult readLatestTyreRecord(uint8_t *output);
+// Read one aligned TYR1 record at its file offset. This is used by the
+// network sync worker to send the oldest unacknowledged change first.
+ReadResult readTyreRecordAt(uint32_t fileOffset, uint8_t *output);
 // Search newest records first, reading no more than 5 MiB. Returns false if a
 // lookup is already running or the SD logger is not ready.
 bool requestLookup(uint32_t wholeKm);

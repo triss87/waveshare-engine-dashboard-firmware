@@ -1,0 +1,7 @@
+# v0.56.0 verification for the 800×480 LCD
+
+- Firmware build: Arduino CLI compile passed for `esp32:esp32:esp32s3:FlashSize=8M,PSRAM=opi,PartitionScheme=default_8MB`; sketch 1,948,958 bytes of the 3,342,336-byte app slot, global RAM 99,140 bytes. The app image is 1,949,104 bytes with the SHA-256 in `MANIFEST.md`.
+- Source review: TYR1 records are read one at a time under the SD card mutex, uploaded in file order, and acknowledged only when the website echoes the exact device ID, sequence, and CRC. The NVS cursor advances after acknowledgement. Reboot, lost Wi-Fi, missing server, changed configuration, and a cleared server checkpoint cause retry or replay. The worker is low priority and is not allocated until pairing. The configuration URL/token are unset by default; a short-lived one-use code displayed on the unlocked LCD is required to save them.
+- Website: `node --test tyre-store.test.mjs tyre-api.test.mjs` passed 8/8. Cases cover authentication, device mapping, CRC rejection, duplicate retry, partial tail, ambiguous append, server file loss, and header-only restart. `node --check` passed for server, store and dashboard JavaScript. A browser preview rendered a synthetic tyre snapshot from a separate temporary test directory; the real website data directory remained empty.
+- On-device installation, pairing, real TYR1 upload, server acknowledgement, screen/touch, Back/Home/DIM, SD remount, and dashboard update from this LCD: pending.
+- Scope: local private-Wi-Fi HTTP only. Public HTTPS hosting and account sign-in were not configured or tested.

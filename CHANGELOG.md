@@ -2,6 +2,12 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.56.0 — 2026-12-06
+
+- Add ordered upload of the SD tyre journal to the selected local Truck Website receiver. A low-priority worker sends one validated TYR1 record at a time, accepts only an exact device/sequence/CRC acknowledgement, and retries the oldest unacknowledged record after Wi-Fi, server, or power interruptions. A server checkpoint can trigger replay after server data loss.
+- Keep the private-LAN server URL and device token in NVS, unset by default. CONNECTIONS → TYRE WEBSITE SETUP shows the device ID and a one-use, two-minute pairing code required to configure the connection from a PC. STORAGE → LOGS shows sync state and pending record count.
+- This version sends only to a configured private IPv4 HTTP server on the truck's Wi-Fi. The local Truck Website has a matching durable receiver and live tyre page; public HTTPS hosting and private website sign-in remain unconfigured.
+
 ## 0.55.0 — 2026-12-04
 
 - Reduce Home PREV/NEXT buttons by 10% with matching touch areas, replace Zzz with a crescent sleep icon, and rename the Trip & Economy LIFESPAN card to LIFETIME without changing its counters.

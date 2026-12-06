@@ -11,6 +11,7 @@
 #include <SPI.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <esp_system.h>
 #include <mbedtls/sha256.h>
 #include <ctype.h>
 #include <math.h>
@@ -23,6 +24,7 @@
 #include "font5x7.h"
 #include "ota_update.h"
 #include "storage_log.h"
+#include "tyre_sync.h"
 #include "tyre_state.h"
 #include "drive_diff_photo.h"
 #include "drive_diff_unit_photo_v2.h"
@@ -47,12 +49,12 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.55.0";
+static constexpr char APP_VERSION[] = "0.56.0";
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
   TyreManagement, TyreUnit, TyreDetail, TyreConfirm,
-  Connections, Update, Storage, LogFiles,
+  Connections, Update, TyreSyncPair, Storage, LogFiles,
   Settings, FuelCorrection, RefuelPrompt, TripResetChoice, TyreSettings, ScreenLock, NumberEntry,
   WifiScan, WifiKeyboard,
   Diagnostics, DiagnosticsHistoryDetail, DiagnosticsClear, DiagnosticsConfirm,
@@ -94,6 +96,10 @@ static storage_log::TyreRecord tyreLogIntent = {};
 static bool tyreLogIntentActive = false;
 static bool tyreLogFault = false;
 static uint32_t tyreLogLastAttemptMs = 0;
+static uint32_t tyrePairCode = 0; // Physical display only; never in HTTP.
+static uint32_t tyrePairExpiresMs = 0;
+static uint8_t tyrePairAttempts = 0;
+static char tyrePairNotice[28] = {};
 static bool pageNeedsRedraw = true;
 static constexpr uint8_t ECM_SA = 0x00;
 static constexpr uint8_t BRAKE_SA = 0x0B;
@@ -1130,6 +1136,7 @@ static const char *pageTitle(Page page) {
     case Page::TyreConfirm: return "CONFIRM TYRE CHANGE";
     case Page::Connections: return "CONNECTIONS";
     case Page::Update: return "WIRELESS UPDATE";
+    case Page::TyreSyncPair: return "TYRE WEBSITE SETUP";
     case Page::Storage: return "STORAGE";
     case Page::LogFiles: return "LOGS";
     case Page::Settings: return "SETTINGS";
@@ -1232,8 +1239,9 @@ static void drawHeader() {
                          currentPage == Page::TyreConfirm ?
                          "REVIEW AND HOLD TO CONFIRM" :
                          currentPage == Page::EnginePicker ? "TAP A PARAMETER FOR THIS WINDOW" :
-                          currentPage == Page::Connections ? "CHOOSE UPDATE OR WI-FI" :
+                          currentPage == Page::Connections ? "UPDATE / WI-FI / TYRE WEBSITE" :
                           currentPage == Page::Update ? "CHECK AND INSTALL RELEASES OVER WI-FI" :
+                          currentPage == Page::TyreSyncPair ? "PAIR FROM A PC ON THE SAME WI-FI" :
                           currentPage == Page::Storage ? "SD CARD SPACE / FILE CATEGORIES" :
                           currentPage == Page::LogFiles ? "ODOMETER AND FUEL LOG" :
                           currentPage == Page::Settings ? "CHOOSE A SETTINGS FOLDER" :
@@ -1268,6 +1276,7 @@ static void drawHeader() {
     drawOutlineButton(490, 15, 118, 70, GREEN);
     bool back = currentPage == Page::Connections ||
                 currentPage == Page::Update ||
+                currentPage == Page::TyreSyncPair ||
                 currentPage == Page::EnginePicker ||
                 currentPage == Page::UdaDetail ||
                 currentPage == Page::UdaTools ||
@@ -1373,6 +1382,30 @@ static void drawConnectionsStatic() {
                  "UPDATE", "CHECK / INSTALL", CYAN);
   drawFolderCard(HOME_TILE_X[1], HOME_TILE_Y[0],
                  "WIFI", "SET OR CHANGE NETWORK", GREEN);
+  drawOutlineButton(20, 365, 760, 84, CYAN);
+  drawText(219, 393, "TYRE WEBSITE SETUP", 2, CYAN);
+}
+
+static void drawTyreSyncPairStatic() {
+  drawCard3D(80, 103, 640, 340);
+  drawText(116, 130, "SET UP FROM A PC ON THIS WI-FI", 2, WHITE);
+  char deviceId[32];
+  snprintf(deviceId, sizeof(deviceId), "DEVICE %016llX",
+           static_cast<unsigned long long>(ESP.getEfuseMac()));
+  drawText(116, 174, deviceId, 2, MUTED);
+  if (tyrePairCode && static_cast<int32_t>(millis() - tyrePairExpiresMs) < 0) {
+    char code[16];
+    snprintf(code, sizeof(code), "%06lu",
+             static_cast<unsigned long>(tyrePairCode));
+    drawText(304, 231, code, 3, CYAN);
+    drawText(116, 296, "ENTER THIS CODE WITH SERVER URL + TOKEN", 1, WHITE);
+  } else {
+    drawText(238, 231,
+             tyrePairNotice[0] ? tyrePairNotice : "CODE EXPIRED", 2,
+             tyrePairNotice[0] ? GREEN : AMBER);
+  }
+  drawOutlineButton(220, 352, 360, 62, CYAN);
+  drawText(322, 374, "NEW CODE", 2, CYAN);
 }
 
 static void drawConnectionsStatusLive() {
@@ -1757,6 +1790,18 @@ static void drawLogFilesStatic() {
            static_cast<unsigned long>(stats.tyreFileBytes),
            static_cast<unsigned long>(tyreEntries));
   drawText(50, 380, details, 1, MUTED);
+}
+
+static void drawTyreSyncStatusLive() {
+  const tyre_sync::Snapshot sync = tyre_sync::snapshot();
+  fillRoundRect(20, 422, 760, 44, 8, CARD);
+  char label[128];
+  snprintf(label, sizeof(label), "SITE SYNC: %s / PENDING %lu",
+           sync.configured ? sync.state : "NOT CONFIGURED",
+           static_cast<unsigned long>(sync.pendingRecords));
+  drawText(36, 435, label, 1,
+           !sync.configured || sync.pendingRecords ||
+           strcmp(sync.state, "ALL CHANGES ACKED") != 0 ? AMBER : GREEN);
 }
 
 static void drawTripStatic() {
@@ -3218,6 +3263,7 @@ static void drawPageStatic() {
   else if (currentPage == Page::DiagnosticsConfirm) drawClearConfirmStatic();
   else if (currentPage == Page::Connections) drawConnectionsStatic();
   else if (currentPage == Page::Update) { /* Dynamic card below. */ }
+  else if (currentPage == Page::TyreSyncPair) drawTyreSyncPairStatic();
   else if (currentPage == Page::Storage) drawStorageStatic();
   else if (currentPage == Page::LogFiles) drawLogFilesStatic();
   else if (currentPage == Page::Settings) drawSettingsHubStatic();
@@ -3589,6 +3635,11 @@ static void drawLive() {
     }
     return;
   }
+  if (currentPage == Page::TyreSyncPair && tyrePairCode &&
+      static_cast<int32_t>(millis() - tyrePairExpiresMs) >= 0) {
+    tyrePairCode = 0;
+    pageNeedsRedraw = true;
+  }
   if ((currentPage == Page::NumberEntry || currentPage == Page::ScreenLock) &&
       keyFlashDirty)
     pageNeedsRedraw = true;
@@ -3648,6 +3699,7 @@ static void drawLive() {
   else if (currentPage == Page::Update) drawUpdateLive(now);
   else if (currentPage == Page::WifiScan) drawWifiScanLive();
   else if (currentPage == Page::WifiKeyboard) drawWifiKeyboardLive();
+  else if (currentPage == Page::LogFiles) drawTyreSyncStatusLive();
   bool diagPainted = currentPage == Page::Diagnostics && drawDiagLive(now, fullRedraw);
   if (fullRedraw) {
     if (flushRows(0, H)) {
@@ -3665,6 +3717,8 @@ static void drawLive() {
     if (tripCardsDue) flushRows(160, 210);
   } else if (currentPage == Page::Connections) {
     if (connectionsDue) flushRows(243, 112);
+  } else if (currentPage == Page::LogFiles) {
+    flushRows(422, 44);
   } else if (currentPage == Page::TripDetail) {
     flushRows(159, 226);
   } else if (currentPage == Page::TripLocationKeyboard) {
@@ -3981,6 +4035,90 @@ static void sendStorageDiagnostics() {
            time(nullptr) >= 1700000000LL ? "true" : "false");
   diagnosticServer.sendHeader("Cache-Control", "no-store");
   diagnosticServer.send(200, "application/json", body);
+}
+
+static bool tyreSyncSetupScreenOpen() {
+  return pinUiState == PinUiState::Unlocked &&
+         (currentPage == Page::Connections || currentPage == Page::TyreSyncPair);
+}
+
+static void sendTyreSyncDiagnostics() {
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  if (!tyreSyncSetupScreenOpen()) {
+    diagnosticServer.send(403, "application/json",
+                          "{\"error\":\"unlock LCD and open CONNECTIONS\"}");
+    return;
+  }
+  const tyre_sync::Snapshot sync = tyre_sync::snapshot();
+  char deviceId[17];
+  snprintf(deviceId, sizeof(deviceId), "%016llX",
+           static_cast<unsigned long long>(ESP.getEfuseMac()));
+  char body[384];
+  snprintf(body, sizeof(body),
+           "{\"configured\":%s,\"started\":%s,\"wifi_connected\":%s,"
+           "\"device_id\":\"%s\",\"url\":\"%s\",\"state\":\"%s\","
+           "\"ack_sequence\":%lu,"
+           "\"pending_records\":%lu,\"last_http_status\":%ld,"
+           "\"last_success_ms\":%lu}",
+           sync.configured ? "true" : "false",
+           sync.started ? "true" : "false",
+           sync.wifiConnected ? "true" : "false",
+           deviceId, sync.url, sync.state,
+           static_cast<unsigned long>(sync.acknowledgedSequence),
+           static_cast<unsigned long>(sync.pendingRecords),
+           static_cast<long>(sync.lastHttpStatus),
+           static_cast<unsigned long>(sync.lastSuccessMs));
+  diagnosticServer.send(200, "application/json", body);
+}
+
+static void configureTyreSync() {
+  diagnosticServer.sendHeader("Cache-Control", "no-store");
+  if (pinUiState != PinUiState::Unlocked ||
+      currentPage != Page::TyreSyncPair) {
+    diagnosticServer.send(403, "application/json",
+                          "{\"error\":\"unlock LCD and open TYRE WEBSITE SETUP\"}");
+    return;
+  }
+  if (!diagnosticServer.hasArg("url") ||
+      !diagnosticServer.hasArg("token") ||
+      !diagnosticServer.hasArg("pair")) {
+    diagnosticServer.send(400, "text/plain",
+                          "Send form fields url, token and pair");
+    return;
+  }
+  const String pair = diagnosticServer.arg("pair");
+  char expected[7];
+  snprintf(expected, sizeof(expected), "%06lu",
+           static_cast<unsigned long>(tyrePairCode));
+  if (!tyrePairCode ||
+      static_cast<int32_t>(millis() - tyrePairExpiresMs) >= 0 ||
+      pair != expected) {
+    if (++tyrePairAttempts >= 5) tyrePairCode = 0;
+    pageNeedsRedraw = true;
+    diagnosticServer.send(403, "text/plain", "pair code invalid or expired");
+    return;
+  }
+  tyrePairCode = 0; // A correct code authorizes one attempt only.
+  pageNeedsRedraw = true;
+  const String url = diagnosticServer.arg("url");
+  const String token = diagnosticServer.arg("token");
+  if (url.length() >= 128 || token.length() >= 96) {
+    diagnosticServer.send(400, "text/plain", "URL or token too long");
+    return;
+  }
+  const tyre_sync::ConfigResult result =
+      tyre_sync::configure(url.c_str(), token.c_str());
+  const bool success = result == tyre_sync::ConfigResult::Saved ||
+      result == tyre_sync::ConfigResult::Unchanged ||
+      result == tyre_sync::ConfigResult::Disabled;
+  if (success)
+    snprintf(tyrePairNotice, sizeof(tyrePairNotice), "%s",
+             result == tyre_sync::ConfigResult::Disabled ?
+             "SYNC DISABLED" : "CONFIG SAVED");
+  diagnosticServer.send(success ? 200 :
+                        result == tyre_sync::ConfigResult::StorageError ||
+                        result == tyre_sync::ConfigResult::NotStarted ? 503 : 400,
+                        "text/plain", tyre_sync::configResultText(result));
 }
 
 static const char *tripFuelHistoryStatusName(
@@ -6450,6 +6588,7 @@ static void appendTripLocationCharacter(char key) {
 static void openPage(Page page) {
   if (page == currentPage) return;
   Page previousPage = currentPage;
+  if (previousPage == Page::TyreSyncPair) tyrePairCode = 0;
   if (previousPage == Page::TripResetChoice)
     storage_log::cancelLookup();
   const bool wasTyrePage = previousPage == Page::TyreManagement ||
@@ -7795,6 +7934,7 @@ static void pollTouch(uint32_t now) {
   bool dimHit = touched && !tyreToolbarPage() &&
       inside(point, 620, 15, 160, 70);
   if (dimHit && backlight) {
+    if (currentPage == Page::TyreSyncPair) tyrePairCode = 0;
     clearPinInput();
     pinNotice = PinNotice::None;
     pinKeyHeld = false;
@@ -7858,6 +7998,7 @@ static void pollTouch(uint32_t now) {
                currentPage == Page::DiagnosticsHistoryDetail) openPage(Page::Diagnostics);
     else if (currentPage == Page::Connections) openPage(Page::Home);
     else if (currentPage == Page::Update) openPage(Page::Connections);
+    else if (currentPage == Page::TyreSyncPair) openPage(Page::Connections);
     else if (currentPage == Page::WifiScan) {
       ota::resumeSavedWifi();
       openPage(Page::Connections);
@@ -7925,6 +8066,24 @@ static void pollTouch(uint32_t now) {
       wifiScanPage = 0;
       wifiInputError[0] = '\0';
       if (ota::startWifiScan()) openPage(Page::WifiScan);
+    }
+    else if (inside(point, 20, 365, 760, 84)) {
+      openPage(Page::TyreSyncPair);
+      tyrePairCode = 100000U + (esp_random() % 900000U);
+      tyrePairExpiresMs = now + 120000U;
+      tyrePairAttempts = 0;
+      tyrePairNotice[0] = '\0';
+    }
+    return;
+  }
+  if (currentPage == Page::TyreSyncPair) {
+    if (touched && inside(point, 220, 352, 360, 62)) {
+      tyrePairCode = 100000U + (esp_random() % 900000U);
+      tyrePairExpiresMs = now + 120000U;
+      tyrePairAttempts = 0;
+      tyrePairNotice[0] = '\0';
+      pageNeedsRedraw = true;
+      ignoreTouchUntilRelease = true;
     }
     return;
   }
@@ -8952,6 +9111,8 @@ void setup() {
   diagnosticServer.on("/diag/log/odometer", HTTP_GET, sendOdometerLogChunk);
   diagnosticServer.on("/diag/log/trip-last", HTTP_GET, sendLatestTripRecord);
   diagnosticServer.on("/diag/log/tyre-last", HTTP_GET, sendLatestTyreRecord);
+  diagnosticServer.on("/diag/tyre-sync", HTTP_GET, sendTyreSyncDiagnostics);
+  diagnosticServer.on("/diag/tyre-sync/config", HTTP_POST, configureTyreSync);
   diagnosticServer.on("/diag/select-can", HTTP_POST, reassertCanSelector);
   diagnosticServer.on("/diag/reset-can", HTTP_POST, resetCanController);
   // Bind before any SD work when saved Wi-Fi has started its network stack.
@@ -8975,11 +9136,18 @@ void setup() {
     sdMountSafeMode = true;
     Serial.println("SD automatic mount paused after interrupted check");
   }
+  if (!tyre_sync::begin())
+    Serial.println("Tyre website sync worker could not start");
 }
 
 void loop() {
   uint32_t now = millis();
   ota::service();
+  static uint32_t lastTyreSyncStartMs = 0;
+  if (now - lastTyreSyncStartMs >= 5000) {
+    lastTyreSyncStartMs = now;
+    tyre_sync::begin(); // Retry only if a configured worker could not start.
+  }
   serviceDiagnosticServer();
   static bool initialSdCheckScheduled = false;
   if (!initialSdCheckScheduled &&
