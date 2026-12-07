@@ -2,6 +2,10 @@
 
 Every released dashboard update receives a new version, a Git commit and tag, and an archived firmware image. Earlier work is recorded here as the initial baseline; it was not separately versioned at the time.
 
+## 0.64.1 — 2026-12-07
+
+- Resize the Sleep button to match the 118×70 Back button, keeping it aligned to the right edge of the header on every page, including the lock screen. Scale the moon down to the Back arrow's visual size and align its touch area with the smaller button.
+
 ## 0.64.0 — 2026-12-07
 
 - Add a device-bound servicedata.bin activity journal with fixed 96-byte CRC snapshots covering A, B, C, transmission and differential records. Save alternating verified log metadata before each NVS state commit so a snapshot retains the same identity across power loss or SD recovery; retain the existing maintenance NVS record layout.

@@ -50,7 +50,11 @@ static constexpr int H = 480;
 static constexpr int LCD_W = 800;
 static constexpr int LCD_H = 480;
 static constexpr int SCALE_ROWS = 20;
-static constexpr char APP_VERSION[] = "0.64.0";
+static constexpr char APP_VERSION[] = "0.64.1";
+static constexpr int SLEEP_BUTTON_X = 662;
+static constexpr int SLEEP_BUTTON_Y = 15;
+static constexpr int SLEEP_BUTTON_W = 118;
+static constexpr int SLEEP_BUTTON_H = 70;
 enum class Page : uint8_t {
   Home, TripEconomy, TripDetail, TripLocationKeyboard,
   Engine, EnginePicker, Aftertreatment, UdaDetail,
@@ -1041,9 +1045,11 @@ static void drawBackIcon() {
 }
 
 static void drawDimIcon() {
-  // A crescent moon reads as Sleep at a glance and fits the existing button.
-  fillCircle(706, 50, 23, WHITE);
-  fillCircle(715, 41, 20, BG);
+  // Match the Back arrow's visual size inside the same-size button.
+  const int centerX = SLEEP_BUTTON_X + SLEEP_BUTTON_W / 2;
+  const int centerY = SLEEP_BUTTON_Y + SLEEP_BUTTON_H / 2;
+  fillCircle(centerX, centerY, 16, WHITE);
+  fillCircle(centerX + 6, centerY - 6, 14, BG);
 }
 
 static void clearPinInput() {
@@ -1134,7 +1140,8 @@ static void drawPinEntry(const char *prompt) {
 static void drawPinScreen() {
   fillRect(0, 0, W, H, BG);
   drawText(32, 36, "SCREEN LOCK", 3, WHITE);
-  drawOutlineButton(620, 15, 160, 70, CYAN);
+  drawOutlineButton(SLEEP_BUTTON_X, SLEEP_BUTTON_Y,
+                    SLEEP_BUTTON_W, SLEEP_BUTTON_H, CYAN);
   drawDimIcon();
   drawCard3D(160, 101, 480, 350);
   if (pinUiState == PinUiState::StorageError) {
@@ -1391,7 +1398,8 @@ static void drawHeader() {
   }
   // Tyre selection occupies the former DIM position on tyre maps/folders.
   if (!tyreToolbarPage()) {
-    drawOutlineButton(620, 15, 160, 70, CYAN);
+    drawOutlineButton(SLEEP_BUTTON_X, SLEEP_BUTTON_Y,
+                      SLEEP_BUTTON_W, SLEEP_BUTTON_H, CYAN);
     drawDimIcon();
   }
   drawText(735, 90, "V", 1, MUTED);
@@ -8723,7 +8731,8 @@ static void pollTouch(uint32_t now) {
     return;
   }
   bool dimHit = touched && !tyreToolbarPage() &&
-      inside(point, 620, 15, 160, 70);
+      inside(point, SLEEP_BUTTON_X, SLEEP_BUTTON_Y,
+             SLEEP_BUTTON_W, SLEEP_BUTTON_H);
   if (dimHit && backlight) {
     if (currentPage == Page::TyreSyncPair) tyrePairCode = 0;
     clearPinInput();
